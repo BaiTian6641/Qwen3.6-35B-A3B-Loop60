@@ -1,0 +1,76 @@
+# Sprint 2.3 - Parameter-Matched d=1 (40L) Sparse MoE-Engram Control on Physical Core Boundaries (15..35).
+# Scientific purpose: replace pure dense LoRA (`s2_2_d1_lora_control`, ~18.41M trainable params) with
+# sparse conditional memory (`AnchoredMoEEngramBank`, `lora_matched` preset: ~20.25M MoE / ~25.58M total /
+# +3.74M active at d=1) under the identical schedule, hash-partitioned A1 holdout, 13-gram decontaminator,
+# Shield-6 auxiliary-loss-free dynamic load balancing, and 100% frozen SHA-256-verified MoE experts.
+# Runs comfortably on 1x NVIDIA RTX PRO 6000 Blackwell (96 GB GDDR7 ECC VRAM, sm_120).
+_base_: [../base.yaml, ../model/qwen36_nvfp4.yaml]
+stage: s2_3_d1_moe_engram_control
+stage_type: lm
+run: {name: s2_3_d1_moe_engram_control}
+
+loop:
+  enabled: false                        # Strict d=1 (40L) non-looped sparse MoE-Engram control
+
+gdn2:
+  enabled: false
+
+hssd:
+  enabled: false
+
+lsa:
+  enabled: false
+
+experts:
+  enabled: false                        # 100% frozen MoE experts (SHA-256 checksum verified before/after stage)
+
+d1_lora:
+  enabled: false                        # Replaced by sparse conditional MoE-Engram
+
+engram:
+  enabled: true
+  preset: lora_matched                  # E=16, K=2, d_moe=32, d_shared=32 (~20.25M MoE / ~25.58M total / +3.74M active)
+  num_passes: 1
+  use_aux_free_balance: true            # Shield 6: DeepSeek aux-loss-free dynamic load-balance bias
+
+train:
+  steps: 1000                           # 1000 x 16 x 8192 ~= 131M tokens (exact s2_2 budget on 96 GB GDDR7 ECC VRAM)
+  micro_batch: 4
+  grad_accum: 4
+  gradient_checkpointing: true          # Non-reentrant activation checkpointing for non-looped 40L d=1 (4 x 8192 tok/microbatch)
+  log_every: 5
+  ckpt_every: 25
+  sha256_frozen_experts: true
+  train_d1_lora: false
+  train_engram: true
+  train_loop_adapters: false
+  train_gdn2: false
+  trainable:
+    - "self_attn\\.(q_norm|k_norm)"
+    - "input_layernorm|post_attention_layernorm"
+  allowed_groups: [engram, attention, norms]
+  aux_weights:
+    _replace_: true
+  optim:
+    lr: 3.0e-5
+    warmup_steps: 50
+    lr_mult:
+      _replace_: true
+      engram: 20.0
+
+data:
+  seq_len: 8192
+  respect_doc_boundaries: true
+  holdout_mod: 100                      # Deterministic SHA-1 A1 document holdout (2% eval / 98% train, zero overlap)
+  holdout_eval_buckets: 2
+  sources:                              # 100% permissive open-license sources (section 5 policy; zero opus46_* subsets)
+    - {name: openthoughts3, weight: 0.30}
+    - {name: nemotron_post, weight: 0.20}
+    - {name: finepdfs_mix, weight: 0.25}
+    - {name: fineweb_edu, weight: 0.15}
+    - {name: fable51, weight: 0.10}
+  decontaminate: {enabled: true, ngram: 13, groups: [aime_2026, gpqa, hle, arc_agi_2, kernelbench], on_missing: warn}
+
+eval_quick:
+  n_batches: 16
+  depths: [1]

@@ -155,6 +155,11 @@ class LoopSpec:
     bridge_anchor_anneal_frac: float = 0.6
     bridge_anchor_aux_weight: float = 0.0
     gate_clamp: tuple[float, float] | None = None
+    gate_mode: str = "raw"
+    gate_floor_start: float | None = None
+    gate_floor_end: float | None = None
+    gate_floor_anneal_frac: float = 0.5
+    capture_pass_hiddens: bool = False
     step_embedding: bool = True
     gate_init: float = 0.0
     per_pass_router: bool = True
@@ -176,6 +181,12 @@ class LoopSpec:
     write_neg_value: float = -30.0
     train_pass_probs: list[float] | None = field(default=None)
 
+    def __post_init__(self) -> None:
+        if self.gate_mode not in ("raw", "sigmoid", "softplus_floor"):
+            raise ValueError(
+                f"gate_mode must be 'raw', 'sigmoid', or 'softplus_floor', got {self.gate_mode!r}"
+            )
+
     @classmethod
     def from_dict(cls, d: dict[str, Any] | None) -> LoopSpec:
         d = dict(d or {})
@@ -191,6 +202,10 @@ class LoopSpec:
             if not isinstance(gc, (list, tuple)) or len(gc) != 2:
                 raise ValueError(f"gate_clamp must be a 2-element [lo, hi] sequence or null, got {gc!r}")
             d["gate_clamp"] = (float(gc[0]), float(gc[1]))
+        if "gate_mode" in d and d["gate_mode"] not in ("raw", "sigmoid", "softplus_floor"):
+            raise ValueError(
+                f"gate_mode must be 'raw', 'sigmoid', or 'softplus_floor', got {d['gate_mode']!r}"
+            )
         d.pop("enabled", None)
         return cls(**d)
 
@@ -211,12 +226,26 @@ class LoopSpec:
             raise ValueError(f"bridge_mode must be 'concat' or 'subspace', got {self.bridge_mode!r}")
         if self.bridge_up_std < 0:
             raise ValueError(f"bridge_up_std must be >= 0, got {self.bridge_up_std}")
+        if self.gate_mode not in ("raw", "sigmoid", "softplus_floor"):
+            raise ValueError(
+                f"gate_mode must be 'raw', 'sigmoid', or 'softplus_floor', got {self.gate_mode!r}"
+            )
         if self.gate_clamp is not None:
             if len(self.gate_clamp) != 2:
                 raise ValueError(f"gate_clamp must have 2 elements (lo, hi), got {self.gate_clamp!r}")
             lo, hi = float(self.gate_clamp[0]), float(self.gate_clamp[1])
             if not (math.isfinite(lo) and math.isfinite(hi) and lo <= hi):
                 raise ValueError(f"gate_clamp must satisfy finite lo <= hi, got {self.gate_clamp!r}")
+        gf_anneal = float(self.gate_floor_anneal_frac)
+        if not (math.isfinite(gf_anneal) and 0.0 < gf_anneal <= 1.0):
+            raise ValueError(f"gate_floor_anneal_frac must be in (0, 1], got {self.gate_floor_anneal_frac}")
+        upper_bound = float(self.gate_clamp[1]) if self.gate_clamp is not None else 1.0
+        for attr in ("gate_floor_start", "gate_floor_end"):
+            val = getattr(self, attr)
+            if val is not None:
+                fv = float(val)
+                if not (math.isfinite(fv) and 0.0 <= fv <= upper_bound):
+                    raise ValueError(f"{attr} must be in [0, {upper_bound}], got {val}")
         anneal_f = float(self.bridge_anchor_anneal_frac)
         if not (math.isfinite(anneal_f) and 0.0 < anneal_f <= 1.0):
             raise ValueError(f"bridge_anchor_anneal_frac must be in (0, 1], got {self.bridge_anchor_anneal_frac}")
@@ -284,6 +313,18 @@ def build_schedule(spec: LoopSpec, layer_types: list[str]) -> list[Slot]:
 
 # ============================================================================ runtime state
 
+def _detach_coda_arg(val: Any) -> Any:
+    if isinstance(val, torch.Tensor):
+        return val.detach()
+    if isinstance(val, tuple):
+        return tuple(_detach_coda_arg(v) for v in val)
+    if isinstance(val, list):
+        return [_detach_coda_arg(v) for v in val]
+    if isinstance(val, dict):
+        return {k: _detach_coda_arg(v) for k, v in val.items()}
+    return val
+
+
 class LoopContext:
     """Per-forward state. Captured by checkpoint closures, so recompute sees the same state."""
 
@@ -298,6 +339,9 @@ class LoopContext:
         self.div_terms: list[torch.Tensor] = []
         self.routing: dict[tuple[int, int], torch.Tensor] = {}
         self.router_probs: dict[tuple[int, int], torch.Tensor] = {}
+        self.pass_raw_h: dict[int, torch.Tensor] = {}
+        self.pass_exit_h: dict[int, torch.Tensor] = {}
+        self.coda_call_args: dict[int, tuple[tuple[Any, ...], dict[str, Any]]] = {}
         self.stats: dict[str, float] = {}
 
     def release_graph(self, *, clear_routing: bool = False) -> None:
@@ -305,9 +349,10 @@ class LoopContext:
 
         Under `checkpoint(use_reentrant=False)`, each `VirtualLayer` `_CheckpointFrame` captures
         this `LoopContext` while `anchor`/`start`/`kv_stash`/`pkv_stash`/`keep`/`coef`/`aux`/
-        `div_terms` point to live tensors whose C++ `grad_fn` nodes hold `_CheckpointFrame` unpack
-        hooks. If `.backward()` is skipped or aborted, Python's cyclic GC cannot traverse C++
-        autograd nodes, permanently leaking the checkpoint graph unless these fields are cleared.
+        `div_terms`/`pass_raw_h`/`pass_exit_h` point to live tensors whose C++ `grad_fn` nodes hold
+        `_CheckpointFrame` unpack hooks. If `.backward()` is skipped or aborted, Python's cyclic GC
+        cannot traverse C++ autograd nodes, permanently leaking the checkpoint graph unless these
+        fields are cleared.
         """
         if self.div_terms:
             self.div_terms = [t.detach().float() for t in self.div_terms]
@@ -319,6 +364,9 @@ class LoopContext:
         self.coef.clear()
         self.aux.clear()
         self.router_probs.clear()
+        self.pass_raw_h.clear()
+        self.pass_exit_h.clear()
+        self.coda_call_args.clear()
         if clear_routing:
             self.routing.clear()
 
@@ -614,7 +662,7 @@ class LoopAdapters(nn.Module):
         super().__init__()
         extra = max(spec.num_passes - 1, 1)
         self.gates = nn.Parameter(torch.full((extra, hidden), float(spec.gate_init)))
-        if spec.gate_clamp is not None:
+        if spec.gate_mode == "raw" and spec.gate_clamp is not None:
             lo, hi = float(spec.gate_clamp[0]), float(spec.gate_clamp[1])
             with torch.no_grad():
                 self.gates.clamp_(lo, hi)
@@ -751,6 +799,22 @@ class VirtualLayer(nn.Module):
                     set_pass(1)
                 ctl._cur = prev
 
+        if (
+            ctl.spec.capture_pass_hiddens
+            and s.r == 0
+            and s.phys >= ctl.spec.core_end
+            and not _in_backward()
+        ):
+            cap_kw: dict[str, Any] = {}
+            for k_arg, v_arg in kwargs.items():
+                if k_arg in ("past_key_values", "cache_params", "past_key_value"):
+                    cap_kw[k_arg] = None
+                elif k_arg == "use_cache":
+                    cap_kw[k_arg] = False
+                else:
+                    cap_kw[k_arg] = _detach_coda_arg(v_arg)
+            ctx.coda_call_args[s.phys] = (tuple(_detach_coda_arg(a) for a in args), cap_kw)
+
         if ctl.spec.checkpoint and self.training and torch.is_grad_enabled():
             out = checkpoint(run, x, use_reentrant=False)
         else:
@@ -759,8 +823,13 @@ class VirtualLayer(nn.Module):
         ctl._tuple_out = is_tuple
         ctl._tuple_extra = (len(out) - 1) if is_tuple else 0
         h = out[0] if is_tuple else out
-        if s.exit and r >= 2:
-            h = ctl._combine(ctx, h, r)
+        if s.exit:
+            if ctl.spec.capture_pass_hiddens and not _in_backward():
+                ctx.pass_raw_h[r] = h
+            if r >= 2:
+                h = ctl._combine(ctx, h, r)
+            if ctl.spec.capture_pass_hiddens and not _in_backward():
+                ctx.pass_exit_h[r] = h
         return (h, *out[1:]) if is_tuple else h
 
 
@@ -810,8 +879,14 @@ class LoopController:
         ).to(device=ref.device, dtype=adapter_dtype)
         tm.loop_adapters = self.adapters
         self.active_passes = spec.num_passes
+        self._gate_floor: float | None = (
+            float(spec.gate_floor_end)
+            if spec.gate_floor_end is not None
+            else (float(spec.gate_floor_start) if spec.gate_floor_start is not None else None)
+        )
         self.ctx = LoopContext()
         self._cur: tuple[LoopContext, int] | None = None
+        self._in_aux_coda: bool = False
         self._tuple_out = False
         self._tuple_extra = 0
         self._hooks: list[Any] = []
@@ -1189,16 +1264,186 @@ class LoopController:
         if self.spec.mor_target_depth is not None:
             ctx.aux["mor_depth"] = self.spec.mor_aux_weight * (exp_depth.mean() - self.spec.mor_target_depth) ** 2
 
+    def _gate_bounds(self) -> tuple[float, float]:
+        base_lo = float(self.spec.gate_clamp[0]) if self.spec.gate_clamp is not None else 0.0
+        hi = float(self.spec.gate_clamp[1]) if self.spec.gate_clamp is not None else 1.0
+        lo = max(base_lo, float(self._gate_floor)) if self._gate_floor is not None else base_lo
+        lo = min(lo, hi)
+        return lo, hi
+
+    def effective_gate(self, r: int) -> torch.Tensor:
+        """Compute the effective pass-exit gate `alpha_r` for pass `r >= 2` under `spec.gate_mode`."""
+        idx = int(r) - 2
+        if idx < 0 or idx >= self.adapters.gates.shape[0]:
+            raise ValueError(
+                f"effective_gate pass r must be in [2, {self.adapters.gates.shape[0] + 1}], got {r}"
+            )
+        gate = self.adapters.gates[idx]
+        mode = self.spec.gate_mode
+        if mode == "raw":
+            if self.spec.gate_clamp is not None:
+                lo, hi = self._gate_bounds()
+                return gate.clamp(lo, hi)
+            if self._gate_floor is not None:
+                return gate.clamp(min=float(self._gate_floor))
+            return gate
+        lo, hi = self._gate_bounds()
+        g = upcast(gate)
+        span = hi - lo
+        if mode == "sigmoid":
+            eff = lo + span * torch.sigmoid(g)
+        elif mode == "softplus_floor":
+            eff = lo + span * torch.tanh(F.softplus(g) / 2.0)
+        else:
+            raise ValueError(f"unknown gate_mode: {mode!r}")
+        return eff.to(gate.dtype)
+
     def _combine(self, ctx: LoopContext, h: torch.Tensor, r: int) -> torch.Tensor:
         start = ctx.start[r]
-        gate = self.adapters.gates[r - 2]
-        if self.spec.gate_clamp is not None:
-            lo, hi = float(self.spec.gate_clamp[0]), float(self.spec.gate_clamp[1])
-            gate = gate.clamp(lo, hi)
+        gate = self.effective_gate(r)
         coef = gate.to(h.dtype)
         if r in ctx.coef:
             coef = coef * ctx.coef[r].to(h.dtype)
         return start + coef * (h - start)
+
+    def forward_coda_from_core(self, h_core: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        """Run physical coda layers `[core_end, num_layers)` + `text_model.norm` on `h_core`.
+
+        Reuses the per-layer attention/position kwargs captured during the active forward pass
+        (supporting both HF `Qwen3_5MoeTextModel` per-layer-type `attention_mask` and `ToyTextModel`),
+        with cache arguments stripped so active caches are never mutated. Falls back to constructing
+        `position_ids` / `position_embeddings` via `text_model.rotary_emb` if invoked standalone.
+        """
+        tm = self.parts.text_model
+        coda_slots = [s for s in self.schedule if s.r == 0 and s.phys >= self.spec.core_end]
+        use_ckpt = bool(self.spec.checkpoint and tm.training and torch.is_grad_enabled() and h_core.requires_grad)
+        seqlen = int(h_core.shape[1])
+
+        fallback_kw: dict[str, Any] = {}
+        if coda_slots and any(s.phys not in self.ctx.coda_call_args for s in coda_slots):
+            bsz = int(h_core.shape[0])
+            pos_ids = kwargs.get("position_ids")
+            if pos_ids is None:
+                cache_pos = kwargs.get("cache_position")
+                if isinstance(cache_pos, torch.Tensor):
+                    pos_ids = cache_pos.unsqueeze(0).expand(bsz, -1) if cache_pos.ndim == 1 else cache_pos
+                else:
+                    cache_pos = torch.arange(seqlen, device=h_core.device)
+                    pos_ids = cache_pos.unsqueeze(0).expand(bsz, -1)
+                    fallback_kw["cache_position"] = cache_pos
+                fallback_kw["position_ids"] = pos_ids
+            if "position_embeddings" not in kwargs:
+                rot = getattr(tm, "rotary_emb", None)
+                if callable(rot):
+                    fallback_kw["position_embeddings"] = rot(h_core, pos_ids)
+
+        coda_lsa_lens: list[tuple[Any, int]] = []
+        coda_hssd_lens: list[tuple[Any, int]] = []
+        seen_lsa: set[int] = set()
+        seen_hssd: set[int] = set()
+        for s in coda_slots:
+            inner = self._orig["layers"][s.phys]
+            for mod in inner.modules():
+                lsa_ix = getattr(mod, "lsa_indexer", None)
+                if (
+                    lsa_ix is not None
+                    and id(lsa_ix) not in seen_lsa
+                    and isinstance(getattr(lsa_ix, "pending", None), list)
+                ):
+                    seen_lsa.add(id(lsa_ix))
+                    coda_lsa_lens.append((lsa_ix, len(lsa_ix.pending)))
+                hssd_ad = getattr(mod, "hssd_adapter", None)
+                if (
+                    hssd_ad is not None
+                    and id(hssd_ad) not in seen_hssd
+                    and isinstance(getattr(hssd_ad, "_pending_aux", None), list)
+                ):
+                    seen_hssd.add(id(hssd_ad))
+                    coda_hssd_lens.append((hssd_ad, len(hssd_ad._pending_aux)))
+
+        h = h_core
+        prev_outer_aux = self._in_aux_coda
+        self._in_aux_coda = True
+        try:
+            for s in coda_slots:
+                inner = self._orig["layers"][s.phys]
+                idx_mods = modules_with_layer_idx(inner)
+                attn_mod = getattr(inner, "self_attn", None)
+                captured = self.ctx.coda_call_args.get(s.phys)
+                if captured is not None:
+                    c_args, c_kw = captured
+                    call_kw = dict(c_kw)
+                    call_kw.update(kwargs)
+                else:
+                    c_args = ()
+                    call_kw = dict(fallback_kw)
+                    call_kw.update(kwargs)
+                for ck in ("past_key_values", "cache_params", "past_key_value"):
+                    if ck in call_kw and ck not in kwargs:
+                        call_kw[ck] = None
+                if "use_cache" in call_kw and "use_cache" not in kwargs:
+                    call_kw["use_cache"] = False
+                no_cache = (
+                    call_kw.get("past_key_values") is None
+                    and call_kw.get("cache_params") is None
+                    and call_kw.get("past_key_value") is None
+                )
+                if no_cache and "attention_mask" not in kwargs and "attention_mask" in call_kw:
+                    am = call_kw["attention_mask"]
+                    if isinstance(am, torch.Tensor) and am.ndim >= 2 and am.shape[-1] > seqlen:
+                        call_kw["attention_mask"] = am[..., -seqlen:]
+                    elif isinstance(am, dict):
+                        call_kw["attention_mask"] = {
+                            mk: (
+                                mv[..., -seqlen:]
+                                if isinstance(mv, torch.Tensor) and mv.ndim >= 2 and mv.shape[-1] > seqlen
+                                else mv
+                            )
+                            for mk, mv in am.items()
+                        }
+
+                def _run_coda(
+                    inp: torch.Tensor,
+                    _inner: nn.Module = inner,
+                    _idx_mods: list[nn.Module] = idx_mods,
+                    _cache_idx: int = s.cache_idx,
+                    _attn_mod: nn.Module | None = attn_mod,
+                    _args: tuple[Any, ...] = c_args,
+                    _kw: dict[str, Any] = call_kw,
+                ) -> Any:
+                    prev_cur = self._cur
+                    prev_in_aux = self._in_aux_coda
+                    self._cur = None
+                    self._in_aux_coda = True
+                    for m in _idx_mods:
+                        m.layer_idx = _cache_idx
+                    lsa_ix = getattr(_attn_mod, "lsa_indexer", None) if _attn_mod is not None else None
+                    set_pass = getattr(lsa_ix, "set_current_pass", None) if lsa_ix is not None else None
+                    if callable(set_pass):
+                        set_pass(1)
+                    try:
+                        return _inner(inp, *_args, **_kw)
+                    finally:
+                        if callable(set_pass):
+                            set_pass(1)
+                        self._cur = prev_cur
+                        self._in_aux_coda = prev_in_aux
+
+                out = checkpoint(_run_coda, h, use_reentrant=False) if use_ckpt else _run_coda(h)
+                h = out[0] if isinstance(out, tuple) else out
+        finally:
+            self._in_aux_coda = prev_outer_aux
+            for lsa_ix, n_before in coda_lsa_lens:
+                if len(lsa_ix.pending) > n_before:
+                    del lsa_ix.pending[n_before:]
+            for hssd_ad, n_before in coda_hssd_lens:
+                if len(hssd_ad._pending_aux) > n_before:
+                    del hssd_ad._pending_aux[n_before:]
+
+        norm = getattr(tm, "norm", None)
+        if isinstance(norm, nn.Module):
+            h = norm(h)
+        return h
 
     # ------------------------------------------------------------------ public API
     @property
@@ -1215,7 +1460,23 @@ class LoopController:
         self.active_passes = r
 
     def set_step(self, step: int, total_steps: int) -> float | None:
-        """Update scheduled `LoopBridge` anchor cap for training step `step` of `total_steps`."""
+        """Update scheduled `LoopBridge` anchor cap and optional `gate_floor` for `step` of `total_steps`."""
+        gf_start = self.spec.gate_floor_start
+        gf_end = self.spec.gate_floor_end
+        if gf_start is not None and gf_end is not None:
+            gf_frac = float(self.spec.gate_floor_anneal_frac)
+            gf_denom = max(1.0, float(total_steps) * gf_frac)
+            gf_p = min(1.0, max(0.0, float(step) / gf_denom))
+            self._gate_floor = float(gf_end) + 0.5 * (float(gf_start) - float(gf_end)) * (
+                1.0 + math.cos(math.pi * gf_p)
+            )
+        elif gf_end is not None:
+            self._gate_floor = float(gf_end)
+        elif gf_start is not None:
+            self._gate_floor = float(gf_start)
+        else:
+            self._gate_floor = None
+
         start = self.spec.bridge_anchor_max_start
         end = self.spec.bridge_anchor_max_end
         if start is not None and end is not None:
@@ -1323,8 +1584,10 @@ class LoopController:
             bridge = self.adapters.bridge
             if bridge._anchor_cap is not None:
                 s["loop/bridge_anchor_cap"] = float(bridge._anchor_cap)
+            if self._gate_floor is not None:
+                s["loop/gate_floor"] = float(self._gate_floor)
             for i in range(self.spec.num_passes - 1):
-                g_i = self.adapters.gates[i].detach().float()
+                g_i = self.effective_gate(i + 2).detach().float()
                 s[f"loop/gate_abs_mean_p{i + 2}"] = float(g_i.abs().mean())
                 s[f"loop/gate_mean_p{i + 2}"] = float(g_i.mean())
                 s[f"loop/gate_min_p{i + 2}"] = float(g_i.min())

@@ -29,6 +29,7 @@ import time
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 
 from ..debug import cuda_mem_brief, require, stage
 from ..utils.tf32 import configure_tf32
@@ -41,7 +42,7 @@ from .distill import (
     run_layerwise_warmup_microstep,
 )
 from .long_calib import prefix_suffix_calibration_step
-from .loss import lm_loss
+from .loss import lm_loss, token_logprobs
 from .optim import FusedStepOptimizer, defer_micro_step
 from .stack import Stack, build_stack
 
@@ -792,6 +793,136 @@ class LMTrainer:
         }
         return losses, int(cbatch["input_ids"].numel())
 
+    def _direct_h2_coda_weight(self, step: int, total_steps: int) -> float:
+        w_start = float(self.tcfg.get("direct_h2_coda_weight", 0.0) or 0.0)
+        if w_start <= 0.0:
+            return 0.0
+        w_min = float(self.tcfg.get("direct_h2_coda_min_weight", 0.0) or 0.0)
+        denom = max(1.0, float(total_steps))
+        p = min(1.0, max(0.0, float(step) / denom))
+        return w_min + 0.5 * (w_start - w_min) * (1.0 + math.cos(math.pi * p))
+
+    def _resolve_surprisal_clamp(self) -> tuple[float, float]:
+        raw = self.tcfg.get("surprisal_clamp", [0.25, 4.0])
+        if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+            raise ValueError(f"train.surprisal_clamp must be a 2-element [lo, hi] sequence, got {raw!r}")
+        lo, hi = float(raw[0]), float(raw[1])
+        if not (math.isfinite(lo) and math.isfinite(hi) and 0.0 <= lo <= hi):
+            raise ValueError(f"train.surprisal_clamp must satisfy finite 0 <= lo <= hi, got {(lo, hi)!r}")
+        return lo, hi
+
+    def _d1_hidden_for_surprisal(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
+        st = self.stack
+        if st.loop is not None and 1 in st.loop.ctx.pass_exit_h:
+            return st.loop.forward_coda_from_core(st.loop.ctx.pass_exit_h[1].detach())
+        if st.loop is not None:
+            prev_p = st.loop.active_passes
+            prev_ctx = st.loop.ctx
+            try:
+                st.loop.set_active_passes(1)
+                return st.hidden(batch["input_ids"], batch.get("position_ids"))
+            finally:
+                st.loop.set_active_passes(prev_p)
+                st.loop.ctx = prev_ctx
+        return st.hidden(batch["input_ids"], batch.get("position_ids"))
+
+    def _surprisal_weighted_ce(
+        self,
+        h: torch.Tensor,
+        batch: dict[str, torch.Tensor],
+        *,
+        clamp: tuple[float, float],
+        chunk_size: int = 4096,
+    ) -> tuple[torch.Tensor, torch.Tensor, float, float]:
+        st = self.stack
+        labels = batch["labels"]
+        h_shift = h[:, :-1]
+        y_shift = labels[:, 1:]
+        valid = y_shift != -100
+        ntok = valid.sum()
+        idx = valid.reshape(-1).nonzero(as_tuple=True)[0]
+        if idx.numel() == 0:
+            zero = h_shift.float().sum() * 0.0
+            return zero, ntok, 1.0, 0.0
+        yv = y_shift.reshape(-1).index_select(0, idx)
+        with torch.no_grad():
+            h_d1 = self._d1_hidden_for_surprisal(batch)
+            h1_flat = h_d1[:, :-1].reshape(-1, h_d1.shape[-1]).index_select(0, idx)
+            ce_d1 = -token_logprobs(h1_flat, st.lm_head_weight, yv, chunk_size=chunk_size)
+            ce_d1_mean = ce_d1.mean()
+            lo, hi = clamp
+            w_tok = (ce_d1 / ce_d1_mean.clamp_min(1e-6)).clamp(lo, hi).detach()
+            w_max = float(w_tok.max())
+            ce_d1_val = float(ce_d1_mean)
+        h2_flat = h_shift.reshape(-1, h_shift.shape[-1]).index_select(0, idx)
+        ce_d2 = -token_logprobs(h2_flat, st.lm_head_weight, yv, chunk_size=chunk_size)
+        loss = (ce_d2 * w_tok.to(ce_d2.dtype)).mean()
+        return loss, ntok, w_max, ce_d1_val
+
+    def _run_lm_microstep(
+        self,
+        batch: dict[str, torch.Tensor],
+        *,
+        accum: int,
+        aux_w: dict[str, Any],
+        impl: str,
+        depth: int,
+        direct_h2_coda_w: float = 0.0,
+        surprisal_on: bool = False,
+        surprisal_clamp: tuple[float, float] = (0.25, 4.0),
+        losses: dict[str, float],
+        step_metrics: dict[str, float],
+    ) -> int:
+        st = self.stack
+        ce_chunk_size = int(self.tcfg.get("loss_chunk_size", 4096))
+        try:
+            h = st.hidden(batch["input_ids"], batch.get("position_ids"))
+            # Collect backbone/loop aux losses before auxiliary coda passes so queues stay isolated.
+            aux_items = st.aux_losses()
+            if surprisal_on and depth >= 2:
+                loss, ntok, w_max, ce_d1_val = self._surprisal_weighted_ce(
+                    h, batch, clamp=surprisal_clamp, chunk_size=ce_chunk_size
+                )
+                step_metrics["train/surprisal_w_max"] = max(
+                    step_metrics.get("train/surprisal_w_max", 0.0), w_max
+                )
+                step_metrics["train/surprisal_ce_d1"] = (
+                    step_metrics.get("train/surprisal_ce_d1", 0.0) + ce_d1_val / accum
+                )
+            else:
+                loss, ntok = lm_loss(h, st.lm_head_weight, batch["labels"], impl=impl)
+
+            total = loss
+            if (
+                direct_h2_coda_w > 0.0
+                and st.loop is not None
+                and depth >= 2
+                and 2 in st.loop.ctx.pass_raw_h
+            ):
+                h_direct = st.loop.forward_coda_from_core(st.loop.ctx.pass_raw_h[2])
+                loss_direct, _ = lm_loss(h_direct, st.lm_head_weight, batch["labels"], impl=impl)
+                total = total + float(direct_h2_coda_w) * loss_direct
+                losses["direct_h2_coda"] = (
+                    losses.get("direct_h2_coda", 0.0) + float(loss_direct.detach()) / accum
+                )
+                step_metrics["train/direct_h2_coda_w"] = float(direct_h2_coda_w)
+
+            aux_total = 0.0
+            for name, a in aux_items.items():
+                w_a = float(aux_w.get(name, 1.0))
+                total = total + w_a * a
+                a_val = float(a.detach())
+                losses[name] = losses.get(name, 0.0) + a_val / accum
+                aux_total += w_a * a_val
+
+            (total / accum).backward()
+            losses["lm"] = losses.get("lm", 0.0) + float(loss.detach()) / accum
+            losses["aux"] = losses.get("aux", 0.0) + aux_total / accum
+            return int(ntok)
+        finally:
+            if st.loop is not None and callable(getattr(st.loop, "release_graph", None)):
+                st.loop.release_graph()
+
     def _run_bptt_microstep(
         self,
         bptt_runner: SegmentedKVBPTTRunner,
@@ -799,10 +930,89 @@ class LMTrainer:
         *,
         accum: int,
         aux_w: dict[str, Any],
+        direct_h2_coda_w: float | None = None,
+        surprisal_on: bool | None = None,
+        surprisal_clamp: tuple[float, float] | None = None,
+        step_metrics: dict[str, float] | None = None,
     ) -> dict[str, float]:
         st = self.stack
         sig = inspect.signature(bptt_runner.run_step)
         supports_loss_scale = "loss_scale" in sig.parameters
+
+        total_steps = int(self.tcfg.get("steps", 1000))
+        w_direct = (
+            self._direct_h2_coda_weight(self.step, total_steps)
+            if direct_h2_coda_w is None
+            else float(direct_h2_coda_w)
+        )
+        use_surprisal = (
+            bool(self.tcfg.get("surprisal_weight_from_d1", False))
+            if surprisal_on is None
+            else bool(surprisal_on)
+        )
+        s_clamp = self._resolve_surprisal_clamp() if surprisal_clamp is None else surprisal_clamp
+        depth_cur = int(st.loop.active_passes) if st.loop is not None else 1
+        stage_u1_active = depth_cur >= 2 and (w_direct > 0.0 or use_surprisal)
+        if stage_u1_active and st.loop is not None and not st.loop.spec.capture_pass_hiddens:
+            st.loop.spec.capture_pass_hiddens = True
+
+        u1_ce_wsum = 0.0
+        u1_direct_wsum = 0.0
+        u1_valid_toks = 0
+        u1_surprisal_max: list[float] = []
+        u1_surprisal_ce: list[float] = []
+        loss_fn_arg: Any = None
+        if stage_u1_active:
+            impl = str(self.tcfg.get("loss_impl", "auto"))
+            ce_chunk_size = int(self.tcfg.get("loss_chunk_size", 4096))
+
+            def _u1_bptt_loss_fn(
+                _seg_idx: int,
+                seg_logits: torch.Tensor,
+                seg_ids: torch.Tensor,
+                seg_targets: torch.Tensor | None,
+            ) -> torch.Tensor | None:
+                nonlocal u1_ce_wsum, u1_direct_wsum, u1_valid_toks
+                if seg_targets is None or seg_targets.numel() == 0:
+                    return None
+                t_tgt = int(seg_targets.shape[1])
+                logits_use = seg_logits[:, :t_tgt]
+                valid = seg_targets != -100
+                idx = valid.reshape(-1).nonzero(as_tuple=True)[0]
+                if idx.numel() == 0:
+                    return logits_use.float().sum() * 0.0
+                n_v = int(idx.numel())
+                yv = seg_targets.reshape(-1).index_select(0, idx)
+                logits_v = logits_use.reshape(-1, logits_use.shape[-1]).index_select(0, idx).float()
+                ce_d2 = F.cross_entropy(logits_v, yv, reduction="none")
+                if use_surprisal:
+                    with torch.no_grad():
+                        if st.loop is not None and 1 in st.loop.ctx.pass_exit_h:
+                            h_d1 = st.loop.forward_coda_from_core(st.loop.ctx.pass_exit_h[1].detach())
+                        else:
+                            h_d1 = self._d1_hidden_for_surprisal({"input_ids": seg_ids, "labels": seg_targets})
+                        h1_flat = h_d1[:, :t_tgt].reshape(-1, h_d1.shape[-1]).index_select(0, idx)
+                        ce_d1 = -token_logprobs(h1_flat, st.lm_head_weight, yv, chunk_size=ce_chunk_size)
+                        ce_d1_mean = ce_d1.mean()
+                        w_tok = (ce_d1 / ce_d1_mean.clamp_min(1e-6)).clamp(s_clamp[0], s_clamp[1]).detach()
+                        u1_surprisal_max.append(float(w_tok.max()))
+                        u1_surprisal_ce.append(float(ce_d1_mean))
+                    seg_ce = (ce_d2 * w_tok.to(ce_d2.dtype)).mean()
+                else:
+                    seg_ce = ce_d2.mean()
+                u1_ce_wsum += n_v * float(seg_ce.detach())
+                u1_valid_toks += n_v
+                seg_loss = seg_ce
+                if w_direct > 0.0 and st.loop is not None and 2 in st.loop.ctx.pass_raw_h:
+                    h_direct = st.loop.forward_coda_from_core(st.loop.ctx.pass_raw_h[2])[:, :t_tgt]
+                    loss_direct, _ = lm_loss(
+                        h_direct, st.lm_head_weight, seg_targets, impl=impl, shift=False
+                    )
+                    seg_loss = seg_loss + w_direct * loss_direct
+                    u1_direct_wsum += n_v * float(loss_direct.detach())
+                return seg_loss
+
+            loss_fn_arg = _u1_bptt_loss_fn
 
         scale_hooks: list[Any] = []
         extra_kw: dict[str, Any] = {}
@@ -819,7 +1029,7 @@ class LMTrainer:
                 res = bptt_runner.run_step(
                     batch["input_ids"],
                     labels=batch["labels"],
-                    loss_fn=None,
+                    loss_fn=loss_fn_arg,
                     backward=True,
                     hssd_aux_weight=float(aux_w.get("hssd_budget", 1.0)) if st.hssd is not None else 0.0,
                     lsa_aux_weight=float(aux_w.get("lsa_kl", 1.0)),
@@ -834,13 +1044,25 @@ class LMTrainer:
                     ad.clear_aux()
 
         out: dict[str, float] = {
-            "lm": float(res.ce_loss),
+            "lm": (u1_ce_wsum / u1_valid_toks) if (stage_u1_active and u1_valid_toks > 0) else float(res.ce_loss),
             "aux": float(res.aux_loss),
             "total": float(res.total_loss),
             "bptt_segments": float(res.num_segments),
             "bptt_replayed_tokens": float(res.stats.get("bptt/mean_replayed_tokens", 0.0)),
             "bptt_offload_to_cpu": float(res.stats.get("bptt/offload_to_cpu", 0.0)),
         }
+        if stage_u1_active and w_direct > 0.0 and u1_valid_toks > 0:
+            out["direct_h2_coda"] = u1_direct_wsum / u1_valid_toks
+            if step_metrics is not None:
+                step_metrics["train/direct_h2_coda_w"] = float(w_direct)
+        if u1_surprisal_max and step_metrics is not None:
+            step_metrics["train/surprisal_w_max"] = max(
+                step_metrics.get("train/surprisal_w_max", 0.0), *u1_surprisal_max
+            )
+            step_metrics["train/surprisal_ce_d1"] = (
+                step_metrics.get("train/surprisal_ce_d1", 0.0)
+                + (sum(u1_surprisal_ce) / len(u1_surprisal_ce)) / accum
+            )
         for comp_k, stat_k in (
             ("lsa_kl", "bptt/lsa_kl"),
             ("loop_aux", "bptt/loop_aux"),
@@ -874,6 +1096,11 @@ class LMTrainer:
         aux_w = dict(t.get("aux_weights") or {})
         impl = t.get("loss_impl", "auto")
         pass_pos = bool(t.get("pass_position_ids", False))
+        direct_h2_coda_start = float(t.get("direct_h2_coda_weight", 0.0) or 0.0)
+        surprisal_on = bool(t.get("surprisal_weight_from_d1", False))
+        surprisal_clamp = self._resolve_surprisal_clamp() if surprisal_on else (0.25, 4.0)
+        if (direct_h2_coda_start > 0.0 or surprisal_on) and st.loop is not None:
+            st.loop.spec.capture_pass_hiddens = True
 
         distill_raw = dict(self.cfg.get("distill") or {})
         distill_on = bool(distill_raw.get("enabled", False))
@@ -950,6 +1177,8 @@ class LMTrainer:
                     st.loop.set_step(self.step, steps)
                 depth = st.loop.sample_active_passes(self.rng) if st.loop is not None else 1
                 losses: dict[str, float] = {}
+                step_metrics: dict[str, float] = {}
+                w_direct = self._direct_h2_coda_weight(self.step, steps) if direct_h2_coda_start > 0.0 else 0.0
 
                 if distill_on and distill_cfg is not None and self.shared_teacher is not None:
                     losses, step_toks = self._run_distill_step(
@@ -972,32 +1201,41 @@ class LMTrainer:
                         self.opt.set_boundary(k == accum - 1)
                         seq_len_cur = int(batch["input_ids"].shape[1])
                         if bptt_runner is not None and seq_len_cur >= bptt_min_seq_len:
-                            b_stats = self._run_bptt_microstep(bptt_runner, batch, accum=accum, aux_w=aux_w)
+                            b_stats = self._run_bptt_microstep(
+                                bptt_runner,
+                                batch,
+                                accum=accum,
+                                aux_w=aux_w,
+                                direct_h2_coda_w=w_direct,
+                                surprisal_on=surprisal_on,
+                                surprisal_clamp=surprisal_clamp,
+                                step_metrics=step_metrics,
+                            )
                             for bk, bv in b_stats.items():
                                 losses[bk] = losses.get(bk, 0.0) + bv / accum
                             n = int(batch["input_ids"].numel())
                         else:
-                            h = st.hidden(batch["input_ids"], batch.get("position_ids"))
-                            loss, ntok = lm_loss(h, st.lm_head_weight, batch["labels"], impl=impl)
-                            total = loss
-                            aux_total = 0.0
-                            for name, a in st.aux_losses().items():
-                                w_a = float(aux_w.get(name, 1.0))
-                                total = total + w_a * a
-                                a_val = float(a.detach())
-                                losses[name] = losses.get(name, 0.0) + a_val / accum
-                                aux_total += w_a * a_val
-                            (total / accum).backward()
-                            if st.loop is not None and callable(getattr(st.loop, "release_graph", None)):
-                                st.loop.release_graph()
-                            losses["lm"] = losses.get("lm", 0.0) + float(loss.detach()) / accum
-                            losses["aux"] = losses.get("aux", 0.0) + aux_total / accum
-                            n = int(ntok)
+                            n = self._run_lm_microstep(
+                                batch,
+                                accum=accum,
+                                aux_w=aux_w,
+                                impl=impl,
+                                depth=depth,
+                                direct_h2_coda_w=w_direct,
+                                surprisal_on=surprisal_on,
+                                surprisal_clamp=surprisal_clamp,
+                                losses=losses,
+                                step_metrics=step_metrics,
+                            )
                         if lcalib_on:
                             losses["long_calib_active"] = 0.0
                         self.tokens_seen += int(batch["input_ids"].numel())
                         tok_log += int(batch["input_ids"].numel())
-                        if not math.isfinite(losses["lm"]) or not math.isfinite(losses.get("aux", 0.0)):
+                        if (
+                            not math.isfinite(losses["lm"])
+                            or not math.isfinite(losses.get("aux", 0.0))
+                            or not math.isfinite(losses.get("direct_h2_coda", 0.0))
+                        ):
                             raise FloatingPointError(f"non-finite LM loss at step {self.step} (micro {k}, {n} tokens)")
 
                 ostats = self.opt.step()
@@ -1007,6 +1245,7 @@ class LMTrainer:
                     dt = time.time() - t_log
                     last = {
                         **{f"loss/{k}": v for k, v in losses.items()},
+                        **step_metrics,
                         "depth": depth,
                         "tok_per_s": tok_log / max(dt, 1e-6),
                         "tokens_seen": self.tokens_seen,

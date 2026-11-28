@@ -1,0 +1,148 @@
+# Stage U1 (`s2_v4_opt_ab_loop_unlock`) - Frozen-`d=1` Option A+B 64-Layer Loop-Gate Unlock on 96 GB GDDR7 ECC VRAM.
+# Architecture: [0,12) x1 + [12,36) x2 + [36,40) x1 = 64 virtual layers on top of the winning Option A 40L (`d=1`)
+# checkpoint (`runs/s3_opt_a_block_attn_calib`; override with `train.init_from=runs/s4_opt_a_d1_rl_v2` once RL promotes).
+# Breaks the 67x bilinear saddle-point inertia observed on `s2_v3_loop64_mhc` (`|alpha_2| = 0.0155`) while guaranteeing
+# bit-exact 0.00% regression on 40L (`d=1`) by freezing 100% of base, GDN-2, D-LSA, MoE experts, and norm parameters:
+#   * `trainable: []`, `train_gdn2: false`, `train_lsa: false`, `train_loop_adapters: true`, `sha256_frozen_experts: true`.
+#   * `gate_mode: softplus_floor` + `gate_floor_start: 0.05 -> gate_floor_end: 0.02`: eliminates the hard-0 dead-zone
+#     and guarantees strictly non-zero gradients across all channels.
+#   * `no_decay_patterns` zeros weight decay on `loop_adapters.gates` (previously decayed at 0.01 as a 2D `[R-1, D]` tensor).
+#   * `direct_h2_coda_weight: 0.25 -> 0.0` (cosine): routes `ctx.pass_raw_h[2]` through frozen Coda + `lm_head`, restoring
+#     full 1.0x gradients into `LoopBridge` / `PassAttnAdapters` / `PassRouterAdapters` even at small `|alpha_2|`.
+#   * `surprisal_weight_from_d1: true` (`surprisal_clamp: [0.25, 4.0]`): upweights high-surprisal reasoning tokens using
+#     detached `d=1` Coda CE from `ctx.pass_exit_h[1]` (zero extra core pass cost).
+#   * 100% permissive clean-room reasoning-heavy data mix, `holdout_mod: 100`, 13-gram decontaminated, 16K seq_len.
+_base_: [../base.yaml, ../model/qwen36_nvfp4.yaml]
+stage: s2_v4_opt_ab_loop_unlock
+stage_type: lm
+run: {name: s2_v4_opt_ab_loop_unlock}
+
+model:
+  yarn_target_len: 1048576
+
+loop:
+  enabled: true
+  prelude_end: 12
+  core_end: 36
+  num_passes: 2
+  target_virtual_layers: 64
+  kv_share: true
+  bridge_init: [0.05, 0.25, 0.70]
+  bridge_rank: 256
+  bridge_mode: subspace
+  bridge_up_std: 0.01
+  bridge_drop_raw_h_prev: true
+  bridge_rms_preserve: true
+  bridge_anchor_max_start: 0.25
+  bridge_anchor_max_end: 0.20
+  bridge_anchor_anneal_frac: 0.60
+  bridge_anchor_aux_weight: 0.10
+  gate_mode: softplus_floor
+  gate_floor_start: 0.05
+  gate_floor_end: 0.02
+  gate_floor_anneal_frac: 0.50
+  gate_init: -3.0
+  capture_pass_hiddens: true
+  attn_adapter_rank: 64
+  step_embedding: true
+  per_pass_router: true
+  router_adapter_rank: 32
+  router_repel_init: 0.0
+  router_diversity_weight: 0.0
+  mor: false
+  write_mask: true
+  checkpoint: true
+  train_pass_probs: [0.0, 1.0]
+
+gdn2:
+  enabled: true
+  rank: 64
+  chunk_size: 64
+  decay_log_min: -3.0
+  decay_log_max: 0.5
+  qed_enabled: false
+  neg_eigval_max_boost: 0.0
+  backend: auto
+
+hssd:
+  enabled: false
+
+lsa:
+  enabled: true
+  mode: sparse
+  compact_active_slots: true
+  max_selected_keys: 768
+  num_query_passes: 1
+  index_dim: 64
+  index_on: nope
+  pool: 4
+  block_size: 512
+  avg_bucket_keys: 8
+  max_bucket_keys: 32
+  num_select: 64
+  window: 512
+  sinks: 64
+  search: flat
+  temperature: 0.1
+  query_chunk: 256
+
+bptt:
+  enabled: false
+
+experts:
+  enabled: false
+
+train:
+  init_from: runs/s3_opt_a_block_attn_calib
+  steps: 500
+  micro_batch: 1
+  grad_accum: 8
+  log_every: 5
+  ckpt_every: 25
+  eval_every: 50
+  sha256_frozen_experts: true
+  train_loop_adapters: true
+  train_hssd: false
+  train_gdn2: false
+  train_lsa: false
+  trainable: []
+  allowed_groups: [loop_adapters]
+  direct_h2_coda_weight: 0.25
+  direct_h2_coda_min_weight: 0.0
+  surprisal_weight_from_d1: true
+  surprisal_clamp: [0.25, 4.0]
+  aux_weights:
+    _replace_: true
+    loop_aux: 1.0
+    lsa_kl: 0.0
+  optim:
+    lr: 3.0e-4
+    weight_decay: 0.01
+    warmup_steps: 25
+    fused: false
+    max_grad_norm: 1.0
+    no_decay_patterns:
+      - "loop_adapters\\.gates$"
+      - "\\.gamma$"
+      - "\\.s_null_raw$"
+    lr_mult:
+      _replace_: true
+      "loop_adapters\\.gates$": 3.0
+      loop_adapters: 1.0
+
+data:
+  seq_len: 16384
+  respect_doc_boundaries: true
+  holdout_mod: 100
+  holdout_eval_buckets: 2
+  sources:
+    - {name: openthoughts3, weight: 0.35}
+    - {name: nemotron_post, weight: 0.30}
+    - {name: loop64_fable_sirsi, weight: 0.15}
+    - {name: arc_agi2_train, weight: 0.10}
+    - {name: finepdfs_mix, weight: 0.10}
+  decontaminate: {enabled: true, ngram: 13, groups: [aime_2026, gpqa, hle, arc_agi_2, kernelbench], on_missing: warn}
+
+eval_quick:
+  n_batches: 8
+  depths: [1, 2]

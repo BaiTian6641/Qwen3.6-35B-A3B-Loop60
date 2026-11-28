@@ -111,3 +111,37 @@ flowchart TB
 15. Zhu et al., *Ouro / LoopLM*, `arXiv:2510.25741`, Oct 2025; Cui, *HOLA: A Hippocampus for Linear Attention*, `arXiv:2607.02303`, Jul 2026; Hatamizadeh et al., *GDN-2*, `arXiv:2605.22791`, May 2026.
 16. Behrouz et al. (Google Research), *Titans* (`arXiv:2501.00663`), *Nested Learning / HOPE* (`arXiv:2512.24695`), *Language Models Need Sleep* (`arXiv:2606.03979`); Zhang et al. (Google Cloud), *GUARD* (`arXiv:2611.23476`, Nov 2026).
 17. *SuffixReplay* (`arXiv:2609.33477`), *GSPO* (`arXiv:2507.18071`), *CISPO* (`arXiv:2506.13585`), *Dr. GRPO* (`arXiv:2503.20783`), *RL's Razor* (`arXiv:2509.04259`).
+
+---
+
+## 5. Live Blackwell Empirical Validation (`Qwen3.6-35B-A3B`, `96 GB GDDR7 ECC`)
+
+> **完整实证台账与 Option A+B 融合路线图：** 全部原始指标、Option B (`s2_v3_loop64_mhc@500`) 长上下文与推理评测以及 `Stage U1–U3` 统一执行手册详见 [EMPIRICAL_LEDGER_OPTION_AB_FUSION.md](./EMPIRICAL_LEDGER_OPTION_AB_FUSION.md)。
+
+### 5.1 Live `35B` 连续学习防坍塌实测：`d1_lora` vs. `MoE-Engram + SMF + GUARD G4`
+
+在单卡 Blackwell (`NVIDIA RTX PRO 6000 Blackwell Server Edition`, `96 GB GDDR7 ECC`) 上，固定 `32.212B` NVFP4 路由专家（前后 SHA-256 `e583b63192298dda97c970d70564cac5b00524f9b45a60f418a9fbdebcc4cfaf` 零变动；通用基准 `baseline_general_nll = 1.500165`），对 `5` 个连续事实注入任务流（共 `40` 步连续学习 + 评测）执行严格头对头实测（原始日志：`runs/option_a_v3_upgrades/live_35b_engram_vs_lora.json`）：
+
+| 实测指标（Frozen `35B` NVFP4 MoE, `5` 任务连续流） | 纯稠密 `d1_lora` (`rank=46`) | 稀疏 `MoE-Engram` (`SMF` + Shield 6) | 稀疏 `MoE-Engram` (`SMF + WISE @ 0.85`) |
+| :--- | :---: | :---: | :---: |
+| 可训练 / `d=1` 激活参数 | `18,087,936` / `18,087,936` | `25,579,628` / **`3,735,654` (`4.84×` 更小)** | `25,579,628` / `3,735,654` |
+| 端到端耗时（`40` 步 + 评测） | `110.55 s` | **`93.38 s`（提速 `15.5%`）** | `93.38 s` |
+| Step-0 精确 Logit 差异 | `0.00e+00` | `0.00e+00` | `0.00e+00` |
+| Task-1 习得 NLL $\to$ 终态 NLL（T2–T5 后） | `0.4745` $\to$ `1.1939` | `1.5994` $\to$ `1.6934` | `1.5994` $\to$ `3.0155` |
+| **Task-1 遗忘增量** *(越低越好)* | **`+0.7194` nats** | **`+0.0940` nats（遗忘降低 `7.65×`）** | *(被门控关闭，见下)* |
+| **通用表征相对 RMS 漂移轨迹（T1$\to$T5）** | `15.47% -> 28.06% -> 38.84% -> 42.71% ->` **`46.29%`** | `18.23% -> 19.92% -> 21.87% -> 21.97% ->` **`24.30%`** | **`0.0000%`** |
+| **通用领域 NLL 漂移（`Δ NLL_gen`, 8 探针）** | **`+0.05207`** | **`+0.02908`（降低 `1.79×`）** | **`+0.000000`** |
+| **`GUARD G4` `Soft-HURT` 拒绝回滚误差** | N/A | **`0.00e+00`** (`rolled_back=True`) | **`0.00e+00`** |
+| 峰值显存（`96 GB GDDR7 ECC`） | `65.21 GiB` | `65.52 GiB` | `65.52 GiB` |
+
+- **核心验证结论：** 在 `35B` 实战规模上直接复现 `SMF` (`2510.15103`) 与 `LoRA vs. N-gram` (`2610.14921`) 定律——纯 `d1_lora` 的通用 RMS 漂移随任务单调叠加至 `46.29%` 且遗忘速度高出 **`7.65×`**；而 `MoE-Engram + SMF` 在 `24.30%` 处进入平台期、耗时快 **`15.5%`**、且 `GUARD G4` 事务回滚达到 **`0.00e+00`** 位级还原。
+- **诚实的 `WISE @ 0.85` 校准教训：** 若仅将整篇文档的平均隐状态作为单个原型并设 `scope_threshold=0.85`，目标任务单个 token 与文档均值的余弦相似度会低于 `0.85`，导致 `WISE` 将 Task-1 一并关断（NLL 回退至基线 `3.0155`）。生产部署严禁使用整文档单均值原型，必须改用 **per-entity / k-means token 簇原型**配合 `scope_threshold ∈ [0.45, 0.60]`。
+
+### 5.2 Live `K0` `Arm (f) SuffixReplay` 与 `Arm (e)` 死区去噪因果证明
+
+基于 `s3_opt_a_block_attn_calib@300`（`N=20`, `d=1`, `seed=42`，原始日志：`runs/option_a_v3_upgrades/k0_suffix_ablation_summary.json`、`runs/option_a_k0_rl/k0_arm_e_summary.json`）：
+
+- **`Arm (e)` 死区去噪因果闭环：** 基准 `bf16` 朴素状态合并（`decay=0.7`）NLL 差距高达 **`+0.7106`**；引入 `deadzone_rel=0.004` 后差距骤降 **`-0.2723` nats** 至 **`+0.4383`**（`100.0%` Oracle 保留率，与 `int8` 的 `+0.4229` 持平），而 `svd_rank=16` (`+0.6601`) 与 `normalize_weights` (`+0.5665`) 均未复现该收益——因果证明噪声底裁剪（`Stable GDN-2`, `arXiv:2611.34051`）是 `int8` 胜出的根本机理。
+- **`Arm (f) SuffixReplay` 全面超越稠密状态合并：** `SuffixReplay` `256 tok` (`tail_salient`) 将整体 NLL 差距腰斩至 **`+0.2104`**（同次对照 `Arm (c)` `+0.4413`，下降 `-52.3%`），将 **`codebase_qa`** 压低至 **`+0.0619`**（同次对照 `+0.5086`，下降 `-87.8%`，逼近 `GREEN <= 0.050`），并将 **`contradictory_update`** 从 `Arm (e)` 的 `+0.6444` 降至 **`+0.1269`**（精确非交换覆写 $\Phi_2 S_1 + S_2$），而额外状态开销仅 **`+2.91 KB`**（较 `614.4 MB` 稠密 `GDN-2` 状态合并缩小 **`211,000×`**）。`96 tok` (`tail_salient`) 亦以 **`+2.91 KB`** 取得 **`+0.2180`** 与 **`100.0%`** Oracle 保留率。
+
+> 完整 6-Arm 消融表、Option A RL (`GUARD G1–G3`) 实测、Option B (`s2_v3_loop64_mhc@500` `20/20` `8K–1M` RULER 与 `33.33%` AIME 2026) 以及 `Stage U1–U3` 统一决策树见 [EMPIRICAL_LEDGER_OPTION_AB_FUSION.md](./EMPIRICAL_LEDGER_OPTION_AB_FUSION.md)。

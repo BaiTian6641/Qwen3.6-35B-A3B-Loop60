@@ -30,6 +30,7 @@ from qloop.memory.guard_outer import (
     FailureLedgerRuleProposer,
     GuardEngramGraduationResult,
     ReflectiveRuleProposal,
+    _max_tensor_tree_diff,
 )
 from qloop.train.sirsi import (
     REGRET_NEWLY_HURT,
@@ -1128,6 +1129,158 @@ def test_tier3_graduate_to_engram_partial_compile_and_malformed_eval_crash_zero_
         assert torch.equal(engram_bank(19, h_test, input_ids=ids_test), out19_before)
 
 
+def test_tier3_graduate_to_engram_slot_subclass_nan_corruption_and_conv_leak_rollback() -> None:
+    """Regression test for real `AnchoredMoEEngramBank` subclass with `snapshot_slots`/`restore_slots`:
+    1. Non-slot `NaN` corruption (e.g. `gamma = NaN`) is NEVER swallowed by `max(0.0, nan)` and rolls back to `0.0`.
+    2. Initially-empty `_conv_states` populated during a rejected/crashed transaction are wiped clean on rollback.
+    """
+    torch.manual_seed(616)
+
+    # Direct unit verification of `_max_tensor_tree_diff` NaN handling
+    t_fin = torch.zeros(3)
+    t_nan = torch.tensor([0.0, float("nan"), 0.0])
+    assert _max_tensor_tree_diff({"a": t_fin, "b": t_fin}, {"a": t_fin, "b": t_nan}) == float("inf")
+    assert _max_tensor_tree_diff({"s": 0.0}, {"s": float("nan")}) == float("inf")
+    assert _max_tensor_tree_diff({"a": torch.tensor([float("inf")])}, {"a": torch.tensor([float("inf")])}) == 0.0
+
+    class _SlotAwareEngramBank(AnchoredMoEEngramBank):
+        """Real `AnchoredMoEEngramBank` subclass snapshotting Tier-1, routed experts, and `scope_prototypes` only."""
+
+        def __init__(self, config: EngramConfig) -> None:
+            super().__init__(config)
+            self.snapshot_calls = 0
+            self.restore_calls = 0
+
+        def snapshot_slots(self) -> dict[str, Any]:
+            self.snapshot_calls += 1
+            return {
+                "tier1a": self.tier1.tier1a_embed.weight.detach().cpu().clone(),
+                "tier1b": self.tier1.tier1b_embed.weight.detach().cpu().clone(),
+                "anchors": {
+                    lyr: {
+                        "gate": self.anchor(lyr).routed_gate_proj.detach().cpu().clone(),
+                        "up": self.anchor(lyr).routed_up_proj.detach().cpu().clone(),
+                        "down": self.anchor(lyr).routed_down_proj.detach().cpu().clone(),
+                        "scope": self.anchor(lyr).scope_prototypes.detach().cpu().clone(),
+                    }
+                    for lyr in self.anchor_layers
+                },
+            }
+
+        @torch.no_grad()
+        def restore_slots(self, snapshot: dict[str, Any]) -> None:
+            self.restore_calls += 1
+            self.tier1.tier1a_embed.weight.copy_(snapshot["tier1a"].to(self.tier1.tier1a_embed.weight.device))
+            self.tier1.tier1b_embed.weight.copy_(snapshot["tier1b"].to(self.tier1.tier1b_embed.weight.device))
+            for lyr, sl in snapshot["anchors"].items():
+                anc = self.anchor(lyr)
+                anc.routed_gate_proj.copy_(sl["gate"].to(anc.routed_gate_proj.device))
+                anc.routed_up_proj.copy_(sl["up"].to(anc.routed_up_proj.device))
+                anc.routed_down_proj.copy_(sl["down"].to(anc.routed_down_proj.device))
+                anc.register_buffer("scope_prototypes", sl["scope"].to(anc.scope_prototypes.device).clone())
+
+    engram_bank = _SlotAwareEngramBank(
+        EngramConfig(
+            d_model=32,
+            anchor_layers=(15, 19),
+            tier1a_buckets=16,
+            tier1b_buckets=16,
+            tier1_dim=8,
+            num_experts=4,
+            top_k=2,
+            moe_intermediate_size=16,
+            shared_intermediate_size=16,
+            scope_threshold=0.5,
+            seed=2026,
+        )
+    )
+    engram_bank.eval()
+    assert engram_bank.anchor(15)._conv_states == {}
+    assert engram_bank.anchor(19)._conv_states == {}
+
+    kv_cfg = _make_kv_cfg(graduation_hits=1, graduation_min_stability=2.0)
+    store = SplitHorizonKVBlobStore(config=kv_cfg)
+    loop = LSANLGuardOuterLoop(
+        store,
+        engram_bank=engram_bank,
+        config=GuardOuterConfig(graduation_max_per_cycle=1, graduation_min_hits=1, graduation_min_stability=2.0),
+    )
+    base_scores = {"m0": 1.0, "m1": 1.0, "m2": 0.0, "m3": 0.0}
+    loop.initialize_baseline(base_scores, bench_map={k: "aime" for k in base_scores})
+
+    basis = torch.eye(32, dtype=torch.float32)
+    blob = _make_blob("slot_reg_blob", basis[0], cfg=kv_cfg, t_created=0.0, salience=0.90)
+    assert store.admit(blob) is True
+    store.record_hit("slot_reg_blob", now=1.0)
+
+    sd_before = _snapshot_module_tensors(engram_bank)
+    h_probe = torch.randn(1, 4, 32)
+    ids_probe = torch.randint(0, 100, (1, 4))
+
+    # Case 1: `compile_fn` corrupts non-slot `gamma` to `NaN` + mutates slots & scope_prototypes -> Soft-HURT reject
+    def _compile_nan_corrupt(_b: KVMemBlob, bank: _SlotAwareEngramBank) -> dict[str, Any]:
+        with torch.no_grad():
+            bank.anchor(15).routed_down_proj[0].add_(0.5)
+            bank.register_scope_prototypes(15, F.normalize(torch.randn(2, 32), dim=-1))
+            bank.anchor(15).gamma.fill_(float("nan"))
+        return {"anchor_layers": (15,), "expert_ids": (0,)}
+
+    res_nan = loop.graduate_to_engram(
+        compile_fn=_compile_nan_corrupt,
+        eval_fn=lambda _b, _e: {**base_scores, "m0": 0.0},
+        now=2.0,
+    )
+    assert len(res_nan) == 1
+    assert res_nan[0].promoted is False
+    assert res_nan[0].rolled_back is True
+    assert res_nan[0].max_rollback_diff == 0.0
+    assert engram_bank.restore_calls == 1
+    assert not bool(torch.isnan(engram_bank.anchor(15).gamma).any().item())
+    _assert_state_dict_bit_identical(engram_bank, sd_before)
+
+    # Case 2: Slot-only mutation (so `restore_slots` succeeds without `load_state_dict`) + `use_conv_cache=True`
+    # populates previously-empty `_conv_states` on BOTH anchors -> rollback MUST wipe `_conv_states` back to `{}`!
+    def _compile_slot_only_with_conv(_b: KVMemBlob, bank: _SlotAwareEngramBank) -> dict[str, Any]:
+        with torch.no_grad():
+            bank.anchor(15).routed_down_proj[1].add_(0.3)
+            bank.anchor(19).routed_up_proj[2].sub_(0.2)
+            bank(15, h_probe, input_ids=ids_probe, use_conv_cache=True)
+            bank(19, h_probe, input_ids=ids_probe, use_conv_cache=True)
+            assert len(bank.anchor(15)._conv_states) == 1
+            assert len(bank.anchor(19)._conv_states) == 1
+        return {"anchor_layers": (15, 19), "expert_ids": (1, 2)}
+
+    res_conv = loop.graduate_to_engram(
+        compile_fn=_compile_slot_only_with_conv,
+        eval_fn=lambda _b, _e: {**base_scores, "m1": 0.0},
+        now=3.0,
+    )
+    assert len(res_conv) == 1
+    assert res_conv[0].promoted is False
+    assert res_conv[0].rolled_back is True
+    assert res_conv[0].max_rollback_diff == 0.0
+    assert engram_bank.restore_calls == 2
+    assert engram_bank.anchor(15)._conv_states == {}
+    assert engram_bank.anchor(19)._conv_states == {}
+    _assert_state_dict_bit_identical(engram_bank, sd_before)
+
+    # Case 3: Crash during `eval_fn` after both `NaN` non-slot corruption and conv cache population -> clean rollback
+    with pytest.raises(RuntimeError, match="eval boom"):
+        loop.graduate_to_engram(
+            compile_fn=_compile_nan_corrupt,
+            eval_fn=lambda _b, bank: (
+                bank(19, h_probe, input_ids=ids_probe, use_conv_cache=True),
+                (_ for _ in ()).throw(RuntimeError("eval boom")),
+            ),
+            now=4.0,
+        )
+    assert engram_bank.restore_calls == 3
+    assert not bool(torch.isnan(engram_bank.anchor(15).gamma).any().item())
+    assert engram_bank.anchor(15)._conv_states == {}
+    assert engram_bank.anchor(19)._conv_states == {}
+    _assert_state_dict_bit_identical(engram_bank, sd_before)
+
+
 # ==============================================================================
 # 6. `FailureLedgerRuleProposer` & Full End-to-End `GUARD G4` Outer-Loop Pipeline
 # ==============================================================================
@@ -1277,6 +1430,20 @@ def test_failure_ledger_rule_proposer_dominance_firewall_cap_and_dedup(tmp_path:
     assert enriched[0].source_task_ids == ("geo_regressed",)
     assert enriched[1].pathology_tag == REGRET_UNSOLVED_NOVEL
     assert enriched[0].priority_score > enriched[1].priority_score
+
+    # Tag-free `REGRET_PINNED_PASS` passing row (`reward > 0`) is cleanly skipped (zero spurious proposals)
+    non_fail = FailureLedgerRuleProposer(max_rule_chars=320).propose(
+        [
+            {
+                "task_id": "already_good_0",
+                "tags": [],
+                "reward": 1.0,
+                "domain": "math",
+                "regret_kind": REGRET_PINNED_PASS,
+            }
+        ]
+    )
+    assert non_fail == []
 
 
 def test_end_to_end_failure_ledger_to_kv_esm_and_moe_engram_pipeline(tmp_path: Path) -> None:

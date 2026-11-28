@@ -175,16 +175,22 @@ def _max_tensor_tree_diff(before: Any, after: Any) -> float:
             return 0.0
         a = before.detach().cpu()
         b = after.detach().cpu()
+        if torch.equal(a, b):
+            return 0.0
         if torch.bool in (a.dtype, b.dtype):
             return 1.0 if bool((a != b).any().item()) else 0.0
-        return float((a.to(torch.float64) - b.to(torch.float64)).abs().max().item())
+        diff = float((a.to(torch.float64) - b.to(torch.float64)).abs().max().item())
+        return float("inf") if math.isnan(diff) else diff
 
     if isinstance(before, Mapping) and isinstance(after, Mapping):
         if set(before.keys()) != set(after.keys()):
             return float("inf")
         mx = 0.0
         for k in before:
-            mx = max(mx, _max_tensor_tree_diff(before[k], after[k]))
+            d = _max_tensor_tree_diff(before[k], after[k])
+            if math.isnan(d):
+                return float("inf")
+            mx = max(mx, d)
         return mx
 
     if isinstance(before, (list, tuple)) and isinstance(after, (list, tuple)):
@@ -192,13 +198,23 @@ def _max_tensor_tree_diff(before: Any, after: Any) -> float:
             return float("inf")
         mx = 0.0
         for x, y in zip(before, after):
-            mx = max(mx, _max_tensor_tree_diff(x, y))
+            d = _max_tensor_tree_diff(x, y)
+            if math.isnan(d):
+                return float("inf")
+            mx = max(mx, d)
         return mx
 
     if isinstance(before, bool) or isinstance(after, bool):
         return 0.0 if before == after else float("inf")
     if isinstance(before, (int, float)) and isinstance(after, (int, float)):
-        return abs(float(before) - float(after))
+        fa = float(before)
+        fb = float(after)
+        if fa == fb:
+            return 0.0
+        if math.isnan(fa) or math.isnan(fb):
+            return float("inf")
+        diff = abs(fa - fb)
+        return float("inf") if math.isnan(diff) else diff
     return 0.0 if before == after else float("inf")
 
 
@@ -219,7 +235,7 @@ def _snapshot_engram_bank(bank: Any) -> dict[str, Any]:
         for lyr in getattr(bank, "anchor_layers", ()):
             anc = bank.anchor(int(lyr))
             raw_cs = getattr(anc, "_conv_states", None)
-            if isinstance(raw_cs, dict) and raw_cs:
+            if isinstance(raw_cs, dict):
                 conv_snap[int(lyr)] = {
                     int(p): (st.clone() if hasattr(st, "clone") else st) for p, st in raw_cs.items()
                 }
@@ -270,7 +286,7 @@ def _restore_engram_bank(bank: Any, snapshot: Mapping[str, Any]) -> float:
         elif sd_snap is not None:
             _restore_state_dict_with_variable_buffers(bank, sd_snap)
 
-        if conv_snap and callable(getattr(bank, "anchor", None)):
+        if callable(getattr(bank, "anchor", None)):
             for lyr, per_pass in conv_snap.items():
                 anc = bank.anchor(int(lyr))
                 raw_cs = getattr(anc, "_conv_states", None)
@@ -990,7 +1006,7 @@ class FailureLedgerRuleProposer:
         loop_onset_char: Any,
         reward: float,
         batch_fail_count: int,
-    ) -> str:
+    ) -> str | None:
         tag_set = {str(t).strip().upper() for t in tags if str(t).strip()}
         rk = str(regret_kind).strip().upper() if regret_kind else ""
         tk = str(tracker_kind).strip().upper() if tracker_kind else ""
@@ -1022,7 +1038,8 @@ class FailureLedgerRuleProposer:
             ts = str(t).strip().upper()
             if ts and ts != "ALL_FAIL":
                 return ts
-        return REGRET_UNSOLVED_NOVEL
+        # Non-failure passing row (e.g. `REGRET_PINNED_PASS` with `reward > 0` and no pathology tags)
+        return None
 
     def _synthesize_rule_text(
         self,
@@ -1161,6 +1178,8 @@ class FailureLedgerRuleProposer:
                 reward=reward,
                 batch_fail_count=batch_fail_counts.get(tid, 0),
             )
+            if pathology_tag is None:
+                continue
             domain = _extract_domain(rec, tid, bench_map)
             gkey = (pathology_tag, domain)
             grp = groups.get(gkey)

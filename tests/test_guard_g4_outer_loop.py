@@ -26,10 +26,18 @@ from qloop.memory import (
     pack_kv_blob,
 )
 from qloop.memory.engram import AnchoredMoEEngramBank, EngramConfig
+from qloop.memory.guard_outer import (
+    FailureLedgerRuleProposer,
+    GuardEngramGraduationResult,
+    ReflectiveRuleProposal,
+)
 from qloop.train.sirsi import (
     REGRET_NEWLY_HURT,
     REGRET_PINNED_PASS,
     REGRET_UNSOLVED_CHRONIC,
+    REGRET_UNSOLVED_NOVEL,
+    TAG_LOOP_DEGENERATION,
+    FailureLedger,
     TaskRegretTracker,
 )
 
@@ -722,4 +730,744 @@ def test_config_validation_bootstrap_and_graduation_overrides() -> None:
     assert store.retrieve(basis[0], top_k=4, now=2.0) == []
     evicted = store.run_forgetting_cycle(now=2.0)
     assert evicted == ["boot_rule"]
+
+
+# ==============================================================================
+# 5. Tier-3 `graduate_to_engram`: Promotion, Exact `0.0` Rollback, Crash Safety
+# ==============================================================================
+
+
+def _make_engram_bank(
+    d_model: int = 32,
+    layers: tuple[int, ...] = (15, 19),
+    num_experts: int = 4,
+    top_k: int = 2,
+) -> AnchoredMoEEngramBank:
+    return AnchoredMoEEngramBank(
+        EngramConfig(
+            d_model=d_model,
+            anchor_layers=layers,
+            tier1a_buckets=16,
+            tier1b_buckets=16,
+            tier1_dim=8,
+            num_experts=num_experts,
+            top_k=top_k,
+            moe_intermediate_size=16,
+            shared_intermediate_size=16,
+            scope_threshold=0.5,
+            seed=2026,
+        )
+    )
+
+
+def _snapshot_module_tensors(module: torch.nn.Module) -> dict[str, torch.Tensor]:
+    return {k: v.detach().cpu().clone() for k, v in module.state_dict().items()}
+
+
+def _assert_state_dict_bit_identical(module: torch.nn.Module, snap: dict[str, torch.Tensor]) -> None:
+    cur = module.state_dict()
+    assert set(cur.keys()) == set(snap.keys())
+    for k, expected in snap.items():
+        actual = cur[k].detach().cpu()
+        assert actual.shape == expected.shape, f"shape mismatch for {k}: {actual.shape} != {expected.shape}"
+        assert torch.equal(actual, expected), f"tensor drift for {k}"
+
+
+def test_tier3_graduate_to_engram_promote_supersede_bundle_and_state_roundtrip(tmp_path: Path) -> None:
+    torch.manual_seed(404)
+    kv_cfg = _make_kv_cfg(graduation_hits=1, graduation_min_stability=2.0)
+    store = SplitHorizonKVBlobStore(config=kv_cfg)
+    engram_bank = _make_engram_bank(d_model=32, layers=(15, 19), num_experts=4, top_k=2)
+
+    # Bankless controller must raise ValueError
+    with pytest.raises(ValueError, match="engram_bank"):
+        LSANLGuardOuterLoop(store).graduate_to_engram(
+            compile_fn=lambda _b, _e: None,
+            eval_fn=lambda _b, _e: {"m0": 1.0},
+        )
+
+    loop = LSANLGuardOuterLoop(
+        store,
+        engram_bank=engram_bank,
+        config=GuardOuterConfig(graduation_max_per_cycle=2, graduation_min_hits=1, graduation_min_stability=2.0),
+    )
+    base_scores = {f"m{i}": (1.0 if i < 6 else 0.0) for i in range(10)}
+    bench_map = {f"m{i}": ("math" if i < 5 else "code") for i in range(10)}
+    loop.initialize_baseline(base_scores, bench_map=bench_map)
+
+    basis = torch.eye(32, dtype=torch.float32)
+    b1 = _make_blob("engram_rule_1", basis[0], cfg=kv_cfg, t_created=1.0, salience=0.92, tags=("algebra",))
+    b2 = _make_blob("engram_rule_2", basis[1], cfg=kv_cfg, t_created=1.5, salience=0.88, tags=("code",))
+    res1 = loop.propose_kv_rule(
+        b1,
+        eval_fn=lambda _b: {**base_scores, "m6": 1.0},
+        rule_meta={"topic": "mod_arith", "prompt": "SECRET_HELD_OUT_PROMPT_DO_NOT_LEAK"},
+        now=1.0,
+    )
+    assert res1.promoted is True
+    assert store.admit(b2) is True
+    store.record_hit("engram_rule_1", now=2.0)
+    store.record_hit("engram_rule_2", now=2.0)
+
+    def _compile_explicit(blob: KVMemBlob, bank: AnchoredMoEEngramBank) -> dict[str, Any]:
+        with torch.no_grad():
+            bank.tier1.tier1a_embed.weight[0].add_(0.25)
+            bank.anchor(15).routed_down_proj[1].add_(0.15)
+            bank.anchor(19).routed_down_proj[3].add_(-0.12)
+            bank.anchor(15).gamma.fill_(0.05)
+            bank.anchor(19).gamma.fill_(0.04)
+            bank.register_scope_prototypes(15, F.normalize(torch.randn(1, 32), dim=-1))
+            bank.register_scope_prototypes(19, F.normalize(torch.randn(1, 32), dim=-1))
+        return {"anchor_layers": (15, 19), "expert_ids": (1, 3), "blob": blob.blob_id}
+
+    # Graduate only `engram_rule_1` via explicit `candidate_blobs`
+    grads = loop.graduate_to_engram(
+        compile_fn=_compile_explicit,
+        eval_fn=lambda _b, _e: {**loop.baseline_items, "m7": 1.0},
+        candidate_blobs=[b1],
+        now=3.0,
+    )
+    assert len(grads) == 1
+    g1 = grads[0]
+    assert isinstance(g1, GuardEngramGraduationResult)
+    assert g1.blob_id == "engram_rule_1"
+    assert g1.promoted is True
+    assert g1.rolled_back is False
+    assert g1.superseded_in_kv is True
+    assert g1.max_rollback_diff == 0.0
+    assert g1.anchor_layers == (15, 19)
+    assert g1.expert_ids == (1, 3)
+    assert g1.rejection_reasons == ()
+    assert g1.to_dict()["kind"] == "engram_graduation"
+
+    # KV blob tombstoned with "engram:..." supersession tag; Engram weights & scope_prototypes retained
+    assert store.blobs["engram_rule_1"].header.is_active(3.0) is False
+    assert store.graph.supersession_edges["engram_rule_1"].startswith("engram:")
+    assert engram_bank.anchor(15).scope_prototypes.shape == (1, 32)
+    assert engram_bank.anchor(19).scope_prototypes.shape == (1, 32)
+    assert loop.baseline_items["m7"] == 1.0
+    assert len(loop.graduated_engram_rules) == 1
+
+    # Auto-selection + compile_fn returning None infers mutated layers & experts cleanly
+    def _compile_inferred(_blob: KVMemBlob, bank: AnchoredMoEEngramBank) -> None:
+        with torch.no_grad():
+            bank.anchor(19).routed_up_proj[2].add_(0.20)
+            bank.register_scope_prototypes(19, F.normalize(torch.randn(1, 32), dim=-1))
+
+    grads2 = loop.graduate_to_engram(
+        compile_fn=_compile_inferred,
+        eval_fn=lambda _b, _e: {**loop.baseline_items, "m8": 1.0},
+        now=4.0,
+    )
+    assert len(grads2) == 1
+    assert grads2[0].blob_id == "engram_rule_2"
+    assert grads2[0].promoted is True
+    assert grads2[0].anchor_layers == (19,)
+    assert grads2[0].expert_ids == (2,)
+    assert engram_bank.anchor(19).scope_prototypes.shape == (2, 32)
+
+    # Export slow-inner bundle: engram_stats populated + strict contamination firewall
+    bundle = loop.export_slow_inner_bundle(tmp_path / "engram_bundle")
+    state_raw = Path(bundle["state_path"]).read_text(encoding="utf-8")
+    queue_raw = Path(bundle["queue_path"]).read_text(encoding="utf-8")
+    assert "SECRET_HELD_OUT_PROMPT_DO_NOT_LEAK" not in state_raw
+    assert "SECRET_HELD_OUT_PROMPT_DO_NOT_LEAK" not in queue_raw
+
+    state_json = json.loads(state_raw)
+    assert state_json["counts"]["promoted_engram"] == 2
+    assert state_json["counts"]["rejected_engram"] == 0
+    assert state_json["counts"]["rollback_engram"] == 0
+    assert state_json["counts"]["graduated_engram_rules"] == 2
+    assert state_json["engram_stats"]["attached"] is True
+    assert state_json["engram_stats"]["promoted_engram"] == 2
+    assert state_json["engram_stats"]["anchor_layers"] == [15, 19]
+    assert state_json["engram_stats"]["scope_prototype_counts"] == {"L15": 1, "L19": 2}
+    assert len(state_json["graduated_engram_rules"]) == 2
+
+    q_rows = [json.loads(line) for line in queue_raw.splitlines() if line.strip()]
+    engram_q = [r for r in q_rows if r["record_type"] == "graduated_engram_rule"]
+    assert {r["blob_id"] for r in engram_q} == {"engram_rule_1", "engram_rule_2"}
+
+    # Full `state_dict` / `load_state_dict` JSON round-trip preserves engram counters & rules
+    sd = loop.state_dict()
+    sd_rt = json.loads(json.dumps(sd))
+    loop2 = LSANLGuardOuterLoop(SplitHorizonKVBlobStore(config=kv_cfg), engram_bank=engram_bank)
+    loop2.load_state_dict(sd_rt)
+    assert loop2.state_dict() == sd
+    assert loop2.graduated_engram_rules == loop.graduated_engram_rules
+    assert loop2._promoted_engram_count == 2
+
+
+def test_tier3_graduate_to_engram_soft_hurt_rejection_exact_zero_rollback_and_slot_api() -> None:
+    torch.manual_seed(505)
+    kv_cfg = _make_kv_cfg(graduation_hits=1, graduation_min_stability=2.0)
+    store = SplitHorizonKVBlobStore(config=kv_cfg)
+    engram_bank = _make_engram_bank(d_model=32, layers=(15, 19), num_experts=4, top_k=2)
+
+    # Pre-seed layer 15 with 2 scope prototypes ([2, 32]) while layer 19 stays empty ([0, 32])
+    engram_bank.register_scope_prototypes(15, F.normalize(torch.randn(2, 32), dim=-1))
+    # Prime rolling conv state on layer 15 to verify non-persistent conv cache preservation
+    h_probe = torch.randn(1, 4, 32)
+    ids_probe = torch.randint(0, 100, (1, 4))
+    engram_bank(15, h_probe, input_ids=ids_probe, use_conv_cache=True)
+    conv_buf_before = engram_bank.anchor(15).conv_state
+    assert conv_buf_before is not None
+    conv_buf_snap = conv_buf_before.detach().clone()
+
+    loop = LSANLGuardOuterLoop(
+        store,
+        engram_bank=engram_bank,
+        config=GuardOuterConfig(graduation_max_per_cycle=1, graduation_min_hits=1, graduation_min_stability=2.0),
+    )
+    base_scores = {f"m{i}": (1.0 if i < 10 else 0.0) for i in range(20)}
+    loop.initialize_baseline(base_scores, bench_map={f"m{i}": "aime" for i in range(20)})
+
+    basis = torch.eye(32, dtype=torch.float32)
+    b_rej = _make_blob("engram_rej", basis[0], cfg=kv_cfg, t_created=1.0, salience=0.90)
+    assert store.admit(b_rej) is True
+    store.record_hit("engram_rej", now=2.0)
+
+    sd_before = _snapshot_module_tensors(engram_bank)
+    p15_before = engram_bank.anchor(15).scope_prototypes.detach().clone()
+    p19_before = engram_bank.anchor(19).scope_prototypes.detach().clone()
+    assert p15_before.shape == (2, 32) and p19_before.shape == (0, 32)
+
+    def _compile_mutating(_blob: KVMemBlob, bank: AnchoredMoEEngramBank) -> dict[str, Any]:
+        with torch.no_grad():
+            bank.tier1.tier1a_embed.weight.add_(0.75)
+            bank.tier1.tier1b_embed.weight.mul_(1.5)
+            bank.anchor(15).routed_gate_proj[0].add_(1.25)
+            bank.anchor(15).routed_down_proj[0].sub_(0.85)
+            bank.anchor(15).gamma.fill_(0.22)
+            bank.anchor(19).routed_up_proj[2].add_(0.60)
+            bank.anchor(19).gamma.fill_(0.18)
+            # Resize scope_prototypes on BOTH layers (non-empty->expanded & empty->non-empty)
+            bank.register_scope_prototypes(15, F.normalize(torch.randn(2, 32), dim=-1))
+            bank.register_scope_prototypes(19, F.normalize(torch.randn(3, 32), dim=-1))
+            assert bank.anchor(15).scope_prototypes.shape == (4, 32)
+            assert bank.anchor(19).scope_prototypes.shape == (3, 32)
+        return {"anchor_layers": (15, 19), "expert_ids": (0, 2)}
+
+    # Reject under Soft-HURT: 2 pinned items hurt, 1 fixed -> soft_hurt < 0
+    res_list = loop.graduate_to_engram(
+        compile_fn=_compile_mutating,
+        eval_fn=lambda _b, _e: {**base_scores, "m0": 0.0, "m1": 0.0, "m10": 1.0},
+        now=3.0,
+    )
+    assert len(res_list) == 1
+    res = res_list[0]
+    assert res.promoted is False
+    assert res.rolled_back is True
+    assert res.superseded_in_kv is False
+    assert res.max_rollback_diff == 0.0
+    assert res.anchor_layers == (15, 19)
+    assert res.expert_ids == (0, 2)
+    assert res.outcome.newly_hurt_ids == ("m0", "m1")
+
+    # Bit-exact 0.0 restoration of ALL parameters, buffers, variable-shape scope_prototypes, and conv state!
+    _assert_state_dict_bit_identical(engram_bank, sd_before)
+    assert torch.equal(engram_bank.anchor(15).scope_prototypes, p15_before)
+    assert torch.equal(engram_bank.anchor(19).scope_prototypes, p19_before)
+    conv_buf_after = engram_bank.anchor(15).conv_state
+    assert conv_buf_after is not None and torch.equal(conv_buf_after, conv_buf_snap)
+    assert store.blobs["engram_rej"].header.is_active(3.0) is True
+    assert loop.baseline_items["m0"] == 1.0 and loop.baseline_items["m1"] == 1.0
+    assert loop.regret_tracker.states["m0"].last_pass_rate == 0.0
+    assert loop._rejected_engram_count == 1
+    assert loop._rollback_engram_count == 1
+
+    # Verify delegation to `snapshot_slots` / `restore_slots` on a duck-typed slot-only bank (no state_dict!)
+    class _SlotOnlyEngramBank:
+        def __init__(self) -> None:
+            self.anchor_layers = (15, 19)
+            self.weights = {15: torch.ones(2, 4), 19: torch.full((2, 4), 2.0)}
+            self.scope_prototypes = {15: torch.empty((0, 4))}
+            self.snapshot_calls = 0
+            self.restore_calls = 0
+
+        def snapshot_slots(self) -> dict[str, Any]:
+            self.snapshot_calls += 1
+            return {
+                "weights": {k: v.detach().cpu().clone() for k, v in self.weights.items()},
+                "scope": {k: v.detach().cpu().clone() for k, v in self.scope_prototypes.items()},
+            }
+
+        def restore_slots(self, snap: dict[str, Any]) -> None:
+            self.restore_calls += 1
+            self.weights = {k: v.detach().cpu().clone() for k, v in snap["weights"].items()}
+            self.scope_prototypes = {k: v.detach().cpu().clone() for k, v in snap["scope"].items()}
+
+    slot_bank = _SlotOnlyEngramBank()
+    slot_loop = LSANLGuardOuterLoop(
+        store,
+        engram_bank=slot_bank,
+        config=GuardOuterConfig(graduation_min_hits=1, graduation_min_stability=2.0),
+    )
+    slot_loop.initialize_baseline(base_scores)
+
+    def _mutate_slot_bank(_b: KVMemBlob, bank: _SlotOnlyEngramBank) -> dict[str, Any]:
+        bank.weights[15].add_(9.0)
+        bank.scope_prototypes[15] = torch.ones((2, 4))
+        return {"anchor_layers": (15,), "expert_ids": (0,)}
+
+    slot_res = slot_loop.graduate_to_engram(
+        compile_fn=_mutate_slot_bank,
+        eval_fn=lambda _b, _e: {**base_scores, "m0": 0.0},
+        candidate_blobs=[b_rej],
+        now=4.0,
+    )
+    assert slot_bank.snapshot_calls >= 1 and slot_bank.restore_calls == 1
+    assert slot_res[0].promoted is False
+    assert slot_res[0].rolled_back is True
+    assert slot_res[0].max_rollback_diff == 0.0
+    assert torch.equal(slot_bank.weights[15], torch.ones(2, 4))
+    assert slot_bank.scope_prototypes[15].shape == (0, 4)
+
+
+def test_tier3_graduate_to_engram_partial_compile_and_malformed_eval_crash_zero_rollback() -> None:
+    torch.manual_seed(606)
+    kv_cfg = _make_kv_cfg(graduation_hits=1, graduation_min_stability=2.0)
+    store = SplitHorizonKVBlobStore(config=kv_cfg)
+    engram_bank = _make_engram_bank(d_model=32, layers=(15, 19), num_experts=4, top_k=2)
+
+    # Pre-seed layer 15 with non-empty prototype & non-zero gamma in eval() mode so forward output is deterministic
+    engram_bank.eval()
+    with torch.no_grad():
+        engram_bank.anchor(15).gamma.fill_(0.05)
+        engram_bank.anchor(19).gamma.fill_(0.05)
+    proto15 = F.normalize(torch.randn(1, 32), dim=-1)
+    engram_bank.register_scope_prototypes(15, proto15)
+
+    # Align h_test with proto15 so both layer 15 (in-scope) and layer 19 (unrestricted) produce non-zero outputs
+    h_test = proto15.unsqueeze(0).expand(1, 5, 32).contiguous() + 0.05 * torch.randn(1, 5, 32)
+    ids_test = torch.randint(0, 100, (1, 5))
+    with torch.no_grad():
+        out15_before = engram_bank(15, h_test, input_ids=ids_test).detach().clone()
+        out19_before = engram_bank(19, h_test, input_ids=ids_test).detach().clone()
+    assert float(out15_before.abs().max()) > 0.0
+    assert float(out19_before.abs().max()) > 0.0
+
+    loop = LSANLGuardOuterLoop(
+        store,
+        engram_bank=engram_bank,
+        config=GuardOuterConfig(graduation_max_per_cycle=1, graduation_min_hits=1, graduation_min_stability=2.0),
+    )
+    loop.initialize_baseline({"m0": 1.0, "m1": 0.0}, bench_map={"m0": "aime", "m1": "aime"})
+
+    basis = torch.eye(32, dtype=torch.float32)
+    b_crash = _make_blob("engram_crash", basis[0], cfg=kv_cfg, t_created=0.0, salience=0.90)
+    assert store.admit(b_crash) is True
+    store.record_hit("engram_crash", now=1.0)
+
+    sd_before = _snapshot_module_tensors(engram_bank)
+    p15_before = engram_bank.anchor(15).scope_prototypes.detach().clone()
+    p19_before = engram_bank.anchor(19).scope_prototypes.detach().clone()
+
+    # (a) Partial multi-anchor `compile_fn` crash: mutates tier1 + L15 + L15 scope_prototypes, then crashes on L19!
+    def _partial_crash(_b: KVMemBlob, bank: AnchoredMoEEngramBank) -> dict[str, Any]:
+        with torch.no_grad():
+            bank.tier1.tier1a_embed.weight[0].add_(5.0)
+            bank.anchor(15).routed_down_proj[0].add_(2.5)
+            bank.anchor(15).gamma.fill_(0.99)
+            bank.register_scope_prototypes(15, F.normalize(torch.randn(2, 32), dim=-1))
+            bank.register_scope_prototypes(19, F.normalize(torch.randn(1, 32), dim=-1))
+        raise RuntimeError("anchor L19 compile crashed mid-transaction")
+
+    with pytest.raises(RuntimeError, match="anchor L19 compile crashed"):
+        loop.graduate_to_engram(
+            compile_fn=_partial_crash,
+            eval_fn=lambda _b, _e: {"m0": 1.0, "m1": 1.0},
+            now=2.0,
+        )
+
+    _assert_state_dict_bit_identical(engram_bank, sd_before)
+    assert torch.equal(engram_bank.anchor(15).scope_prototypes, p15_before)
+    assert torch.equal(engram_bank.anchor(19).scope_prototypes, p19_before)
+    assert store.blobs["engram_crash"].header.is_active(2.0) is True
+    assert loop.history[-1]["kind"] == "engram_graduation_exception_rollback"
+    assert loop.history[-1]["max_rollback_diff"] == 0.0
+    assert loop.history[-1]["error_type"] == "RuntimeError"
+    assert loop._rejected_engram_count == 1 and loop._rollback_engram_count == 1
+
+    # (b) Malformed `eval_fn` returning `None` (AttributeError) -> exact 0.0 rollback
+    def _ok_multi_compile(_b: KVMemBlob, bank: AnchoredMoEEngramBank) -> dict[str, Any]:
+        with torch.no_grad():
+            bank.anchor(15).routed_down_proj[1].add_(1.0)
+            bank.anchor(19).routed_down_proj[2].sub_(1.0)
+            bank.register_scope_prototypes(19, F.normalize(torch.randn(2, 32), dim=-1))
+        return {"anchor_layers": (15, 19), "expert_ids": (1, 2)}
+
+    with pytest.raises(AttributeError):
+        loop.graduate_to_engram(
+            compile_fn=_ok_multi_compile,
+            eval_fn=lambda _b, _e: None,  # type: ignore[arg-type,return-value]
+            now=3.0,
+        )
+    _assert_state_dict_bit_identical(engram_bank, sd_before)
+    assert store.blobs["engram_crash"].header.is_active(3.0) is True
+    assert loop.history[-1]["kind"] == "engram_graduation_exception_rollback"
+    assert loop.history[-1]["max_rollback_diff"] == 0.0
+    assert loop.history[-1]["error_type"] == "AttributeError"
+
+    # (c) Malformed `eval_fn` returning non-numeric score (ValueError) -> exact 0.0 rollback
+    with pytest.raises(ValueError):
+        loop.graduate_to_engram(
+            compile_fn=_ok_multi_compile,
+            eval_fn=lambda _b, _e: {"m0": "bad_float", "m1": 1.0},  # type: ignore[arg-type,return-value]
+            now=4.0,
+        )
+    _assert_state_dict_bit_identical(engram_bank, sd_before)
+    assert torch.equal(engram_bank.anchor(15).scope_prototypes, p15_before)
+    assert torch.equal(engram_bank.anchor(19).scope_prototypes, p19_before)
+    assert store.blobs["engram_crash"].header.is_active(4.0) is True
+    assert loop._rejected_engram_count == 3 and loop._rollback_engram_count == 3
+
+    # Exact bit-identical forward pass outputs after all 3 crashed transactions
+    with torch.no_grad():
+        assert torch.equal(engram_bank(15, h_test, input_ids=ids_test), out15_before)
+        assert torch.equal(engram_bank(19, h_test, input_ids=ids_test), out19_before)
+
+
+# ==============================================================================
+# 6. `FailureLedgerRuleProposer` & Full End-to-End `GUARD G4` Outer-Loop Pipeline
+# ==============================================================================
+
+
+def test_failure_ledger_rule_proposer_dominance_firewall_cap_and_dedup(tmp_path: Path) -> None:
+    ledger_path = tmp_path / "sirsi_failures.jsonl"
+    ledger = FailureLedger(str(ledger_path))
+
+    # 1x NEWLY_HURT (single failure must STILL strictly dominate high-volume lower tiers!)
+    ledger.record(
+        step=10,
+        task_id="math_hurt_0",
+        tags=["ALL_FAIL"],
+        reward=0.0,
+        loop_onset_char=None,
+        prompt="TRAIN_RAW_PROMPT_MUST_NOT_LEAK",
+        bad_completion="BAD_RAW_COMPLETION_MUST_NOT_LEAK",
+        domain="math",
+        regret_kind=REGRET_NEWLY_HURT,
+        prev_pass_rate=1.0,
+        regret_weight=3.0,
+        regressed_checks=["check_mod_invariant"],
+    )
+    # 6x LOOP_DEGENERATION on code
+    for i in range(6):
+        ledger.record(
+            step=11 + i,
+            task_id=f"code_loop_{i}",
+            tags=[TAG_LOOP_DEGENERATION],
+            reward=0.0,
+            loop_onset_char=180 + i,
+            prompt="RAW_CODE_PROMPT",
+            bad_completion="repeat repeat repeat",
+            domain="code",
+            regret_kind=REGRET_UNSOLVED_NOVEL,
+            regret_weight=1.0,
+        )
+    # 8x UNSOLVED_CHRONIC on logic
+    for i in range(8):
+        ledger.record(
+            step=20 + i,
+            task_id=f"logic_chr_{i}",
+            tags=["ALL_FAIL"],
+            reward=0.0,
+            loop_onset_char=None,
+            prompt="RAW_LOGIC_PROMPT",
+            bad_completion="wrong",
+            domain="logic",
+            regret_kind=REGRET_UNSOLVED_CHRONIC,
+            regret_weight=0.5,
+        )
+    # 12x UNSOLVED_NOVEL on chemistry
+    for i in range(12):
+        ledger.record(
+            step=30 + i,
+            task_id=f"chem_nov_{i}",
+            tags=["ALL_FAIL"],
+            reward=0.0,
+            loop_onset_char=None,
+            prompt="RAW_CHEM_PROMPT",
+            bad_completion="wrong",
+            domain="chemistry",
+            regret_kind=REGRET_UNSOLVED_NOVEL,
+            regret_weight=1.0,
+        )
+    # 3x FORBIDDEN held-out gate benchmark entries (highest severity, MUST be 100% excluded!)
+    for i in range(3):
+        ledger.record(
+            step=40 + i,
+            task_id=f"heldout_aime_{i}",
+            tags=[TAG_LOOP_DEGENERATION],
+            reward=0.0,
+            loop_onset_char=64,
+            prompt="SECRET_HELDOUT_GATE_PROMPT",
+            bad_completion="SECRET_HELDOUT_COMPLETION",
+            domain="secret_gate_bench",
+            regret_kind=REGRET_NEWLY_HURT,
+            prev_pass_rate=1.0,
+            regret_weight=4.0,
+        )
+
+    forbidden = {"heldout_aime_0", "heldout_aime_1", "heldout_aime_2"}
+    proposer = FailureLedgerRuleProposer(max_rule_chars=140, max_proposals=8)
+
+    # Identical output whether reading from JSONL path, FailureLedger instance, or list[dict]
+    props_from_path = proposer.propose(ledger_path, forbidden_item_ids=forbidden)
+    props_from_ledger = proposer.propose(ledger, forbidden_item_ids=forbidden)
+    props_from_rows = proposer.propose(ledger.read_recent(limit=100), forbidden_item_ids=forbidden)
+    assert props_from_path == props_from_ledger == props_from_rows
+    assert len(props_from_path) == 4
+    assert all(isinstance(p, ReflectiveRuleProposal) for p in props_from_path)
+
+    # Strict GUARD Proposition 1 dominance: NEWLY_HURT > LOOP_DEGENERATION > UNSOLVED_CHRONIC > UNSOLVED_NOVEL
+    assert [p.pathology_tag for p in props_from_path] == [
+        REGRET_NEWLY_HURT,
+        TAG_LOOP_DEGENERATION,
+        REGRET_UNSOLVED_CHRONIC,
+        REGRET_UNSOLVED_NOVEL,
+    ]
+    scores = [p.priority_score for p in props_from_path]
+    assert scores == sorted(scores, reverse=True)
+    assert scores[0] > scores[1] > scores[2] > scores[3]
+
+    # Strict contamination firewall & anti-bloat `[iff <trigger>] ...` char cap
+    serialized_all = json.dumps([p.to_dict() for p in props_from_path])
+    for secret in (
+        "heldout_aime_0",
+        "heldout_aime_1",
+        "heldout_aime_2",
+        "secret_gate_bench",
+        "SECRET_HELDOUT_GATE_PROMPT",
+        "TRAIN_RAW_PROMPT_MUST_NOT_LEAK",
+        "BAD_RAW_COMPLETION_MUST_NOT_LEAK",
+    ):
+        assert secret not in serialized_all
+
+    for p in props_from_path:
+        assert p.rule_text.startswith("[iff ")
+        assert "] " in p.rule_text
+        assert len(p.rule_text) <= 140
+        assert 0.0 < p.estimated_salience <= 1.0
+        assert not (set(p.source_task_ids) & forbidden)
+
+    # Deduplication against admitted signatures & rule_ids
+    proposer.mark_admitted(props_from_path[0])
+    remaining = proposer.propose(
+        ledger_path,
+        forbidden_item_ids=forbidden,
+        admitted_signatures={props_from_path[1].signature},
+    )
+    assert [p.pathology_tag for p in remaining] == [REGRET_UNSOLVED_CHRONIC, REGRET_UNSOLVED_NOVEL]
+
+    # TaskRegretTracker enrichment upgrades an untagged regressed task to NEWLY_HURT
+    tracker = TaskRegretTracker()
+    tracker.classify_and_update("geo_regressed", 1.0)
+    tracker.classify_and_update("geo_regressed", 0.0)
+    enriched = FailureLedgerRuleProposer(max_rule_chars=320).propose(
+        [
+            {"task_id": "geo_regressed", "tags": ["ALL_FAIL"], "reward": 0.0, "domain": "geometry"},
+            {"task_id": "alg_novel", "tags": ["ALL_FAIL"], "reward": 0.0, "domain": "algebra"},
+        ],
+        regret_tracker=tracker,
+    )
+    assert len(enriched) == 2
+    assert enriched[0].pathology_tag == REGRET_NEWLY_HURT
+    assert enriched[0].source_task_ids == ("geo_regressed",)
+    assert enriched[1].pathology_tag == REGRET_UNSOLVED_NOVEL
+    assert enriched[0].priority_score > enriched[1].priority_score
+
+
+def test_end_to_end_failure_ledger_to_kv_esm_and_moe_engram_pipeline(tmp_path: Path) -> None:
+    torch.manual_seed(707)
+    d_model = 32
+    kv_cfg = _make_kv_cfg(graduation_hits=1, graduation_min_stability=2.0)
+    store = SplitHorizonKVBlobStore(config=kv_cfg)
+    esm_bank = _make_esm_bank(d_model=d_model, r_hidden=64, layers=(15, 19))
+    engram_bank = _make_engram_bank(d_model=d_model, layers=(15, 19), num_experts=4, top_k=2)
+
+    h_general = torch.zeros(10, d_model, dtype=torch.float32)
+    h_general[:, :16] = torch.randn(10, 16)
+    for lyr in (15, 19):
+        esm_bank.register_general_subspace(lyr, h_general, energy_threshold=0.995)
+
+    loop = LSANLGuardOuterLoop(
+        store,
+        esm_bank=esm_bank,
+        engram_bank=engram_bank,
+        config=GuardOuterConfig(
+            soft_hurt=SoftHurtGateConfig(lambda_hurt=2.0, max_hurt_frac=0.10, max_bench_drop=0.10),
+            graduation_max_per_cycle=4,
+            graduation_min_hits=1,
+            graduation_min_stability=2.0,
+        ),
+    )
+
+    # Held-out gate benchmark items (strictly forbidden for FailureLedger rule synthesis!)
+    gate_scores = {f"gate_{i}": (1.0 if i < 6 else 0.0) for i in range(10)}
+    gate_bench = {f"gate_{i}": ("math" if i < 5 else "code") for i in range(10)}
+    loop.initialize_baseline(gate_scores, bench_map=gate_bench)
+    forbidden_gate_ids = set(gate_scores.keys())
+
+    # 1. Record failures into real FailureLedger JSONL (2 train domains + 1 leaked held-out ID to filter out)
+    ledger_path = tmp_path / "train_failures.jsonl"
+    ledger = FailureLedger(str(ledger_path))
+    ledger.record(
+        step=1,
+        task_id="train_math_1",
+        tags=["ALL_FAIL"],
+        reward=0.0,
+        loop_onset_char=None,
+        prompt="TRAIN_MATH_PROMPT",
+        bad_completion="wrong",
+        domain="math",
+        regret_kind=REGRET_NEWLY_HURT,
+        prev_pass_rate=1.0,
+        regret_weight=3.0,
+    )
+    ledger.record(
+        step=2,
+        task_id="train_code_1",
+        tags=[TAG_LOOP_DEGENERATION],
+        reward=0.0,
+        loop_onset_char=120,
+        prompt="TRAIN_CODE_PROMPT",
+        bad_completion="loop loop loop",
+        domain="code",
+        regret_kind=REGRET_UNSOLVED_NOVEL,
+        regret_weight=1.0,
+    )
+    ledger.record(
+        step=3,
+        task_id="gate_0",
+        tags=[TAG_LOOP_DEGENERATION],
+        reward=0.0,
+        loop_onset_char=32,
+        prompt="HELDOUT_GATE_SECRET_TEXT",
+        bad_completion="bad",
+        domain="gate_secret",
+        regret_kind=REGRET_NEWLY_HURT,
+        prev_pass_rate=1.0,
+        regret_weight=4.0,
+    )
+
+    basis = torch.eye(32, dtype=torch.float32)
+    blob_idx = {"n": 0}
+
+    def _encode_proposal(prop: ReflectiveRuleProposal) -> KVMemBlob:
+        idx = blob_idx["n"]
+        blob_idx["n"] += 1
+        return _make_blob(
+            prop.rule_id,
+            basis[idx],
+            cfg=kv_cfg,
+            t_created=1.0 + idx,
+            salience=prop.estimated_salience,
+            tags=prop.topic_tags,
+        )
+
+    # First proposal (NEWLY_HURT math) improves gate_6 -> promoted; second (LOOP code) hurts gate_0 -> rejected!
+    def _eval_kv_proposal(blob: KVMemBlob) -> dict[str, float]:
+        if "math" in blob.blob_id:
+            return {**loop.baseline_items, "gate_6": 1.0}
+        return {**loop.baseline_items, "gate_0": 0.0, "gate_1": 0.0}
+
+    prop_results = loop.propose_rules_from_failure_ledger(
+        ledger_path,
+        encode_blob_fn=_encode_proposal,
+        eval_fn=_eval_kv_proposal,
+        forbidden_item_ids=forbidden_gate_ids,
+        now=2.0,
+    )
+    assert len(prop_results) == 2
+    assert prop_results[0].promoted is True and prop_results[0].admitted is True
+    assert prop_results[0].rule_meta["pathology_tag"] == REGRET_NEWLY_HURT
+    assert prop_results[0].rule_meta["rule_text"].startswith("[iff ")
+    assert prop_results[1].promoted is False and prop_results[1].admitted is False
+    assert prop_results[1].rule_meta["pathology_tag"] == TAG_LOOP_DEGENERATION
+
+    admitted_id = prop_results[0].blob_id
+    assert admitted_id in store.blobs
+    assert prop_results[1].blob_id not in store.blobs
+
+    # Re-running immediately deduplicates the already-admitted math rule automatically
+    rerun_results = loop.propose_rules_from_failure_ledger(
+        ledger_path,
+        encode_blob_fn=_encode_proposal,
+        eval_fn=_eval_kv_proposal,
+        forbidden_item_ids=forbidden_gate_ids,
+        now=2.5,
+    )
+    assert len(rerun_results) == 1
+    assert rerun_results[0].rule_meta["pathology_tag"] == TAG_LOOP_DEGENERATION
+    assert rerun_results[0].promoted is False
+
+    # 2. Harden admitted KV blob and graduate Tier-1 -> Tier-2 ESM under Soft-HURT
+    store.record_hit(admitted_id, now=3.0)
+
+    def _compile_esm(blob: KVMemBlob, bank: EpisodicSideMemoryBank) -> tuple[int, ESMLedgerEntry]:
+        h_t = torch.zeros(2, d_model, dtype=torch.float32)
+        h_t[:, 16:] = F.normalize(torch.randn(2, 16), dim=-1) * 10.0
+        y_t = F.normalize(torch.randn(2, d_model), dim=-1) * 0.12
+        entry, leak = bank.compile_nullspace_ridge(15, h_t, y_t, entry_id=f"esm_{blob.blob_id}")
+        assert leak < 1e-12
+        return (15, entry)
+
+    esm_grads = loop.graduate_kv_to_esm(
+        compile_fn=_compile_esm,
+        eval_fn=lambda _b, _e: {**loop.baseline_items, "gate_7": 1.0},
+        now=4.0,
+    )
+    assert len(esm_grads) == 1 and esm_grads[0].promoted is True
+    assert store.graph.supersession_edges[admitted_id].startswith("esm:")
+    assert torch.equal(esm_bank(15, h_general), torch.zeros_like(h_general))
+
+    # 3. Consolidate into Tier-3 MoE-Engram under Soft-HURT
+    def _compile_engram(_blob: KVMemBlob, bank: AnchoredMoEEngramBank) -> dict[str, Any]:
+        with torch.no_grad():
+            bank.anchor(15).routed_down_proj[0].add_(0.10)
+            bank.anchor(19).routed_down_proj[1].add_(0.08)
+            bank.anchor(15).gamma.fill_(0.04)
+            bank.register_scope_prototypes(15, F.normalize(torch.randn(1, d_model), dim=-1))
+        return {"anchor_layers": (15, 19), "expert_ids": (0, 1)}
+
+    engram_grads = loop.graduate_to_engram(
+        compile_fn=_compile_engram,
+        eval_fn=lambda _b, _e: {**loop.baseline_items, "gate_8": 1.0},
+        candidate_blobs=[store.blobs[admitted_id]],
+        now=5.0,
+    )
+    assert len(engram_grads) == 1 and engram_grads[0].promoted is True
+    assert engram_grads[0].superseded_in_kv is True
+    assert engram_grads[0].max_rollback_diff == 0.0
+    assert store.graph.supersession_edges[admitted_id].startswith("engram:")
+    assert loop.baseline_items["gate_6"] == 1.0
+    assert loop.baseline_items["gate_7"] == 1.0
+    assert loop.baseline_items["gate_8"] == 1.0
+
+    # 4. Export slow-inner bundle & verify contamination firewall + state_dict persistence
+    bundle = loop.export_slow_inner_bundle(tmp_path / "e2e_bundle")
+    state_raw = Path(bundle["state_path"]).read_text(encoding="utf-8")
+    queue_raw = Path(bundle["queue_path"]).read_text(encoding="utf-8")
+    for secret in ("HELDOUT_GATE_SECRET_TEXT", "TRAIN_MATH_PROMPT", "TRAIN_CODE_PROMPT", "gate_secret"):
+        assert secret not in state_raw
+        assert secret not in queue_raw
+
+    state_json = json.loads(state_raw)
+    assert state_json["counts"]["promoted_kv"] == 1
+    assert state_json["counts"]["promoted_esm"] == 1
+    assert state_json["counts"]["promoted_engram"] == 1
+    assert state_json["engram_stats"]["promoted_engram"] == 1
+    assert state_json["engram_stats"]["graduated_engram_rules"] == 1
+
+    sd = loop.state_dict()
+    loop_restored = LSANLGuardOuterLoop(
+        SplitHorizonKVBlobStore(config=kv_cfg),
+        esm_bank=esm_bank,
+        engram_bank=engram_bank,
+    )
+    loop_restored.load_state_dict(json.loads(json.dumps(sd)))
+    assert loop_restored.state_dict() == sd
+
 

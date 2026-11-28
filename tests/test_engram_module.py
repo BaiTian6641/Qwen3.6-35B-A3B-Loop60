@@ -44,7 +44,7 @@ from qloop.memory.engram import (
     signed_sqrt,
 )
 from qloop.model.engram_mount import EngramMountConfig, install_engram
-from qloop.model.loop import LoopSpec, sha256_frozen_experts
+from qloop.model.loop import LoopSpec, apply_loop, sha256_frozen_experts
 from qloop.model.toy import build_toy
 from qloop.train.optim import build_param_groups
 from qloop.train.stack import build_stack
@@ -1405,3 +1405,245 @@ def test_s2_3_d1_moe_engram_control_stage_config():
     assert not any("opus46" in n.lower() for n in src_names)
     assert sum(float(s["weight"]) for s in cfg.data.sources) == pytest.approx(1.0)
     assert list(cfg.eval_quick.depths) == [1]
+
+
+# ==============================================================================
+# 11. Verifier Regression Guards: Buffer Round-Trip, Post-Loop Auto-Detect & Conv Cache
+# ==============================================================================
+def test_stack_checkpoint_roundtrip_preserves_engram_buffers_and_passthrough():
+    torch.manual_seed(1212)
+    cfg = {
+        "model": {"name": "toy", "dtype": "float32", "device_map": "cpu", "toy": {"seed": 0}},
+        "loop": {"enabled": False},
+        "engram": {
+            "enabled": True,
+            "preset": "lora_matched",
+            "anchor_layers": [7, 11],
+            "num_passes": 1,
+            "tier1a_buckets": 64,
+            "tier1b_buckets": 128,
+            "tier1_dim": 16,
+            "moe_intermediate_size": 16,
+            "shared_intermediate_size": 16,
+            "use_aux_free_balance": True,
+            "balance_update_rate": 0.25,
+            "module_drop_prob": 0.0,
+            "elastic_training": False,
+        },
+        "train": {
+            "sha256_frozen_experts": True,
+            "train_engram": True,
+            "trainable": [r"input_layernorm"],
+            "allowed_groups": ["engram", "norms"],
+        },
+    }
+    st = build_stack(cfg)
+    assert st.engram is not None
+    _activate_nonzero_weights(st.engram.bank, scale=0.4, gamma_val=0.4)
+
+    # Skew router biases so Shield-6 update produces strongly non-zero `router_load_bias`
+    with torch.no_grad():
+        for lyr in (7, 11):
+            anc = st.engram.bank.anchor(lyr)
+            anc.router.weight.zero_()
+            anc.router.bias.copy_(torch.linspace(0.9, 0.2, anc.config.num_experts))
+
+    probe_ids = torch.randint(4, 90, (2, 10))
+    st.model.eval()
+    with torch.no_grad():
+        _ = st.model(input_ids=probe_ids)
+    st.engram.update_load_balance_biases()
+    assert float(st.engram.bank.anchor(7).router_load_bias.abs().max().item()) > 0.0
+
+    # Register variable-shape WISE `scope_prototypes` on layer 7 (3 rows) and leave layer 11 empty (0 rows)
+    with torch.no_grad():
+        h_probe = st.parts.text_model.embed_tokens(probe_ids).reshape(-1, 32)
+    st.engram.bank.register_scope_prototypes(7, h_probe[:3])
+    assert st.engram.bank.anchor(7).scope_prototypes.shape == (3, 32)
+    assert st.engram.bank.anchor(11).scope_prototypes.shape == (0, 32)
+
+    with torch.no_grad():
+        expected_logits = st.model(input_ids=probe_ids).logits.clone()
+    ref_bias7 = st.engram.bank.anchor(7).router_load_bias.clone()
+    ref_proto7 = st.engram.bank.anchor(7).scope_prototypes.clone()
+
+    saved = st.checkpoint_params()
+    assert "engram.anchors.L7.router_load_bias" in saved
+    assert "engram.anchors.L7.scope_prototypes" in saved
+    assert "engram.anchors.L11.router_load_bias" in saved
+    assert "engram.anchors.L11.scope_prototypes" in saved
+
+    # Full reload into a fresh stack restores buffers + variable-shape `scope_prototypes` + exact logits!
+    fresh = build_stack(cfg)
+    assert fresh.engram is not None
+    counts = fresh.restore_checkpoint(saved, strict=True, prior_stack_meta=st.describe())
+    assert counts["trainable"] == len(st.named_trainable)
+    assert counts["buffers"] == 4
+    assert torch.equal(fresh.engram.bank.anchor(7).router_load_bias, ref_bias7)
+    assert torch.equal(fresh.engram.bank.anchor(7).scope_prototypes, ref_proto7)
+    assert fresh.engram.bank.anchor(11).scope_prototypes.shape == (0, 32)
+    fresh.model.eval()
+    with torch.no_grad():
+        assert torch.equal(fresh.model(input_ids=probe_ids).logits, expected_logits)
+
+    # Backward compatibility: legacy checkpoint WITHOUT `engram.*` buffer keys still loads under `strict=True`
+    legacy_saved = {
+        k: v
+        for k, v in saved.items()
+        if not (k.endswith(".router_load_bias") or k.endswith(".scope_prototypes"))
+    }
+    fresh_legacy = build_stack(cfg)
+    c_legacy = fresh_legacy.restore_checkpoint(legacy_saved, strict=True, prior_stack_meta=st.describe())
+    assert c_legacy["trainable"] == len(st.named_trainable)
+    assert c_legacy["buffers"] == 0
+
+    # When `self.engram is None`, `engram.*` buffer keys are preserved into `passthrough_tensors`
+    cfg_no_eng = {
+        "model": {"name": "toy", "dtype": "float32", "device_map": "cpu", "toy": {"seed": 0}},
+        "loop": {"enabled": False},
+        "train": {"trainable": [r"input_layernorm"], "allowed_groups": ["norms"]},
+    }
+    st_off = build_stack(cfg_no_eng)
+    st_off.restore_checkpoint(saved, strict=False, prior_stack_meta=st.describe())
+    assert "engram.anchors.L7.router_load_bias" in st_off.passthrough_tensors
+    assert "engram.anchors.L7.scope_prototypes" in st_off.passthrough_tensors
+    assert torch.equal(st_off.passthrough_tensors["engram.anchors.L7.router_load_bias"], ref_bias7.cpu())
+    assert torch.equal(st_off.passthrough_tensors["engram.anchors.L7.scope_prototypes"], ref_proto7.cpu())
+
+
+def test_install_engram_post_loop_autodetects_controller_and_pass_stack_fallback(monkeypatch: pytest.MonkeyPatch):
+    torch.manual_seed(1313)
+    model = build_toy(seed=0)
+    spec = LoopSpec(
+        prelude_end=4,
+        core_end=12,
+        num_passes=2,
+        target_virtual_layers=24,
+        gate_init=0.25,
+        checkpoint=True,
+    )
+    ctl = apply_loop(model, spec)
+    for p in model.parameters():
+        p.requires_grad_(False)
+
+    # Call `install_engram(model, cfg)` WITHOUT `loop_controller=` on an already-looped model!
+    mgr = install_engram(
+        model,
+        {
+            "preset": "lora_matched",
+            "anchor_layers": [2, 7, 11],
+            "tier1a_buckets": 64,
+            "tier1b_buckets": 128,
+            "tier1_dim": 16,
+            "moe_intermediate_size": 16,
+            "shared_intermediate_size": 16,
+            "module_drop_prob": 0.0,
+            "elastic_training": False,
+        },
+    )
+    assert mgr._loop_controller is ctl
+    assert mgr._loop_spec is spec
+    assert mgr.cfg.num_passes == 2
+    assert mgr._phys_layers is ctl._orig["layers"]
+    for p in mgr.bank.parameters():
+        p.requires_grad_(True)
+
+    ids = torch.randint(4, 90, (2, 12))
+    model.train()
+    out = model(input_ids=ids, labels=ids)
+    out.loss.backward()
+
+    # Core layers (7, 11) MUST get non-zero finite grads on BOTH Pass 1 (`gamma[0]`) and Pass 2 (`gamma[1]`)!
+    for lyr in (7, 11):
+        g = mgr.bank.anchor(lyr).gamma.grad
+        assert g is not None and torch.isfinite(g).all()
+        assert abs(float(g[0].item())) > 0.0, f"L{lyr} pass-0 gamma.grad was zero"
+        assert abs(float(g[1].item())) > 0.0, f"L{lyr} pass-1 gamma.grad was zero"
+    g2 = mgr.bank.anchor(2).gamma.grad
+    assert g2 is not None and abs(float(g2[0].item())) > 0.0
+
+    # Verify `_resolve_pass_idx` fallback (`ctl is None`) unwinds recorded passes in LIFO reverse order during backward
+    import qloop.model.engram_mount as em_mod
+
+    mgr._loop_controller = None
+    mgr._visit_counts.clear()
+    mgr._pass_stack_by_layer.clear()
+    monkeypatch.setattr(em_mod, "_in_backward", lambda: False)
+    assert mgr._resolve_pass_idx(7) == 0
+    assert mgr._resolve_pass_idx(7) == 1
+    assert mgr._pass_stack_by_layer[7] == [0, 1]
+
+    monkeypatch.setattr(em_mod, "_in_backward", lambda: True)
+    assert mgr._resolve_pass_idx(7) == 1
+    assert mgr._resolve_pass_idx(7) == 0
+
+
+@pytest.mark.parametrize("dtype,tol", [(torch.float32, 1e-4), (torch.float64, 1e-12)])
+def test_install_engram_use_conv_cache_chunked_decode_and_rollback_parity(dtype: torch.dtype, tol: float):
+    torch.manual_seed(1414)
+    model = build_toy(seed=0).to(dtype=dtype).eval()
+    mgr = install_engram(
+        model,
+        {
+            "enabled": True,
+            "use_conv_cache": True,
+            "preset": "lora_matched",
+            "anchor_layers": [7, 11],
+            "num_passes": 1,
+            "tier1a_buckets": 64,
+            "tier1b_buckets": 128,
+            "tier1_dim": 16,
+            "moe_intermediate_size": 16,
+            "shared_intermediate_size": 16,
+            "module_drop_prob": 0.0,
+            "elastic_training": False,
+        },
+    )
+    _activate_nonzero_weights(mgr.bank, scale=0.6, gamma_val=0.4)
+    mgr.bank.eval()
+
+    ids = torch.randint(4, 90, (2, 8))
+    # 1. Full 8-token monolithic forward
+    mgr.reset_conv_state()
+    with torch.no_grad():
+        full_logits = model(input_ids=ids, use_cache=False).logits.clone()
+
+    # 2. Chunked 5 + 3 incremental decode with `use_conv_cache=True`
+    mgr.reset_conv_state()
+    with torch.no_grad():
+        out_p1 = model(input_ids=ids[:, :5], use_cache=True)
+        st7 = mgr.bank.anchor(7).get_conv_state(0)
+        assert st7 is not None and st7.prev_tokens is not None
+        assert torch.equal(st7.prev_tokens, ids[:, 3:5])
+        out_p2 = model(input_ids=ids[:, 5:], past_key_values=out_p1.past_key_values, use_cache=True)
+
+    diff_prefix = float((out_p1.logits - full_logits[:, :5]).abs().max().item())
+    diff_suffix = float((out_p2.logits - full_logits[:, 5:]).abs().max().item())
+    assert diff_prefix < tol, f"chunked prefix max_diff={diff_prefix} >= {tol} in {dtype}"
+    assert diff_suffix < tol, f"chunked suffix max_diff={diff_suffix} >= {tol} in {dtype}"
+
+    # 3. Speculative rollback via `mgr.rollback_conv_state(keep=1)` restores exact `prev_tokens` & continuation!
+    mgr.reset_conv_state()
+    ids_draft = torch.randint(4, 90, (2, 3))
+    ids_cont = torch.randint(4, 90, (2, 2))
+    ids_accepted = torch.cat([ids[:, :5], ids_draft[:, :1], ids_cont], dim=1)
+    with torch.no_grad():
+        # Reference monolithic pass on `[prefix(5), draft[:1], cont(2)]`
+        mgr.reset_conv_state()
+        ref_logits = model(input_ids=ids_accepted, use_cache=False).logits.clone()
+
+        # Streamed pass with draft rejection (`keep=1` of 3 draft tokens)
+        mgr.reset_conv_state()
+        _ = model(input_ids=ids[:, :5], use_cache=False)
+        _ = model(input_ids=ids_draft, use_cache=False)
+        mgr.rollback_conv_state(1)
+        st7_rb = mgr.bank.anchor(7).get_conv_state(0)
+        assert st7_rb is not None and st7_rb.prev_tokens is not None
+        assert torch.equal(st7_rb.prev_tokens, torch.cat([ids[:, 4:5], ids_draft[:, :1]], dim=1))
+        assert st7_rb.pos_cursor == 6
+
+    # Verify exact single-step conv+ngram cues after rollback match monolithic accepted sequence
+    cues_rb = mgr.bank.export_ngram_cues(ids_cont, prev_tokens=st7_rb.prev_tokens)
+    cues_ref = mgr.bank.export_ngram_cues(ids_accepted)[:, 6:]
+    assert torch.equal(cues_rb, cues_ref)
+    assert torch.isfinite(ref_logits).all()

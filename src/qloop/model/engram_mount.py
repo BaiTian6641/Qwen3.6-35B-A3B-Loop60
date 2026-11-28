@@ -98,15 +98,28 @@ class EngramMountConfig:
 def _resolve_parts_and_physical_layers(
     model: nn.Module,
     loop_controller: Any = None,
-) -> tuple[ModelParts, nn.ModuleList]:
+) -> tuple[ModelParts, nn.ModuleList, Any]:
     if loop_controller is not None:
         parts = getattr(loop_controller, "parts", None)
         orig = getattr(loop_controller, "_orig", None)
         orig_layers = orig.get("layers") if isinstance(orig, dict) else None
         if isinstance(parts, ModelParts) and isinstance(orig_layers, nn.ModuleList):
-            return parts, orig_layers
+            return parts, orig_layers, loop_controller
+
     parts = inspect_model(model)
-    return parts, parts.layers
+    detected_ctl: Any = None
+    for layer in parts.layers:
+        ctl_cand = getattr(layer, "_ctl", None)
+        if ctl_cand is not None:
+            detected_ctl = ctl_cand
+            break
+    if detected_ctl is not None:
+        ctl_parts = getattr(detected_ctl, "parts", None)
+        orig = getattr(detected_ctl, "_orig", None)
+        orig_layers = orig.get("layers") if isinstance(orig, dict) else None
+        if isinstance(ctl_parts, ModelParts) and isinstance(orig_layers, nn.ModuleList):
+            return ctl_parts, orig_layers, detected_ctl
+    return parts, parts.layers, loop_controller
 
 
 def _resolve_mount_config(
@@ -163,8 +176,10 @@ class EngramMountManager:
         loop_spec: LoopSpec | None = None,
         loop_controller: Any = None,
     ) -> None:
-        parts, phys_layers = _resolve_parts_and_physical_layers(model, loop_controller=loop_controller)
-        eff_spec = loop_spec if loop_spec is not None else getattr(loop_controller, "spec", None)
+        parts, phys_layers, resolved_ctl = _resolve_parts_and_physical_layers(
+            model, loop_controller=loop_controller
+        )
+        eff_spec = loop_spec if loop_spec is not None else getattr(resolved_ctl, "spec", None)
         tm = parts.text_model
         if getattr(tm, "engram", None) is not None:
             raise RuntimeError("engram is already installed on this model; call remove() first")
@@ -172,7 +187,7 @@ class EngramMountManager:
         self.parts: ModelParts = parts
         self._phys_layers: nn.ModuleList = phys_layers
         self._loop_spec: LoopSpec | None = eff_spec
-        self._loop_controller: Any = loop_controller
+        self._loop_controller: Any = resolved_ctl
         self.mount_cfg: EngramMountConfig = _resolve_mount_config(
             cfg,
             parts=parts,
@@ -189,6 +204,7 @@ class EngramMountManager:
         self._cached_e_ngram: torch.Tensor | None = None
         self._visit_counts: dict[int, int] = {}
         self._last_pass_by_layer: dict[int, int] = {}
+        self._pass_stack_by_layer: dict[int, list[int]] = {}
 
         ref = tm.embed_tokens.weight
         bank_dtype = torch.float64 if ref.dtype == torch.float64 else torch.float32
@@ -234,6 +250,7 @@ class EngramMountManager:
         self._cached_e_ngram = None
         self._visit_counts.clear()
         self._last_pass_by_layer.clear()
+        self._pass_stack_by_layer.clear()
 
     def _text_model_post_hook(self, _mod: nn.Module, _args: tuple[Any, ...], _out: Any) -> None:
         if _in_backward():
@@ -245,6 +262,12 @@ class EngramMountManager:
         if not torch.is_grad_enabled():
             self._cached_e_ngram = None
 
+    def _conv_cache_prev_tokens(self) -> torch.Tensor | None:
+        if not self.mount_cfg.use_conv_cache or not self.bank.anchor_layers:
+            return None
+        st0 = self.bank.anchor(self.bank.anchor_layers[0]).get_conv_state(0)
+        return None if st0 is None else st0.prev_tokens
+
     def _embed_pre_hook(self, _mod: nn.Module, args: tuple[Any, ...]) -> None:
         if _in_backward():
             return
@@ -253,7 +276,8 @@ class EngramMountManager:
             ids = args[0].detach()
             self._current_input_ids = ids
             if self.enabled:
-                cues = self.bank.export_ngram_cues(ids)
+                prev_tokens = self._conv_cache_prev_tokens()
+                cues = self.bank.export_ngram_cues(ids, prev_tokens=prev_tokens)
                 self._cached_e_ngram = cues
                 if cues.requires_grad:
                     def _clear_after_bwd(_grad: torch.Tensor, _ref: torch.Tensor = cues) -> None:
@@ -279,12 +303,30 @@ class EngramMountManager:
         if self.cfg.num_passes <= 1:
             return 0
         if _in_backward():
+            stack = self._pass_stack_by_layer.get(layer_idx)
+            if stack:
+                return stack.pop()
             return self._last_pass_by_layer.get(layer_idx, 0)
         cnt = self._visit_counts.get(layer_idx, 0)
         self._visit_counts[layer_idx] = cnt + 1
         p_idx = min(cnt, self.cfg.num_passes - 1)
         self._last_pass_by_layer[layer_idx] = p_idx
+        self._pass_stack_by_layer.setdefault(layer_idx, []).append(p_idx)
         return p_idx
+
+    def _matching_input_ids(self, h: torch.Tensor) -> torch.Tensor | None:
+        ids = self._current_input_ids
+        if ids is None:
+            return None
+        if h.ndim == 3:
+            if ids.ndim == 2 and ids.shape == (h.shape[0], h.shape[1]):
+                return ids
+            return None
+        if h.ndim == 2:
+            if ids.ndim == 1 and ids.shape[0] == h.shape[0]:
+                return ids
+            return None
+        return None
 
     def _resolve_e_ngram(self, h: torch.Tensor) -> torch.Tensor | None:
         cues = self._cached_e_ngram
@@ -295,19 +337,11 @@ class EngramMountManager:
                 return cues
             return None
 
-        ids = self._current_input_ids
+        ids = self._matching_input_ids(h)
         if ids is None:
             return None
-        if h.ndim == 3:
-            if ids.ndim != 2 or ids.shape != (h.shape[0], h.shape[1]):
-                return None
-        elif h.ndim == 2:
-            if ids.ndim != 1 or ids.shape[0] != h.shape[0]:
-                return None
-        else:
-            return None
 
-        cues = self.bank.export_ngram_cues(ids)
+        cues = self.bank.export_ngram_cues(ids, prev_tokens=self._conv_cache_prev_tokens())
         if not _in_backward():
             self._cached_e_ngram = cues
         return cues
@@ -328,12 +362,15 @@ class EngramMountManager:
 
             pass_idx = self._resolve_pass_idx(layer_idx)
             e_ngram = self._resolve_e_ngram(h)
+            use_conv_cache = self.mount_cfg.use_conv_cache
+            cache_ids = self._matching_input_ids(h) if use_conv_cache else None
             delta = self.bank(
                 layer_idx,
                 h,
+                input_ids=cache_ids,
                 e_ngram=e_ngram,
                 pass_idx=pass_idx,
-                use_conv_cache=self.mount_cfg.use_conv_cache,
+                use_conv_cache=use_conv_cache,
             )
             h_out = h + delta.to(device=h.device, dtype=h.dtype)
             return (h_out, *out[1:]) if is_tuple else h_out
@@ -343,6 +380,19 @@ class EngramMountManager:
     # ------------------------------------------------------------------ public API
     def set_enabled(self, enabled: bool) -> None:
         self.enabled = bool(enabled)
+
+    def reset_conv_state(self, layer_idx: int | None = None, *, pass_idx: int | None = None) -> None:
+        self.bank.reset_conv_state(layer_idx=layer_idx, pass_idx=pass_idx)
+
+    @torch.no_grad()
+    def rollback_conv_state(
+        self,
+        keep_tokens: int,
+        *,
+        layer_idx: int | None = None,
+        pass_idx: int | None = None,
+    ) -> Any:
+        return self.bank.rollback_conv_state(keep_tokens, layer_idx=layer_idx, pass_idx=pass_idx)
 
     def remove(self) -> None:
         if self._removed:
@@ -354,6 +404,7 @@ class EngramMountManager:
         self._cached_e_ngram = None
         self._visit_counts.clear()
         self._last_pass_by_layer.clear()
+        self._pass_stack_by_layer.clear()
         tm = self.parts.text_model
         if getattr(tm, "engram", None) is self.bank:
             delattr(tm, "engram")

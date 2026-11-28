@@ -120,11 +120,14 @@ class Stack:
         return digest
 
     def checkpoint_params(self) -> dict[str, torch.Tensor]:
-        """Cumulative diff relative to the pristine HF base model (`passthrough + carried + trainable`)."""
+        """Cumulative diff relative to the pristine HF base model (`passthrough + carried + trainable + buffers`)."""
         out: dict[str, torch.Tensor] = dict(self.passthrough_tensors)
         for k, p in self.carried_params.items():
             out[k] = p.detach()
         out.update(collect_trainable(self.named_trainable))
+        if self.engram is not None:
+            for bname, buf in self.engram.bank.named_buffers():
+                out[f"engram.{bname}"] = buf.detach()
         return out
 
     def _is_active_subsystem_param(self, name: str) -> bool:
@@ -169,7 +172,18 @@ class Stack:
                     "Did the loop/LSA/expert config change? use strict=false to load partially."
                 )
         lookup = self.named_all or self.named_trainable
+        engram_buffers: dict[str, tuple[nn.Module, str, torch.Tensor]] = {}
+        if self.engram is not None:
+            for bname, buf in self.engram.bank.named_buffers():
+                full_key = f"engram.{bname}"
+                if "." in bname:
+                    parent_path, attr = bname.rsplit(".", 1)
+                    owner = self.engram.bank.get_submodule(parent_path)
+                else:
+                    owner, attr = self.engram.bank, bname
+                engram_buffers[full_key] = (owner, attr, buf)
         n_train = 0
+        n_buffers = 0
         n_pruned = 0
         n_dropped_loop = 0
         with torch.no_grad():
@@ -201,6 +215,22 @@ class Stack:
                         n_train += 1
                     else:
                         self.carried_params[n] = p
+                elif n in engram_buffers:
+                    owner, attr, cur_buf = engram_buffers[n]
+                    if attr == "scope_prototypes":
+                        if t.ndim != 2 or t.shape[-1] != cur_buf.shape[-1]:
+                            raise RuntimeError(
+                                f"shape mismatch for {n}: expected [M, {cur_buf.shape[-1]}], "
+                                f"got ckpt {tuple(t.shape)}"
+                            )
+                        setattr(owner, attr, t.detach().to(device=cur_buf.device, dtype=cur_buf.dtype).clone())
+                    else:
+                        if cur_buf.shape != t.shape:
+                            raise RuntimeError(
+                                f"shape mismatch for {n}: model {tuple(cur_buf.shape)} vs ckpt {tuple(t.shape)}"
+                            )
+                        cur_buf.copy_(t.to(device=cur_buf.device, dtype=cur_buf.dtype))
+                    n_buffers += 1
                 else:
                     if strict and not self.named_all:
                         raise RuntimeError(f"checkpoint mismatch: unexpected key {n!r}")
@@ -244,6 +274,7 @@ class Stack:
             "carried": len(self.carried_params),
             "passthrough": len(self.passthrough_tensors),
             "folded_experts": len(folded),
+            "buffers": n_buffers,
         }
 
     def describe(self) -> dict[str, Any]:

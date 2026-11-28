@@ -1724,33 +1724,38 @@ def _iter_canonical_params(
     return out
 
 
-_EXPERT_PATH_PARTS = frozenset({"experts", "shared_expert", "shared_experts"})
+_ROUTED_EXPERT_PATH_PARTS = frozenset({"experts"})
+_SHARED_EXPERT_PATH_PARTS = frozenset({"shared_expert", "shared_experts"})
+_EXPERT_PATH_PARTS = _ROUTED_EXPERT_PATH_PARTS | _SHARED_EXPERT_PATH_PARTS
 
 
-def _is_expert_param_path(name: str) -> bool:
+def _is_expert_param_path(name: str, *, include_shared: bool = True) -> bool:
     parts = name.split(".")
     if "expert_deltas" in parts:
         return False
+    exact = _EXPERT_PATH_PARTS if include_shared else _ROUTED_EXPERT_PATH_PARTS
+    prefixes = ("experts_", "shared_expert_") if include_shared else ("experts_",)
     for seg in parts:
-        if seg in _EXPERT_PATH_PARTS:
+        if seg in exact:
             return True
-        if seg.startswith(("experts_", "shared_expert_")) and not seg.endswith("_gate"):
+        if seg.startswith(prefixes) and not seg.endswith("_gate"):
             return True
     return False
 
 
-def sha256_frozen_experts(model: nn.Module) -> str:
+def sha256_frozen_experts(model: nn.Module, *, include_shared: bool = True) -> str:
     """Compute a deterministic SHA-256 digest over frozen MoE expert parameters and buffers.
 
-    Covers all `experts` and `shared_expert` parameters and quantized buffers with
-    `requires_grad == False`, canonicalising `VirtualLayer` wrappers back to physical layer
-    indices so the digest is identical before, during, and after `apply_loop`.
+    Covers all routed `experts` (and, when `include_shared=True`, `shared_expert`) parameters
+    and quantized buffers with `requires_grad == False`, canonicalising `VirtualLayer` wrappers
+    back to physical layer indices so the digest is identical before, during, and after
+    `apply_loop`.
     """
     seen_tensors: set[int] = set()
     items = [
         (name, t)
         for name, t in _iter_canonical_params(model, "", seen_tensors)
-        if not t.requires_grad and _is_expert_param_path(name)
+        if not t.requires_grad and _is_expert_param_path(name, include_shared=include_shared)
     ]
     items.sort(key=lambda kv: kv[0])
     digest = hashlib.sha256()

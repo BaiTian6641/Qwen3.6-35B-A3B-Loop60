@@ -30,7 +30,7 @@ from ..model.gdn2 import GDN2Manager, install_gdn2
 from ..model.hssd import HSSDConfig, HSSDHandle, apply_hssd
 from ..model.introspect import ModelParts, inspect_model
 from ..model.loading import load_model
-from ..model.loop import LoopController, LoopSpec, apply_loop, sha256_frozen_experts
+from ..model.loop import LoopController, LoopSpec, _is_expert_param_path, apply_loop, sha256_frozen_experts
 from ..model.lsa import LSAConfig, LSAManager, install_lsa
 from .checkpoint import collect_trainable, stable_names
 
@@ -55,6 +55,7 @@ class Stack:
     carried_hssd_cfg: dict[str, Any] | None = None
     carried_lsa_cfg: dict[str, Any] | None = None
     frozen_experts_sha256: str | None = None
+    frozen_routed_experts_sha256: str | None = None
     _folded_experts: set[tuple[int, int]] = field(default_factory=set)
     load_info: dict[str, Any] = field(default_factory=dict)
     hot_map: dict[int, list[int]] | None = None
@@ -116,6 +117,14 @@ class Stack:
                 "frozen MoE expert parameters mutated during stage",
                 expected=self.frozen_experts_sha256,
                 actual=digest,
+            )
+        if self.frozen_routed_experts_sha256 is not None:
+            routed_digest = sha256_frozen_experts(self.model, include_shared=False)
+            require(
+                routed_digest == self.frozen_routed_experts_sha256,
+                "frozen routed MoE expert parameters mutated during stage",
+                expected=self.frozen_routed_experts_sha256,
+                actual=routed_digest,
             )
         return digest
 
@@ -186,6 +195,7 @@ class Stack:
         n_buffers = 0
         n_pruned = 0
         n_dropped_loop = 0
+        carried_shared_expert = False
         with torch.no_grad():
             for n, t in saved.items():
                 if n in lookup:
@@ -215,6 +225,10 @@ class Stack:
                         n_train += 1
                     else:
                         self.carried_params[n] = p
+                        if _is_expert_param_path(n, include_shared=True) and not _is_expert_param_path(
+                            n, include_shared=False
+                        ):
+                            carried_shared_expert = True
                 elif n in engram_buffers:
                     owner, attr, cur_buf = engram_buffers[n]
                     if attr == "scope_prototypes":
@@ -256,6 +270,15 @@ class Stack:
         if n_dropped_loop > 0:
             log.info("dropped %d inactive loop_adapters.* tensor(s) from checkpoint passthrough", n_dropped_loop)
 
+        if self.frozen_routed_experts_sha256 is not None:
+            routed_digest = sha256_frozen_experts(self.model, include_shared=False)
+            require(
+                routed_digest == self.frozen_routed_experts_sha256,
+                "frozen routed MoE expert parameters mutated during checkpoint restore",
+                expected=self.frozen_routed_experts_sha256,
+                actual=routed_digest,
+            )
+
         folded = fold_expert_deltas_state_into_base_(
             self.model,
             self.passthrough_tensors,
@@ -263,10 +286,22 @@ class Stack:
             skip=self._folded_experts,
         )
         self._folded_experts |= folded
-        if self.frozen_experts_sha256 is not None:
+        if self.frozen_experts_sha256 is not None or self.frozen_routed_experts_sha256 is not None:
             if folded:
-                self.frozen_experts_sha256 = sha256_frozen_experts(self.model)
-                self.load_info["frozen_experts_sha256"] = self.frozen_experts_sha256
+                if self.frozen_experts_sha256 is not None:
+                    self.frozen_experts_sha256 = sha256_frozen_experts(self.model)
+                    self.load_info["frozen_experts_sha256"] = self.frozen_experts_sha256
+                if self.frozen_routed_experts_sha256 is not None:
+                    self.frozen_routed_experts_sha256 = sha256_frozen_experts(self.model, include_shared=False)
+                    self.load_info["frozen_routed_experts_sha256"] = self.frozen_routed_experts_sha256
+            elif carried_shared_expert and self.frozen_routed_experts_sha256 is not None:
+                if self.frozen_experts_sha256 is not None:
+                    self.frozen_experts_sha256 = sha256_frozen_experts(self.model)
+                    self.load_info["frozen_experts_sha256"] = self.frozen_experts_sha256
+                log.info(
+                    "refreshed frozen_experts_sha256 after restoring prior-stage carried shared_expert weights "
+                    "(routed experts SHA-256 verified unchanged)"
+                )
             else:
                 self.verify_frozen_experts()
         return {
@@ -293,6 +328,7 @@ class Stack:
             "hot_experts": None if self.hot_map is None else {str(k): v for k, v in self.hot_map.items()},
             "expert_delta_scale": None if self.deltas is None else self.deltas.scale,
             "frozen_experts_sha256": self.frozen_experts_sha256,
+            "frozen_routed_experts_sha256": self.frozen_routed_experts_sha256,
             "n_trainable": sum(p.numel() for p in self.named_trainable.values()),
         }
 
@@ -453,7 +489,9 @@ def build_stack(cfg: dict[str, Any]) -> Stack:
     check_sha = bool(tcfg.get("sha256_frozen_experts", False))
     if check_sha:
         st.frozen_experts_sha256 = sha256_frozen_experts(model)
+        st.frozen_routed_experts_sha256 = sha256_frozen_experts(model, include_shared=False)
         st.load_info["frozen_experts_sha256"] = st.frozen_experts_sha256
+        st.load_info["frozen_routed_experts_sha256"] = st.frozen_routed_experts_sha256
 
     d1_cfg_raw = dict(cfg.get("d1_lora") or {})
     if bool(d1_cfg_raw.get("enabled", False)):

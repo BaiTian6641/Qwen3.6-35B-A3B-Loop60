@@ -17,8 +17,9 @@ i.e. the toy model, the loop-retrofitted model and stock HF models. Design choic
 * **Loop depth.** `depth=r` calls `loop_controller.set_active_passes(r)` for the duration of the
   call and restores the previous value afterwards (also on error).
 * **Logprobs.** `return_logprobs=True` returns the log-probability of each sampled token under
-  the *unmodified* model distribution (log_softmax of raw logits, temperature 1, no top-p),
-  which is the quantity a policy-gradient trainer recomputes.
+  the model distribution (`log_softmax(logits / logprob_temperature)` when `logprob_temperature`
+  is set, else raw `log_softmax(logits)` at temperature 1, no top-p), computed directly from the
+  already-computed decoding logits at zero extra forward cost.
 """
 from __future__ import annotations
 
@@ -220,7 +221,8 @@ class Generator:
     def generate(self, prompts: Sequence[Prompt], max_new_tokens: int = 256, temperature: float = 0.0,
                  top_p: float = 1.0, n: int = 1, stop: Sequence[str] | None = None,
                  seed: int | Sequence[int] = 0, *, top_k: int = 0, depth: int | None = None,
-                 return_logprobs: bool = False, chat_template_kwargs: dict[str, Any] | None = None,
+                 return_logprobs: bool = False, logprob_temperature: float | None = None,
+                 chat_template_kwargs: dict[str, Any] | None = None,
                  batch_size: int | None = None) -> list[list[GenOut]]:
         if isinstance(prompts, (str, dict)):
             raise TypeError("generate() takes a LIST of prompts; wrap a single prompt as [prompt]")
@@ -228,6 +230,9 @@ class Generator:
         require(n >= 1 and max_new_tokens >= 0, "need n >= 1 and max_new_tokens >= 0", n=n,
                 max_new_tokens=max_new_tokens)
         require(0.0 < top_p <= 1.0, "top_p must be in (0, 1]", top_p=top_p)
+        if logprob_temperature is not None:
+            require(float(logprob_temperature) > 0.0, "logprob_temperature must be > 0",
+                    logprob_temperature=logprob_temperature)
         if isinstance(seed, int):
             seeds = [seed * 1_000_003 + i for i in range(len(prompts))]
         else:
@@ -252,7 +257,7 @@ class Generator:
                         keys.append(pi)
                         row_seeds.append((seeds[pi] * 7919 + j) % (2**62))
                 outs = self._generate_rows(rows, row_seeds, max_new_tokens, temperature, top_p, top_k, stops,
-                                           return_logprobs)
+                                           return_logprobs, logprob_temperature=logprob_temperature)
                 for pi, o in zip(keys, outs):
                     results[pi].append(o)
         ntok = sum(o.completion_tokens for r in results for o in r)
@@ -306,7 +311,8 @@ class Generator:
         return None
 
     def _generate_rows(self, rows: list[list[int]], seeds: list[int], max_new_tokens: int, temperature: float,
-                       top_p: float, top_k: int, stops: list[str], want_lp: bool) -> list[GenOut]:
+                       top_p: float, top_k: int, stops: list[str], want_lp: bool,
+                       *, logprob_temperature: float | None = None) -> list[GenOut]:
         b = len(rows)
         lens = [len(r) for r in rows]
         t = max(lens)
@@ -346,7 +352,12 @@ class Generator:
             nxt = self._sample(logits_s, temperature, top_p, top_k, gens).to(logits.device)
             lp_vals = None
             if want_lp:
-                lp_vals = torch.log_softmax(logits, dim=-1).gather(1, nxt[:, None]).squeeze(1).tolist()
+                lp_logits = (
+                    logits / float(logprob_temperature)
+                    if (logprob_temperature is not None and float(logprob_temperature) != 1.0)
+                    else logits
+                )
+                lp_vals = torch.log_softmax(lp_logits, dim=-1).gather(1, nxt[:, None]).squeeze(1).tolist()
             nxt_l = nxt.tolist()
             for i in range(b):
                 if done[i]:

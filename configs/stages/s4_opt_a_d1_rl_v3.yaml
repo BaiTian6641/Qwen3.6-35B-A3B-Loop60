@@ -1,0 +1,159 @@
+# Option A v3 (`s4_opt_a_d1_rl_v3`) - 40L (`d=1`) Dr. GRPO + GSPO + Rollout Logprobs + SI-RSI Verifiable RL on 96 GB GDDR7 ECC VRAM.
+# Architecture: 40L native depth (`loop.enabled: false`) + pruned `GDN-2-1M` (`qed_enabled: false`, `neg_eigval_max_boost: 0.0`)
+# + `D-LSA 1.0x` (`num_query_passes: 1`, `mode: sparse`) + 1M YaRN.
+# Initializes from `runs/s3_opt_a_block_attn_calib` with 100% frozen MoE experts (`sha256_frozen_experts: true`).
+# Upgrades over `s4_opt_a_d1_rl`:
+#   - `adv_norm: mean` (Dr. GRPO, arXiv:2503.20783) eliminates std-division inflation of tiny `concise_bonus` spreads on all-pass groups.
+#   - `is_mode: gspo` (GSPO, arXiv:2507.18071) + `record_rollout_logprobs: true` enables live sequence-level IS clipping even at `ppo_epochs: 1`,
+#     neutralizing incremental-decode vs parallel-prefill MoE routing mismatch. (Alternative: `is_mode: cispo`, arXiv:2506.13585.)
+#   - Optional sparse `MoE-Engram` conditional memory hook (commented below) for 96 GB GDDR7 ECC single-GPU deployment.
+# 100% permissive clean-room sources only.
+_base_: [../base.yaml, ../model/qwen36_nvfp4.yaml]
+stage: s4_opt_a_d1_rl_v3
+stage_type: rl
+run: {name: s4_opt_a_d1_rl_v3}
+
+model:
+  yarn_target_len: 1048576
+
+loop:
+  enabled: false
+
+gdn2:
+  enabled: true
+  rank: 64
+  chunk_size: 64
+  decay_log_min: -3.0
+  decay_log_max: 0.5
+  qed_enabled: false
+  neg_eigval_max_boost: 0.0
+  backend: auto
+
+hssd:
+  enabled: false
+
+lsa:
+  enabled: true
+  mode: sparse
+  compact_active_slots: true
+  max_selected_keys: 768
+  num_query_passes: 1
+  index_dim: 64
+  index_on: nope
+  pool: 4
+  block_size: 512
+  avg_bucket_keys: 8
+  max_bucket_keys: 32
+  num_select: 64
+  window: 512
+  sinks: 64
+  search: flat
+  temperature: 0.1
+  query_chunk: 256
+
+# Optional sparse conditional memory (`MoE-Engram`) for 96 GB GDDR7 ECC single-GPU runs:
+# engram:
+#   enabled: true
+#   preset: blackwell_early_core
+#   use_aux_free_balance: true
+
+experts:
+  enabled: false
+
+train:
+  init_from: runs/s3_opt_a_block_attn_calib
+  drop_inactive_loop_adapters: true
+  gradient_checkpointing: true
+  steps: 20
+  ckpt_every: 5
+  sha256_frozen_experts: true
+  train_loop_adapters: false
+  train_hssd: false
+  train_gdn2: true
+  train_lsa: true
+  trainable:
+    - "mlp\\.gate\\.weight$"
+    - "shared_expert\\."
+    - "self_attn\\.(o_proj|q_norm|k_norm)"
+    - "input_layernorm|post_attention_layernorm"
+  allowed_groups: [gdn2_adapters, lsa_indexers, router, shared_expert, attention, norms]
+  aux_weights:
+    _replace_: true
+    lsa_kl: 0.0
+    loop_aux: 0.0
+  optim:
+    lr: 1.0e-6
+    warmup_steps: 10
+    fused: false
+    max_grad_norm: 0.5
+    max_grad_norm_per_param: 0.5
+    lr_mult:
+      _replace_: true
+      gdn2_adapter: 0.1
+      lsa_indexer: 0.1
+      "self_attn\\.": 0.1
+      "mlp\\.gate\\.weight$": 0.5
+
+rl:
+  enable_thinking: false
+  tasks:
+    - {source: hf, name: dapo_math, hf_id: BytedTsinghua-SIA/DAPO-Math-17k, split: train,
+       prompt_field: prompt, answer_field: reward_model.ground_truth, verifier: "scorer:math", weight: 1.0}
+  group_size: 4
+  prompts_per_step: 4
+  max_new_tokens: 2048
+  temperature: 1.0
+  top_p: 1.0
+  micro_batch_seqs: 1
+  logprob_chunk_size: 512
+  clip_low: 0.2
+  clip_high: 0.28
+  adv_norm: mean
+  is_mode: gspo
+  record_rollout_logprobs: true
+  ppo_epochs: 1
+  kl_coef: 0.02
+  entropy_floor_frac: 0.6
+  temperature_max: 1.3
+  overlong:
+    enabled: true
+    buffer: 384
+    penalty: 1.0
+    accuracy_gated: true
+    concise_bonus: 0.15
+    target_tokens: 1024
+    min_pass_rate: 0.25
+  verifier_workers: 8
+  teacher: {}
+  sirsi:
+    enabled: true
+    slap_weight: 0.1
+    slap_eps: 1.0e-4
+    slap_max_seqs_per_step: 4
+    slap_target_groups: [router, shared_expert]
+    anti_slop_weight: 0.05
+    min_answer_chars: 8
+    guided_hint_enabled: true
+    max_hints_per_step: 2
+    failure_ledger: true
+    curriculum_sculpt_n_tasks: 4
+    regret_enabled: true
+    atomic_checks_enabled: true
+  gate:
+    mode: soft_hurt
+    eval_at_step_0: true
+    lambda_hurt: 2.0
+    max_hurt_frac: 0.05
+    max_bench_drop: 0.025
+    every: 10
+    depth: 1
+    min_delta: 0.0
+    max_len_growth: 1.5
+    rollback: true
+    benchmarks:
+      - {name: aime_2026, limit: 30, max_new_tokens: 2048, weight: 0.5}
+      - {name: gpqa_diamond, limit: 50, max_new_tokens: 1024, weight: 0.5}
+
+eval_quick:
+  n_batches: 8
+  depths: [1]

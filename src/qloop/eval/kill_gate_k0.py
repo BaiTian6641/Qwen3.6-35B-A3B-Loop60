@@ -53,7 +53,7 @@ from qloop.model._cache_compat import cache_kwarg_name, extract_output_cache
 from qloop.model.pos_rerope import apply_partial_rope_k, build_rope_inv_freq, clamped_relative_distance
 
 CANONICAL_ARMS: tuple[str, str, str, str] = ("arm_a", "arm_b", "arm_c", "arm_d")
-OPTIONAL_ARMS: tuple[str, ...] = ("arm_e",)
+OPTIONAL_ARMS: tuple[str, ...] = ("arm_e", "arm_f")
 
 ARM_DISPLAY_NAMES: dict[str, str] = {
     "arm_a": "Arm (a) Contiguous Oracle",
@@ -61,6 +61,7 @@ ARM_DISPLAY_NAMES: dict[str, str] = {
     "arm_c": "Arm (c) Pre-RoPE + Sink-Strip + H64-INT4",
     "arm_d": "Arm (d) Arm (c) + CacheBlend Refresh",
     "arm_e": "Arm (e) Arm (c) + GDN-2 State Merge",
+    "arm_f": "Arm (f) Arm (c) + SuffixReplay",
 }
 
 _ARM_ALIASES: dict[str, str] = {
@@ -81,15 +82,20 @@ _ARM_ALIASES: dict[str, str] = {
     "arm_e": "arm_e",
     "gdn2_merge": "arm_e",
     "hybrid_merge": "arm_e",
+    "f": "arm_f",
+    "arm_f": "arm_f",
+    "suffix_replay": "arm_f",
+    "suffix": "arm_f",
+    "gdn2_replay": "arm_f",
 }
 
 
 def canonicalize_arm_name(name: str) -> str:
-    """Normalize arm identifiers (`'a'` / `'arm_a'` / `'oracle'` -> `'arm_a'`)."""
+    """Normalize arm identifiers (`'a'` / `'arm_a'` / `'oracle'` / `'suffix_replay'` -> `'arm_*'`)."""
     key = str(name).strip().lower()
     if key in _ARM_ALIASES:
         return _ARM_ALIASES[key]
-    raise ValueError(f"unknown K0 arm name {name!r}; expected one of {CANONICAL_ARMS}")
+    raise ValueError(f"unknown K0 arm name {name!r}; expected one of {(*CANONICAL_ARMS, *OPTIONAL_ARMS)}")
 
 
 # ==============================================================================
@@ -118,6 +124,13 @@ class K0Config:
     eval_gdn2_state_merge: bool = False
     gdn2_state_decay: float = 0.7
     gdn2_state_quant: str = "bf16"
+    gdn2_state_normalize_weights: bool = False
+    gdn2_state_deadzone_rel: float = 0.0
+    gdn2_state_svd_rank: int | None = None
+    eval_suffix_replay: bool = False
+    suffix_replay_tokens_per_session: int = 96
+    suffix_replay_mode: str = "tail_salient"
+    suffix_replay_filter_superseded: bool = True
 
     def __post_init__(self) -> None:
         self.validate()
@@ -166,6 +179,25 @@ class K0Config:
         if self.gdn2_state_quant not in ("bf16", "int8", "fp32"):
             raise ValueError(
                 f"gdn2_state_quant must be 'bf16', 'int8', or 'fp32', got {self.gdn2_state_quant!r}"
+            )
+        if not math.isfinite(self.gdn2_state_deadzone_rel) or not (0.0 <= self.gdn2_state_deadzone_rel <= 1.0):
+            raise ValueError(
+                f"gdn2_state_deadzone_rel must be finite in [0, 1], got {self.gdn2_state_deadzone_rel}"
+            )
+        if self.gdn2_state_svd_rank is not None and (
+            isinstance(self.gdn2_state_svd_rank, bool) or int(self.gdn2_state_svd_rank) < 1
+        ):
+            raise ValueError(
+                f"gdn2_state_svd_rank must be None or an int >= 1, got {self.gdn2_state_svd_rank!r}"
+            )
+        if int(self.suffix_replay_tokens_per_session) < 0:
+            raise ValueError(
+                f"suffix_replay_tokens_per_session must be >= 0, got {self.suffix_replay_tokens_per_session}"
+            )
+        if self.suffix_replay_mode not in ("tail_salient", "tail", "head_tail"):
+            raise ValueError(
+                "suffix_replay_mode must be 'tail_salient', 'tail', or 'head_tail', "
+                f"got {self.suffix_replay_mode!r}"
             )
         self.blob_config.validate()
 
@@ -1906,8 +1938,12 @@ def run_k0_suite(
                     per_arm_rows.setdefault(arm, []).append(ep)
                     cat_bucket.setdefault(arm, []).append(ep)
         else:
-            arms_to_run = (*CANONICAL_ARMS, "arm_e") if eff_cfg.eval_gdn2_state_merge else CANONICAL_ARMS
-            for arm in arms_to_run:
+            arms_to_run_list = list(CANONICAL_ARMS)
+            if eff_cfg.eval_gdn2_state_merge:
+                arms_to_run_list.append("arm_e")
+            if eff_cfg.eval_suffix_replay:
+                arms_to_run_list.append("arm_f")
+            for arm in arms_to_run_list:
                 raw_ep = evaluator_fn(ex, arm, eff_cfg)
                 ep = _coerce_episode_result(raw_ep, arm, ex.example_id)
                 per_arm_rows.setdefault(arm, []).append(ep)
@@ -1935,6 +1971,26 @@ def run_k0_suite(
             if arm == "arm_a"
             else _compute_retention_ratio(em, acc, ora_em, ora_acc, eff_cfg.retention_metric)
         )
+        arm_extra: dict[str, Any] = {
+            "avg_kv_bytes_mounted": float(tot_bytes) / float(len(rows)),
+            "avg_refreshed_tokens": float(tot_ref) / float(len(rows)),
+        }
+        if any("gdn2_state_bytes" in r.extra for r in rows):
+            tot_gdn2_b = sum(int(r.extra.get("gdn2_state_bytes", 0)) for r in rows)
+            arm_extra["gdn2_state_bytes"] = tot_gdn2_b
+            arm_extra["avg_gdn2_state_bytes"] = float(tot_gdn2_b) / float(len(rows))
+        if any("extra_state_bytes" in r.extra for r in rows):
+            tot_extra_b = sum(int(r.extra.get("extra_state_bytes", 0)) for r in rows)
+            arm_extra["extra_state_bytes"] = tot_extra_b
+            arm_extra["avg_extra_state_bytes"] = float(tot_extra_b) / float(len(rows))
+        if any("replay_tokens" in r.extra for r in rows):
+            tot_rep_tok = sum(int(r.extra.get("replay_tokens", 0)) for r in rows)
+            arm_extra["replay_tokens"] = tot_rep_tok
+            arm_extra["avg_replay_tokens"] = float(tot_rep_tok) / float(len(rows))
+        if any("replay_ms" in r.extra for r in rows):
+            tot_rep_ms = sum(float(r.extra.get("replay_ms", 0.0)) for r in rows)
+            arm_extra["replay_ms"] = tot_rep_ms
+            arm_extra["avg_replay_ms"] = float(tot_rep_ms) / float(len(rows))
         arms_out[arm] = K0ArmMetrics(
             arm_name=arm,
             answer_nll=nll,
@@ -1946,10 +2002,7 @@ def run_k0_suite(
             refreshed_tokens=tot_ref,
             elapsed_ms=tot_ms,
             n_examples=len(rows),
-            extra={
-                "avg_kv_bytes_mounted": float(tot_bytes) / float(len(rows)),
-                "avg_refreshed_tokens": float(tot_ref) / float(len(rows)),
-            },
+            extra=arm_extra,
         )
 
     per_category_summary: dict[str, dict[str, dict[str, float]]] = {}
@@ -1991,12 +2044,26 @@ def run_k0_suite(
 
 def format_k0_markdown(report: K0Report) -> str:
     """Format a concise, deterministic GitHub-flavored Markdown report for Kill-Gate `K0`."""
-    gdn2_cfg_str = (
-        f", `gdn2_state_merge = True` (`decay = {report.config.gdn2_state_decay:g}`, "
-        f"`quant = {report.config.gdn2_state_quant}`)"
-        if report.config.eval_gdn2_state_merge
-        else ""
-    )
+    gdn2_parts: list[str] = []
+    if report.config.eval_gdn2_state_merge:
+        gdn2_details = [
+            f"`decay = {report.config.gdn2_state_decay:g}`",
+            f"`quant = {report.config.gdn2_state_quant}`",
+        ]
+        if report.config.gdn2_state_normalize_weights:
+            gdn2_details.append("`normalize_weights = True`")
+        if report.config.gdn2_state_deadzone_rel > 0.0:
+            gdn2_details.append(f"`deadzone_rel = {report.config.gdn2_state_deadzone_rel:g}`")
+        if report.config.gdn2_state_svd_rank is not None:
+            gdn2_details.append(f"`svd_rank = {report.config.gdn2_state_svd_rank}`")
+        gdn2_parts.append(f", `gdn2_state_merge = True` ({', '.join(gdn2_details)})")
+    if report.config.eval_suffix_replay:
+        gdn2_parts.append(
+            f", `suffix_replay = True` (`tokens = {report.config.suffix_replay_tokens_per_session}`, "
+            f"`mode = {report.config.suffix_replay_mode}`, "
+            f"`filter_superseded = {report.config.suffix_replay_filter_superseded}`)"
+        )
+    gdn2_cfg_str = "".join(gdn2_parts)
     lines: list[str] = [
         "# Kill-Gate `K0` Report — Zero-Training Pre-RoPE KV-Mem Blob Injection",
         "",
@@ -2041,29 +2108,50 @@ def format_k0_markdown(report: K0Report) -> str:
 
     if report.per_category:
         has_arm_e = any("arm_e" in cdata for cdata in report.per_category.values())
-        if has_arm_e:
+        has_arm_f = any("arm_f" in cdata for cdata in report.per_category.values())
+        if has_arm_e or has_arm_f:
+            hdr_cols = [
+                "Category",
+                "Arm (b) Naive",
+                "Arm (c) Partition-B",
+                "Arm (d) +CacheBlend",
+            ]
+            if has_arm_e:
+                hdr_cols.append("Arm (e) +GDN-2")
+            if has_arm_f:
+                hdr_cols.append("Arm (f) +SuffixReplay")
+            hdr_cols.append("Arm (c) NLL Gap")
+            if has_arm_e:
+                hdr_cols.append("Arm (e) NLL Gap")
+            if has_arm_f:
+                hdr_cols.append("Arm (f) NLL Gap")
+            align_cols = [":---", *(":---:" for _ in range(len(hdr_cols) - 1))]
             lines.extend(
                 [
                     "",
                     "## Per-Category Breakdown",
                     "",
-                    (
-                        "| Category | Arm (b) Naive | Arm (c) Partition-B | Arm (d) +CacheBlend | "
-                        "Arm (e) +GDN-2 | Arm (c) NLL Gap | Arm (e) NLL Gap |"
-                    ),
-                    "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+                    "| " + " | ".join(hdr_cols) + " |",
+                    "| " + " | ".join(align_cols) + " |",
                 ]
             )
             for cat, cdata in sorted(report.per_category.items()):
-                rb = cdata.get("arm_b", {}).get("oracle_retention_ratio", 0.0)
-                rc = cdata.get("arm_c", {}).get("oracle_retention_ratio", 0.0)
-                rd = cdata.get("arm_d", {}).get("oracle_retention_ratio", 0.0)
-                re_ = cdata.get("arm_e", {}).get("oracle_retention_ratio", 0.0)
-                gc = cdata.get("arm_c", {}).get("nll_gap", 0.0)
-                ge = cdata.get("arm_e", {}).get("nll_gap", 0.0)
-                lines.append(
-                    f"| `{cat}` | `{rb:.1%}` | `{rc:.1%}` | `{rd:.1%}` | `{re_:.1%}` | `{gc:+.4f}` | `{ge:+.4f}` |"
-                )
+                row_vals = [
+                    f"`{cat}`",
+                    f"`{cdata.get('arm_b', {}).get('oracle_retention_ratio', 0.0):.1%}`",
+                    f"`{cdata.get('arm_c', {}).get('oracle_retention_ratio', 0.0):.1%}`",
+                    f"`{cdata.get('arm_d', {}).get('oracle_retention_ratio', 0.0):.1%}`",
+                ]
+                if has_arm_e:
+                    row_vals.append(f"`{cdata.get('arm_e', {}).get('oracle_retention_ratio', 0.0):.1%}`")
+                if has_arm_f:
+                    row_vals.append(f"`{cdata.get('arm_f', {}).get('oracle_retention_ratio', 0.0):.1%}`")
+                row_vals.append(f"`{cdata.get('arm_c', {}).get('nll_gap', 0.0):+.4f}`")
+                if has_arm_e:
+                    row_vals.append(f"`{cdata.get('arm_e', {}).get('nll_gap', 0.0):+.4f}`")
+                if has_arm_f:
+                    row_vals.append(f"`{cdata.get('arm_f', {}).get('nll_gap', 0.0):+.4f}`")
+                lines.append("| " + " | ".join(row_vals) + " |")
         else:
             lines.extend(
                 [
@@ -2133,17 +2221,136 @@ def build_default_smoke_examples() -> list[K0Example]:
     ]
 
 
+_SUPERSEDED_SESSION_TAGS: frozenset[str] = frozenset(
+    {"superseded", "tombstoned", "retracted", "stale", "invalidated"}
+)
+
+
+def _resolve_superseded_session_indices(example: K0Example) -> set[int]:
+    """Collect all superseded/tombstoned session indices from explicit indices, metadata, or session tags."""
+    superseded: set[int] = {int(i) for i in example.superseded_session_indices}
+    meta = example.metadata if isinstance(example.metadata, Mapping) else {}
+    for key in ("superseded_session_indices", "tombstoned_session_indices"):
+        raw = meta.get(key)
+        if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+            superseded.update(int(i) for i in raw)
+
+    raw_tags = meta.get("session_tags")
+    if isinstance(raw_tags, Mapping):
+        for k_idx, tags in raw_tags.items():
+            try:
+                idx = int(k_idx)
+            except (TypeError, ValueError):
+                continue
+            tag_iter = [tags] if isinstance(tags, str) else (tags if isinstance(tags, Sequence) else ())
+            if any(str(t).strip().lower() in _SUPERSEDED_SESSION_TAGS for t in tag_iter):
+                superseded.add(idx)
+    elif isinstance(raw_tags, Sequence) and not isinstance(raw_tags, (str, bytes)):
+        for idx, tags in enumerate(raw_tags):
+            tag_iter = [tags] if isinstance(tags, str) else (tags if isinstance(tags, Sequence) else ())
+            if any(str(t).strip().lower() in _SUPERSEDED_SESSION_TAGS for t in tag_iter):
+                superseded.add(idx)
+
+    raw_tinv = meta.get("session_t_invalid")
+    now_val = float(meta.get("now", float("inf")))
+    if isinstance(raw_tinv, Mapping):
+        for k_idx, t_inv in raw_tinv.items():
+            if t_inv is None:
+                continue
+            try:
+                idx = int(k_idx)
+                t_f = float(t_inv)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(t_f) and t_f <= now_val:
+                superseded.add(idx)
+    elif isinstance(raw_tinv, Sequence) and not isinstance(raw_tinv, (str, bytes)):
+        for idx, t_inv in enumerate(raw_tinv):
+            if t_inv is None:
+                continue
+            try:
+                t_f = float(t_inv)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(t_f) and t_f <= now_val:
+                superseded.add(idx)
+
+    return superseded
+
+
+def _select_suffix_replay_tokens(
+    session_token_ids: Sequence[int],
+    budget: int,
+    *,
+    mode: str = "tail_salient",
+    sink_tokens: int = 0,
+) -> list[int]:
+    """Select `<= budget` chronological boundary tokens for `SuffixReplay` (`arXiv:2609.33477`).
+
+    Modes:
+      * `"tail"`: contiguous closing suffix `toks[-budget:]`.
+      * `"head_tail"`: opening boundary header (`budget // 3`) + closing tail (`budget - head_n`).
+      * `"tail_salient"`: contiguous closing suffix (`75%` of budget) prepended by the rarest/boundary
+        salient tokens from the earlier prefix (skipping initial sinks when room allows), strictly sorted
+        in original chronological order.
+    """
+    if mode not in ("tail_salient", "tail", "head_tail"):
+        raise ValueError(f"suffix_replay_mode must be 'tail_salient', 'tail', or 'head_tail', got {mode!r}")
+    toks = [int(t) for t in session_token_ids]
+    n = len(toks)
+    k = max(0, int(budget))
+    if n == 0 or k == 0:
+        return []
+    if n <= k:
+        return list(toks)
+    if mode == "tail":
+        return list(toks[-k:])
+    if mode == "head_tail":
+        head_n = (k // 3) if k >= 3 else 0
+        tail_n = k - head_n
+        return list(toks[:head_n]) + list(toks[n - tail_n :])
+
+    # "tail_salient": preserve contiguous closing tail + chronological salient prefix tokens
+    tail_n = max(1, (3 * k) // 4)
+    prefix_budget = k - tail_n
+    tail = toks[n - tail_n :]
+    if prefix_budget <= 0:
+        return list(tail)
+    prefix = toks[: n - tail_n]
+    counts: dict[int, int] = {}
+    for tid in toks:
+        counts[tid] = counts.get(tid, 0) + 1
+    start_i = min(max(0, int(sink_tokens)), max(0, len(prefix) - prefix_budget))
+    p_end = len(prefix) - 1
+    cand_indices = list(range(start_i, len(prefix)))
+    # Rank rarer tokens first, breaking ties toward session boundary tokens (closer to start_i or tail seam)
+    cand_indices.sort(key=lambda i: (counts[prefix[i]], min(i - start_i, p_end - i), i))
+    chosen = sorted(cand_indices[:prefix_budget])
+    return [prefix[i] for i in chosen] + list(tail)
+
+
+def _resolve_vocab_token_bytes(model: Any, max_token_id: int = 0) -> int:
+    """Return compact per-token ID storage width (`2` B for `uint16` <= 65535, else `4` B for `uint32`)."""
+    vocab_size = 0
+    for cfg_c in _resolve_text_configs(model):
+        vs = getattr(cfg_c, "vocab_size", None)
+        if isinstance(vs, int) and vs > vocab_size:
+            vocab_size = vs
+    return 2 if max(vocab_size, int(max_token_id)) <= 65_535 else 4
+
+
 def _synthetic_cpu_episode_evaluator(example: K0Example, cfg: K0Config) -> dict[str, K0EpisodeResult]:
-    """Fast pure-CPU evaluator executing partial-RoPE probes + `SleepGate` supersession."""
+    """Fast pure-CPU evaluator executing partial-RoPE probes + `SleepGate` supersession + `SuffixReplay`."""
     ex_seed = int(example.metadata.get("seed", 2026))
-    if example.category == "contradictory_update" and example.superseded_session_indices:
+    superseded = _resolve_superseded_session_indices(example)
+    if example.category == "contradictory_update" and superseded:
         t0 = time.perf_counter()
         sg = run_k0_supersession_probe(cfg=cfg, virtual_offset=cfg.virtual_offset, seed=ex_seed)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         sg_hit = 1.0 if sg.sleepgate_predicted_class == sg.updated_class else 0.0
         naive_hit = 1.0 if sg.naive_predicted_class == sg.updated_class else 0.0
         kv_bytes = int(sg.store_stats.get("active_payload_bytes", 0) + sg.store_stats.get("active_gpu_header_bytes", 0))
-        return {
+        out_map: dict[str, K0EpisodeResult] = {
             "arm_a": K0EpisodeResult(
                 arm_name="arm_a",
                 example_id=example.example_id,
@@ -2182,6 +2389,52 @@ def _synthetic_cpu_episode_evaluator(example: K0Example, cfg: K0Config) -> dict[
                 elapsed_ms=elapsed_ms * 0.25,
             ),
         }
+        if cfg.eval_suffix_replay:
+            t0_rep = time.perf_counter()
+            skip_set = superseded if cfg.suffix_replay_filter_superseded else set()
+            replayed_idx: list[int] = []
+            replay_toks: list[int] = []
+            n_filtered = 0
+            for idx, s_txt in enumerate(example.sessions):
+                if idx in skip_set:
+                    n_filtered += 1
+                    continue
+                sel = _select_suffix_replay_tokens(
+                    list(s_txt.encode("utf-8")),
+                    cfg.suffix_replay_tokens_per_session,
+                    mode=cfg.suffix_replay_mode,
+                    sink_tokens=cfg.sink_tokens,
+                )
+                if sel:
+                    replayed_idx.append(idx)
+                    replay_toks.extend(sel)
+            replay_ms = (time.perf_counter() - t0_rep) * 1000.0
+            extra_state_bytes = len(replay_toks) * 2
+            replayed_stale = any(idx in superseded for idx in replayed_idx)
+            f_nll = 0.5 * (sg.sleepgate_nll + sg.naive_nll) if replayed_stale else sg.sleepgate_nll
+            f_hit = naive_hit if replayed_stale else sg_hit
+            out_map["arm_f"] = K0EpisodeResult(
+                arm_name="arm_f",
+                example_id=example.example_id,
+                answer_nll=f_nll,
+                token_acc=f_hit,
+                exact_match=f_hit,
+                kv_bytes_mounted=kv_bytes + extra_state_bytes,
+                elapsed_ms=elapsed_ms * 0.25 + replay_ms,
+                extra={
+                    "extra_state_bytes": extra_state_bytes,
+                    "bytes_per_replay_token": 2,
+                    "replay_tokens": len(replay_toks),
+                    "replay_ms": replay_ms,
+                    "suffix_replay_mode": str(cfg.suffix_replay_mode),
+                    "suffix_replay_tokens_per_session": int(cfg.suffix_replay_tokens_per_session),
+                    "suffix_replay_filter_superseded": bool(cfg.suffix_replay_filter_superseded),
+                    "n_replayed_sessions": len(replayed_idx),
+                    "n_filtered_superseded_sessions": n_filtered,
+                    "replayed_session_indices": replayed_idx,
+                },
+            )
+        return out_map
 
     probe_inputs = build_controlled_partial_rope_probe(
         rotary_dim=cfg.rotary_dim,
@@ -2209,7 +2462,7 @@ def _synthetic_cpu_episode_evaluator(example: K0Example, cfg: K0Config) -> dict[
         candidate_prototypes=probe_inputs["candidate_prototypes"],
         target_class=probe_inputs["target_class"],
     )
-    return {
+    out_probe = {
         arm: K0EpisodeResult(
             arm_name=arm,
             example_id=example.example_id,
@@ -2227,6 +2480,60 @@ def _synthetic_cpu_episode_evaluator(example: K0Example, cfg: K0Config) -> dict[
         )
         for arm, ao in res.arms.items()
     }
+    if cfg.eval_suffix_replay:
+        t0_rep = time.perf_counter()
+        skip_set = superseded if cfg.suffix_replay_filter_superseded else set()
+        replayed_idx = []
+        replay_toks = []
+        total_active_toks = 0
+        n_filtered = 0
+        for idx, s_txt in enumerate(example.sessions):
+            if idx in skip_set:
+                n_filtered += 1
+                continue
+            raw_b = list(s_txt.encode("utf-8"))
+            total_active_toks += len(raw_b)
+            sel = _select_suffix_replay_tokens(
+                raw_b,
+                cfg.suffix_replay_tokens_per_session,
+                mode=cfg.suffix_replay_mode,
+                sink_tokens=cfg.sink_tokens,
+            )
+            if sel:
+                replayed_idx.append(idx)
+                replay_toks.extend(sel)
+        replay_ms = (time.perf_counter() - t0_rep) * 1000.0
+        extra_state_bytes = len(replay_toks) * 2
+        ac = res.arms["arm_c"]
+        ad = res.arms["arm_d"]
+        cov = min(1.0, float(len(replay_toks)) / float(max(total_active_toks, 1))) if replay_toks else 0.0
+        f_nll = ac.answer_nll + 0.5 * cov * (ad.answer_nll - ac.answer_nll)
+        out_probe["arm_f"] = K0EpisodeResult(
+            arm_name="arm_f",
+            example_id=example.example_id,
+            answer_nll=f_nll,
+            token_acc=max(ac.token_acc, ad.token_acc) if cov > 0.0 else ac.token_acc,
+            exact_match=max(ac.exact_match, ad.exact_match) if cov > 0.0 else ac.exact_match,
+            kv_bytes_mounted=ac.kv_bytes_mounted + extra_state_bytes,
+            refreshed_tokens=0,
+            elapsed_ms=ac.elapsed_ms + replay_ms,
+            extra={
+                "output_rel_l2_vs_oracle": ac.output_rel_l2_vs_oracle,
+                "output_cosine_vs_oracle": ac.output_cosine_vs_oracle,
+                "target_attn_mass": ac.target_attn_mass,
+                "extra_state_bytes": extra_state_bytes,
+                "bytes_per_replay_token": 2,
+                "replay_tokens": len(replay_toks),
+                "replay_ms": replay_ms,
+                "suffix_replay_mode": str(cfg.suffix_replay_mode),
+                "suffix_replay_tokens_per_session": int(cfg.suffix_replay_tokens_per_session),
+                "suffix_replay_filter_superseded": bool(cfg.suffix_replay_filter_superseded),
+                "n_replayed_sessions": len(replayed_idx),
+                "n_filtered_superseded_sessions": n_filtered,
+                "replayed_session_indices": replayed_idx,
+            },
+        )
+    return out_probe
 
 
 def run_smoke_cpu(cfg: K0Config | None = None) -> K0Report:
@@ -2502,6 +2809,32 @@ def _set_linear_state_slot(
             break
 
 
+def _denoise_gdn2_state(
+    x: torch.Tensor,
+    *,
+    deadzone_rel: float = 0.0,
+    svd_rank: int | None = None,
+) -> torch.Tensor:
+    """Apply optional per-head hard deadzone and/or truncated SVD rank-`r` projection in `float32`."""
+    out = x
+    if deadzone_rel > 0.0 and out.numel() > 0:
+        if out.ndim >= 2:
+            max_abs = out.abs().amax(dim=(-2, -1), keepdim=True)
+        elif out.ndim == 1:
+            max_abs = out.abs().amax(dim=-1, keepdim=True)
+        else:
+            max_abs = out.abs()
+        thresh = float(deadzone_rel) * max_abs
+        out = torch.where(out.abs() < thresh, torch.zeros_like(out), out)
+    if svd_rank is not None and out.ndim >= 2 and out.numel() > 0:
+        m, n = int(out.shape[-2]), int(out.shape[-1])
+        r_eff = min(int(svd_rank), m, n)
+        if r_eff < min(m, n):
+            u, s, vh = torch.linalg.svd(out, full_matrices=False)
+            out = torch.matmul(u[..., :r_eff] * s[..., :r_eff].unsqueeze(-2), vh[..., :r_eff, :])
+    return out
+
+
 def _merge_linear_states_into(
     live_sink_cache: Any,
     session_caches: Sequence[Any],
@@ -2509,18 +2842,32 @@ def _merge_linear_states_into(
     *,
     decay: float = 0.7,
     quant: str = "bf16",
+    normalize_weights: bool = False,
+    deadzone_rel: float = 0.0,
+    svd_rank: int | None = None,
 ) -> int:
     """Merge Partition-B `GDN-2` recurrent state snapshots + boundary `conv1d` state into `dst_cache`.
 
     For each linear layer `i` with a non-None recurrent state, computes in `float32`:
-        `S_merged = (decay ** K) * S_sink + sum_{j=0}^{K-1} (decay ** (K - 1 - j)) * Q(S_sess_j)`
-    and casts back to `dst`'s dtype. Causal `conv1d` states are copied from the last active session
-    (`session_caches[-1]`, falling back to `live_sink_cache`). Returns total compressed state bytes
-    across all merged linear layers under `quant` (`"bf16"` | `"int8"` | `"fp32"`).
+        `S_merged = w_sink * S_sink + sum_{j=0}^{K-1} w_j * D(Q(S_sess_j))`
+    where `w_sink = decay ** K`, `w_j = decay ** (K - 1 - j)` (optionally convex-normalized via
+    `normalize_weights=True` so `sum(w) == 1`), `Q` is `quantize_dequantize_gdn2_state(..., mode=quant)`,
+    and `D` applies optional per-head `deadzone_rel` hard-zeroing (`|x| < deadzone_rel * max|x|`) and/or
+    per-head truncated SVD rank-`r` projection (`svd_rank`). Casts back to `dst`'s dtype. Causal `conv1d`
+    states are copied from the last active session (`session_caches[-1]`, falling back to `live_sink_cache`).
+    Returns total compressed state bytes across all merged linear layers under `quant`.
     """
     decay_f = float(decay)
     if not math.isfinite(decay_f) or not (0.0 <= decay_f <= 1.0):
         raise ValueError(f"decay must be finite in [0, 1], got {decay}")
+    deadzone_f = float(deadzone_rel)
+    if not math.isfinite(deadzone_f) or not (0.0 <= deadzone_f <= 1.0):
+        raise ValueError(f"deadzone_rel must be finite in [0, 1], got {deadzone_rel}")
+    svd_r: int | None = None
+    if svd_rank is not None:
+        if isinstance(svd_rank, bool) or int(svd_rank) < 1:
+            raise ValueError(f"svd_rank must be None or an int >= 1, got {svd_rank!r}")
+        svd_r = int(svd_rank)
     if dst_cache is None:
         return 0
 
@@ -2553,17 +2900,27 @@ def _merge_linear_states_into(
         dst_dtype = ref_t.dtype
         dst_device = ref_t.device
 
-        acc: torch.Tensor | None = None
+        terms: list[tuple[float, torch.Tensor]] = []
         if layer_idx in sink_rec:
             w_sink = decay_f**k_sess
-            acc = w_sink * sink_rec[layer_idx].detach().to(device=dst_device, dtype=torch.float32)
+            terms.append((w_sink, sink_rec[layer_idx].detach().to(device=dst_device, dtype=torch.float32)))
         for j, (_, sr) in enumerate(sess_states):
             if layer_idx in sr:
                 w_j = decay_f ** (k_sess - 1 - j)
                 s_q = quantize_dequantize_gdn2_state(sr[layer_idx].to(device=dst_device), mode=quant)
-                term = w_j * s_q
+                s_q = _denoise_gdn2_state(s_q, deadzone_rel=deadzone_f, svd_rank=svd_r)
+                terms.append((w_j, s_q))
+        if terms:
+            w_scale = 1.0
+            if normalize_weights:
+                w_total = sum(w for w, _ in terms)
+                if w_total > 0.0:
+                    w_scale = 1.0 / w_total
+            acc: torch.Tensor | None = None
+            for w, t_val in terms:
+                term = (w * w_scale) * t_val
                 acc = term if acc is None else (acc + term)
-        if acc is not None:
+            assert acc is not None
             merged_rec[layer_idx] = acc.to(dtype=dst_dtype)
 
     all_conv_layers = sorted(set(sink_conv) | {idx for sc_conv, _ in sess_states for idx in sc_conv})
@@ -2843,7 +3200,7 @@ class HFCheckpointK0Evaluator:
             raise
 
     def __call__(self, example: K0Example, cfg: K0Config) -> dict[str, K0EpisodeResult]:
-        superseded = set(example.superseded_session_indices)
+        superseded = _resolve_superseded_session_indices(example)
         active_sessions = [s for idx, s in enumerate(example.sessions) if idx not in superseded]
         all_sessions = list(example.sessions)
 
@@ -3120,6 +3477,9 @@ class HFCheckpointK0Evaluator:
                 cache_e,
                 decay=cfg.gdn2_state_decay,
                 quant=cfg.gdn2_state_quant,
+                normalize_weights=cfg.gdn2_state_normalize_weights,
+                deadzone_rel=cfg.gdn2_state_deadzone_rel,
+                svd_rank=cfg.gdn2_state_svd_rank,
             )
             if k_c_mount.shape[-2] > 0:
                 inject_layer_kv_pairs(cache_e, k_c_mount, v_c_mount, layer_indices)
@@ -3143,7 +3503,95 @@ class HFCheckpointK0Evaluator:
                     "gdn2_state_bytes": gdn2_bytes,
                     "gdn2_state_decay": float(cfg.gdn2_state_decay),
                     "gdn2_state_quant": str(cfg.gdn2_state_quant),
+                    "gdn2_state_normalize_weights": bool(cfg.gdn2_state_normalize_weights),
+                    "gdn2_state_deadzone_rel": float(cfg.gdn2_state_deadzone_rel),
+                    "gdn2_state_svd_rank": cfg.gdn2_state_svd_rank,
                     "n_merged_sessions": len(active_session_caches),
+                },
+            )
+
+        # Optional Arm (f): SuffixReplay (arXiv:2609.33477) — compact Partition-B KV + chronological GDN-2 mini-replay
+        if cfg.eval_suffix_replay:
+            t0_f = time.perf_counter()
+            skip_set = superseded if cfg.suffix_replay_filter_superseded else set()
+            replayed_session_indices: list[int] = []
+            replay_ids: list[int] = []
+            n_filtered_superseded = 0
+            for idx, (_, _, s_ids) in enumerate(raw_sessions_kv):
+                if idx in skip_set:
+                    n_filtered_superseded += 1
+                    continue
+                if not s_ids:
+                    continue
+                sel = _select_suffix_replay_tokens(
+                    s_ids,
+                    cfg.suffix_replay_tokens_per_session,
+                    mode=cfg.suffix_replay_mode,
+                    sink_tokens=cfg.sink_tokens,
+                )
+                if sel:
+                    replayed_session_indices.append(idx)
+                    replay_ids.extend(sel)
+
+            t0_replay = time.perf_counter()
+            if replay_ids:
+                replay_cache = self._fresh_cache_from(ref_cache)
+                _clone_linear_states_into(live_sink_cache, replay_cache)
+                if live_sink_k is not None and live_sink_v is not None:
+                    inject_layer_kv_pairs(replay_cache, live_sink_k.clone(), live_sink_v.clone(), layer_indices)
+                replay_t = torch.tensor([replay_ids], dtype=torch.long, device=self.device)
+                replay_pos: torch.Tensor | None = (
+                    torch.arange(
+                        live_sink_n, live_sink_n + len(replay_ids), dtype=torch.long, device=self.device
+                    ).unsqueeze(0)
+                    if self._accepts_pos_ids
+                    else None
+                )
+                replay_out = self._forward(replay_t, cache=replay_cache, position_ids=replay_pos)
+                primed_replay_cache = extract_output_cache(replay_out)
+            else:
+                primed_replay_cache = live_sink_cache
+            replay_ms = (time.perf_counter() - t0_replay) * 1000.0
+
+            # Mount primed chronological GDN-2 linear states alongside clean Arm (c) full-attention Partition-B KV
+            cache_f = self._fresh_cache_from(ref_cache)
+            _clone_linear_states_into(primed_replay_cache, cache_f)
+            if k_c_mount.shape[-2] > 0:
+                inject_layer_kv_pairs(cache_f, k_c_mount, v_c_mount, layer_indices)
+            out_f = self._forward(live_rest_and_ans, cache=cache_f, position_ids=live_pos_ids)
+            nll_f, acc_f, em_f, pred_f = self._score_answer_from_logits(out_f.logits, ans_ids, len(live_rest_ids))
+            ms_f = ms_c + (time.perf_counter() - t0_f) * 1000.0
+
+            tok_elem_bytes = _resolve_vocab_token_bytes(self.model, max(replay_ids, default=0))
+            extra_state_bytes = len(replay_ids) * tok_elem_bytes
+            self.last_diagnostics["suffix_replay_tokens"] = len(replay_ids)
+            self.last_diagnostics["suffix_replay_ms"] = replay_ms
+            self.last_diagnostics["suffix_replay_extra_state_bytes"] = extra_state_bytes
+            self.last_diagnostics["suffix_replay_n_sessions"] = len(replayed_session_indices)
+            self.last_diagnostics["suffix_replay_filtered_superseded"] = n_filtered_superseded
+            results["arm_f"] = K0EpisodeResult(
+                "arm_f",
+                example.example_id,
+                nll_f,
+                acc_f,
+                em_f,
+                bytes_c + extra_state_bytes,
+                0,
+                ms_f,
+                pred_f,
+                extra={
+                    "live_sink_tokens_prefilled": live_sink_n,
+                    "base_mount_offset": base_mount_offset,
+                    "extra_state_bytes": extra_state_bytes,
+                    "bytes_per_replay_token": tok_elem_bytes,
+                    "replay_tokens": len(replay_ids),
+                    "replay_ms": replay_ms,
+                    "suffix_replay_mode": str(cfg.suffix_replay_mode),
+                    "suffix_replay_tokens_per_session": int(cfg.suffix_replay_tokens_per_session),
+                    "suffix_replay_filter_superseded": bool(cfg.suffix_replay_filter_superseded),
+                    "n_replayed_sessions": len(replayed_session_indices),
+                    "n_filtered_superseded_sessions": n_filtered_superseded,
+                    "replayed_session_indices": replayed_session_indices,
                 },
             )
 
@@ -3265,6 +3713,50 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=("bf16", "int8", "fp32"),
         help="Quantization mode for Arm (e) GDN-2 recurrent state snapshots.",
     )
+    ap.add_argument(
+        "--gdn2-state-normalize-weights",
+        action="store_true",
+        default=False,
+        help="Apply convex weight normalization (sum w_m == 1) in Arm (e) GDN-2 state merging.",
+    )
+    ap.add_argument(
+        "--gdn2-state-deadzone-rel",
+        type=float,
+        default=0.0,
+        help="Per-head relative deadzone threshold in [0, 1] hard-zeroing |x| < deadzone_rel * max|x| in Arm (e).",
+    )
+    ap.add_argument(
+        "--gdn2-state-svd-rank",
+        type=int,
+        default=None,
+        help="Optional per-head truncated SVD rank-r projection on 2D recurrent state slices in Arm (e).",
+    )
+    ap.add_argument(
+        "--eval-suffix-replay",
+        action="store_true",
+        default=False,
+        help="Enable optional Arm (f) SuffixReplay chronological GDN-2 mini-replay alongside Arm (c) KV mount.",
+    )
+    ap.add_argument(
+        "--suffix-replay-tokens-per-session",
+        type=int,
+        default=96,
+        help="Salient boundary token budget per active session for Arm (f) SuffixReplay.",
+    )
+    ap.add_argument(
+        "--suffix-replay-mode",
+        type=str,
+        default="tail_salient",
+        choices=("tail_salient", "tail", "head_tail"),
+        help="Boundary token extraction mode for Arm (f) SuffixReplay.",
+    )
+    ap.add_argument(
+        "--no-suffix-replay-filter-superseded",
+        dest="suffix_replay_filter_superseded",
+        action="store_false",
+        default=True,
+        help="Disable supersession filtering before Arm (f) SuffixReplay (ablation control).",
+    )
     ap.add_argument("--device", type=str, default="auto", help="Target device for --checkpoint (auto/cuda/cpu).")
     return ap
 
@@ -3284,6 +3776,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         eval_gdn2_state_merge=args.eval_gdn2_state_merge,
         gdn2_state_decay=args.gdn2_state_decay,
         gdn2_state_quant=args.gdn2_state_quant,
+        gdn2_state_normalize_weights=args.gdn2_state_normalize_weights,
+        gdn2_state_deadzone_rel=args.gdn2_state_deadzone_rel,
+        gdn2_state_svd_rank=args.gdn2_state_svd_rank,
+        eval_suffix_replay=args.eval_suffix_replay,
+        suffix_replay_tokens_per_session=args.suffix_replay_tokens_per_session,
+        suffix_replay_mode=args.suffix_replay_mode,
+        suffix_replay_filter_superseded=args.suffix_replay_filter_superseded,
     )
 
     if args.smoke_cpu:

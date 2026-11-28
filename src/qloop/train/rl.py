@@ -495,6 +495,7 @@ class _Seq:
     tags: tuple[str, ...] = ()
     regret_weight: float = 1.0
     regret_kind: str = REGRET_UNSOLVED_NOVEL
+    rollout_logprobs: list[float] | None = None
 
 
 class GRPOTrainer:
@@ -550,6 +551,7 @@ class GRPOTrainer:
                 self.sirsi.slap_target_groups,
             )
         self.temperature = float(self.rl.get("temperature", 1.0))
+        self._resolve_is_mode()
         self._logprob_chunk_size = max(1, int(self.rl.get("logprob_chunk_size", 512)))
         self.init_entropy: float | None = None
         self.ref: dict[str, torch.Tensor] | None = None
@@ -564,6 +566,43 @@ class GRPOTrainer:
         self.pool = ThreadPoolExecutor(max_workers=int(self.rl.get("verifier_workers", 8)))
 
     # ------------------------------------------------------------------ helpers
+    def _resolve_is_mode(self) -> str:
+        mode = str(self.rl.get("is_mode", "token")).strip().lower()
+        require(mode in ("token", "gspo", "cispo"), "rl.is_mode must be 'token', 'gspo', or 'cispo'", is_mode=mode)
+        return mode
+
+    def _should_record_rollout_logprobs(self) -> bool:
+        explicit = self.rl.get("record_rollout_logprobs", None)
+        if explicit is not None:
+            return bool(explicit)
+        return self._resolve_is_mode() in ("gspo", "cispo")
+
+    def _chunk_rollout_logprobs(self, chunk: list[_Seq], lp: torch.Tensor) -> torch.Tensor | None:
+        """Align recorded per-token rollout logprobs to the shifted `lp` / `m` completion positions."""
+        if not any(s.rollout_logprobs is not None for s in chunk):
+            return None
+        ref_lp = lp.detach().clone()
+        for i, s in enumerate(chunk):
+            if s.rollout_logprobs is None:
+                continue
+            n_comp = len(s.ids) - s.n_prompt
+            require(
+                len(s.rollout_logprobs) == n_comp,
+                "rollout_logprobs length must match completion length",
+                rollout_logprobs=len(s.rollout_logprobs),
+                n_comp=n_comp,
+            )
+            if s.n_prompt > 0:
+                if n_comp > 0:
+                    ref_lp[i, s.n_prompt - 1 : len(s.ids) - 1] = torch.tensor(
+                        s.rollout_logprobs, dtype=lp.dtype, device=lp.device
+                    )
+            elif n_comp > 1:
+                ref_lp[i, 0 : n_comp - 1] = torch.tensor(
+                    s.rollout_logprobs[1:], dtype=lp.dtype, device=lp.device
+                )
+        return ref_lp
+
     def _eos(self) -> int | None:
         e = sorted(self.gen.eos_token_ids)
         return e[0] if e else None
@@ -663,10 +702,16 @@ class GRPOTrainer:
             hurt_prob=hurt_p,
             pinned_prob=pinned_p,
         )
+        record_lp = self._should_record_rollout_logprobs()
+        gen_extra: dict[str, Any] = {}
+        if record_lp:
+            gen_extra["return_logprobs"] = True
+            if self.temperature > 0.0:
+                gen_extra["logprob_temperature"] = self.temperature
         with stage("rl:rollout"):
             outs = self.gen.generate([t.prompt for t in tasks], max_new_tokens=int(rl.get("max_new_tokens", 1024)),
                                      temperature=self.temperature, top_p=float(rl.get("top_p", 1.0)), n=g,
-                                     seed=self.seed * 100_003 + self.step, stop=rl.get("stop"))
+                                     seed=self.seed * 100_003 + self.step, stop=rl.get("stop"), **gen_extra)
         with stage("rl:verify"):
             futs = [[self.pool.submit(verify, t, o.text) for o in samples] for t, samples in zip(tasks, outs)]
             raw_results = [[f.result() for f in row] for row in futs]
@@ -854,6 +899,11 @@ class GRPOTrainer:
             stats["groups/used"] += 1
             for o, a in zip(samples, adv):
                 if o.token_ids:
+                    rlp = (
+                        [float(x) for x in o.logprobs]
+                        if (record_lp and o.logprobs is not None and len(o.logprobs) == len(o.token_ids))
+                        else None
+                    )
                     seqs.append(
                         _Seq(
                             p_ids + list(o.token_ids),
@@ -862,6 +912,7 @@ class GRPOTrainer:
                             "pg",
                             regret_weight=dec.weight,
                             regret_kind=dec.kind,
+                            rollout_logprobs=rlp,
                         )
                     )
 
@@ -986,6 +1037,7 @@ class GRPOTrainer:
 
     def update(self, seqs: list[_Seq]) -> dict[str, float]:
         rl = self.rl
+        is_mode = self._resolve_is_mode()
         mb = int(rl.get("micro_batch_seqs", 4))
         eps_lo, eps_hi = float(rl.get("clip_low", 0.2)), float(rl.get("clip_high", 0.28))
         kl_coef, sft_w = float(rl.get("kl_coef", 0.0)), float((rl.get("teacher") or {}).get("sft_weight", 0.1))
@@ -1018,7 +1070,9 @@ class GRPOTrainer:
         if epochs > 1:
             with torch.no_grad():
                 old = [
-                    self._logprobs(self._batch(c)[0]).detach() if c[0].kind == "pg" else None
+                    self._logprobs(self._batch(c)[0]).detach()
+                    if (c[0].kind == "pg" and not all(s.rollout_logprobs is not None for s in c))
+                    else None
                     for c in chunks
                 ]
         # Drop any stale no-grad aux terms left behind by `rollout()` or `old` logprob evaluation
@@ -1030,12 +1084,14 @@ class GRPOTrainer:
             "loss/teacher": 0.0,
             "loss/slap_neg": 0.0,
             "clip_frac": 0.0,
+            "rl/is_ratio_mean": 1.0,
+            "rl/is_ratio_max": 1.0,
         }
         if not chunks:
             stats["temperature"] = self.temperature
             return stats
         self.stack.model.train()
-        clip_n = tok_n = 0.0
+        clip_n = tok_n = is_ratio_sum = is_ratio_count = is_ratio_max = 0.0
         for _ep in range(epochs):
             self.opt.zero_grad(set_to_none=True)
             for ci, chunk in enumerate(chunks):
@@ -1078,15 +1134,61 @@ class GRPOTrainer:
                     stats["loss/teacher_nll"] += t_val
                     stats["loss/teacher"] += t_val
                 else:
-                    ref_lp = old[ci] if old[ci] is not None else lp.detach()
-                    ratio = torch.exp(lp - ref_lp)
+                    if old[ci] is not None:
+                        ref_lp = old[ci]
+                    else:
+                        chunk_rlp = self._chunk_rollout_logprobs(chunk, lp)
+                        ref_lp = chunk_rlp if chunk_rlp is not None else lp.detach()
+                    assert ref_lp is not None
                     a = adv[:, None]
-                    surr = torch.minimum(ratio * a, torch.clamp(ratio, 1 - eps_lo, 1 + eps_hi) * a)
-                    loss = -(surr * m).sum() / n_pg_tok
-                    clip_n += float((((ratio < 1 - eps_lo) | (ratio > 1 + eps_hi)).float() * m).sum())
-                    tok_n += float(m.sum())
+                    m_tok = float(m.sum())
+                    if is_mode == "gspo":
+                        # GSPO (arXiv:2507.18071): length-normalized sequence-level importance ratio.
+                        # Note: -(surr_i[:, None] * m).sum() = -sum_i |y_i| * surr_i(theta), and
+                        # d/dtheta (|y_i| * s_i) = s_i * sum_t m_{i,t} d/dtheta log pi_theta(y_{i,t}),
+                        # yielding the exact sequence-level GSPO gradient on every unclipped sequence.
+                        seq_len = m.sum(dim=-1).clamp_min(1.0)
+                        log_s = ((lp - ref_lp) * m).sum(dim=-1) / seq_len
+                        s_i = torch.exp(log_s.clamp(-20.0, 20.0))
+                        s_clip = torch.clamp(s_i, 1.0 - eps_lo, 1.0 + eps_hi)
+                        surr_i = torch.minimum(s_i * adv, s_clip * adv)
+                        loss = -(surr_i[:, None] * m).sum() / n_pg_tok
+                        seq_clipped = (s_i < 1.0 - eps_lo) | (s_i > 1.0 + eps_hi)
+                        clip_n += float((seq_clipped[:, None].float() * m).sum())
+                        tok_n += m_tok
+                        is_ratio_sum += float((s_i.detach()[:, None] * m).sum())
+                        is_ratio_count += m_tok
+                        active_seq = m.sum(dim=-1) > 0.5
+                        if bool(active_seq.any()):
+                            is_ratio_max = max(is_ratio_max, float(s_i.detach()[active_seq].max()))
+                        del seq_len, log_s, s_i, s_clip, surr_i, seq_clipped, active_seq
+                    elif is_mode == "cispo":
+                        # CISPO (arXiv:2506.13585): detached clipped IS weight keeps gradients live on rare tokens.
+                        ratio = torch.exp((lp - ref_lp).clamp(-20.0, 20.0))
+                        w_clip = torch.clamp(ratio, 1.0 - eps_lo, 1.0 + eps_hi).detach()
+                        loss = -(w_clip * a * lp * m).sum() / n_pg_tok
+                        clip_n += float((((ratio < 1.0 - eps_lo) | (ratio > 1.0 + eps_hi)).float() * m).sum())
+                        tok_n += m_tok
+                        is_ratio_sum += float((ratio.detach() * m).sum())
+                        is_ratio_count += m_tok
+                        m_bool = m > 0.5
+                        if bool(m_bool.any()):
+                            is_ratio_max = max(is_ratio_max, float(ratio.detach()[m_bool].max()))
+                        del ratio, w_clip, m_bool
+                    else:
+                        ratio = torch.exp((lp - ref_lp).clamp(-20.0, 20.0))
+                        surr = torch.minimum(ratio * a, torch.clamp(ratio, 1.0 - eps_lo, 1.0 + eps_hi) * a)
+                        loss = -(surr * m).sum() / n_pg_tok
+                        clip_n += float((((ratio < 1.0 - eps_lo) | (ratio > 1.0 + eps_hi)).float() * m).sum())
+                        tok_n += m_tok
+                        is_ratio_sum += float((ratio.detach() * m).sum())
+                        is_ratio_count += m_tok
+                        m_bool = m > 0.5
+                        if bool(m_bool.any()):
+                            is_ratio_max = max(is_ratio_max, float(ratio.detach()[m_bool].max()))
+                        del ratio, surr, m_bool
                     stats["loss/pg"] += float(loss.detach())
-                    del ref_lp, ratio, a, surr
+                    del ref_lp, a
                     if kl_coef > 0 and self.ref is not None:
                         rlp = self._ref_logprobs(ids)
                         self.stack.aux_losses()
@@ -1105,6 +1207,8 @@ class GRPOTrainer:
             stats.update({f"optim/{k}": v for k, v in self.opt.step().items()})
             self.opt.zero_grad(set_to_none=True)
         stats["clip_frac"] = clip_n / max(tok_n, 1.0)
+        stats["rl/is_ratio_mean"] = (is_ratio_sum / is_ratio_count) if is_ratio_count > 0.0 else 1.0
+        stats["rl/is_ratio_max"] = is_ratio_max if is_ratio_count > 0.0 else 1.0
         if pg:
             with torch.no_grad():
                 ids, mask, _ = self._batch(pg[:mb])

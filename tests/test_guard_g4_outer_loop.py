@@ -4,34 +4,35 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
 import torch.nn.functional as F
 
 from qloop.memory import (
+    AnchoredMoEEngramBank,
+    EngramConfig,
+    EngramSMFTracker,
     EpisodicSideMemoryBank,
     ESMConfig,
     ESMLedgerEntry,
+    FailureLedgerRuleProposer,
+    GuardEngramGraduationResult,
     GuardGraduationResult,
     GuardOuterConfig,
     GuardProposalResult,
     KVBlobConfig,
     KVMemBlob,
     LSANLGuardOuterLoop,
+    ReflectiveRuleProposal,
     SoftHurtGateConfig,
     SoftHurtOutcome,
     SplitHorizonKVBlobStore,
     evaluate_soft_hurt,
     pack_kv_blob,
 )
-from qloop.memory.engram import AnchoredMoEEngramBank, EngramConfig
-from qloop.memory.guard_outer import (
-    FailureLedgerRuleProposer,
-    GuardEngramGraduationResult,
-    ReflectiveRuleProposal,
-    _max_tensor_tree_diff,
-)
+from qloop.memory.guard_outer import _max_tensor_tree_diff
 from qloop.train.sirsi import (
     REGRET_NEWLY_HURT,
     REGRET_PINNED_PASS,
@@ -1636,5 +1637,259 @@ def test_end_to_end_failure_ledger_to_kv_esm_and_moe_engram_pipeline(tmp_path: P
     )
     loop_restored.load_state_dict(json.loads(json.dumps(sd)))
     assert loop_restored.state_dict() == sd
+
+
+def test_real_engram_bank_native_snapshot_slots_with_smf_and_guard_g4() -> None:
+    """Cross-branch integration: real `lora_matched` `AnchoredMoEEngramBank` + `EngramSMFTracker` + `GUARD G4`.
+
+    Verifies:
+      1. Native `snapshot_slots`/`restore_slots` on real `AnchoredMoEEngramBank` during promotion with
+         SMF TF-IDF sparse gradient masking (exact `0.0` drift on unselected buckets/experts/shared weights).
+      2. `Soft-HURT` rejection achieves bit-exact `0.0` rollback via native `restore_slots` alone
+         (without falling back to `load_state_dict`) and wipes leaked `_conv_states`.
+      3. Non-slot `NaN` corruption outside `snapshot_slots` triggers the `state_dict` fallback rollback
+         and restores bit-exact `0.0` state.
+    """
+    torch.manual_seed(20261128)
+    cfg = EngramConfig.lora_matched(
+        d_model=64,
+        anchor_layers=(15, 19),
+        tier1a_buckets=64,
+        tier1b_buckets=128,
+        tier1_dim=16,
+    )
+    engram_bank = AnchoredMoEEngramBank(cfg)
+    assert engram_bank.config.num_experts == 16
+    assert engram_bank.config.top_k == 2
+    assert engram_bank.anchor_layers == (15, 19)
+
+    # Activate non-zero Tier-1, routed/shared projections, and gamma so real backward gradients flow cleanly
+    with torch.no_grad():
+        engram_bank.tier1.tier1a_embed.weight.normal_(0.0, 0.25)
+        engram_bank.tier1.tier1b_embed.weight.normal_(0.0, 0.25)
+        for lyr in engram_bank.anchor_layers:
+            anc = engram_bank.anchor(lyr)
+            anc.gamma.fill_(0.25)
+            anc.routed_down_proj.normal_(0.0, 0.15)
+            anc.shared_down_proj.weight.normal_(0.0, 0.15)
+            anc.router.bias.fill_(1.0)
+
+    # Attach a persistent non-slot buffer (present in `state_dict()`, outside `snapshot_slots()`)
+    probe_init = torch.tensor([1.0, -2.0, 3.0, 4.0], dtype=torch.float32)
+    engram_bank.register_buffer("non_slot_guard_probe", probe_init.clone())
+    engram_bank.eval()
+
+    # Initialize `EngramSMFTracker` and record background corpus document frequencies
+    smf = EngramSMFTracker.from_bank(engram_bank, capture_ref=True)
+    bg_ids = torch.tensor([[1, 2, 3, 4, 1, 2, 3, 4], [5, 6, 7, 8, 5, 6, 7, 8]], dtype=torch.long)
+    for _ in range(4):
+        smf.record_background_batch(
+            engram_bank,
+            bg_ids,
+            expert_usage_by_layer={15: [0, 1, 2, 3], 19: [0, 1, 2, 3]},
+        )
+    assert smf.bg_batches == 4
+
+    kv_cfg = _make_kv_cfg(graduation_hits=1, graduation_min_stability=2.0)
+    store = SplitHorizonKVBlobStore(config=kv_cfg)
+    loop = LSANLGuardOuterLoop(
+        store,
+        engram_bank=engram_bank,
+        config=GuardOuterConfig(graduation_max_per_cycle=2, graduation_min_hits=1, graduation_min_stability=2.0),
+    )
+    base_scores = {f"m{i}": (1.0 if i < 6 else 0.0) for i in range(10)}
+    bench_map = {f"m{i}": ("math" if i < 5 else "code") for i in range(10)}
+    loop.initialize_baseline(base_scores, bench_map=bench_map)
+
+    basis = torch.eye(32, dtype=torch.float32)
+    b_promo = _make_blob("smf_engram_promo", basis[0], cfg=kv_cfg, t_created=1.0, salience=0.92, tags=("math",))
+    b_reject = _make_blob("smf_engram_reject", basis[1], cfg=kv_cfg, t_created=1.5, salience=0.88, tags=("code",))
+    assert store.admit(b_promo) is True
+    assert store.admit(b_reject) is True
+    store.record_hit("smf_engram_promo", now=2.0)
+    store.record_hit("smf_engram_reject", now=2.0)
+
+    dom_ids = torch.tensor([[1, 2, 40, 41, 42, 43, 44, 45], [3, 4, 46, 47, 48, 49, 50, 51]], dtype=torch.long)
+    h_dom = torch.randn(2, 8, cfg.d_model)
+    target_dom = torch.randn_like(h_dom)
+
+    with (
+        patch.object(engram_bank, "snapshot_slots", wraps=engram_bank.snapshot_slots) as snap_spy,
+        patch.object(engram_bank, "restore_slots", wraps=engram_bank.restore_slots) as restore_spy,
+        patch.object(engram_bank, "load_state_dict", wraps=engram_bank.load_state_dict) as load_sd_spy,
+    ):
+        # ------------------------------------------------------------------
+        # Phase 1: Promotion via SMF TF-IDF sparse gradient update + Shield 6
+        # ------------------------------------------------------------------
+        pre_promo_params = {n: p.detach().clone() for n, p in engram_bank.named_parameters()}
+        smf_report_box: dict[str, Any] = {}
+
+        def _compile_smf_promote(_blob: KVMemBlob, bank: AnchoredMoEEngramBank) -> dict[str, Any]:
+            bank.zero_grad(set_to_none=True)
+            d15 = bank(15, h_dom, input_ids=dom_ids, force_module_drop=False)
+            d19 = bank(19, h_dom + d15, input_ids=dom_ids, force_module_drop=False)
+            loss = (d15 * target_dom).sum() + (d19 * target_dom).sum() + smf.frequency_reg_loss(bank, lam=1e-2)
+            loss.backward()
+            report = smf.apply_sparse_grad_mask(
+                bank,
+                input_ids=dom_ids,
+                top_t_tier1a=4,
+                top_t_tier1b=6,
+                top_k_experts=2,
+                freeze_shared_and_router=True,
+            )
+            smf_report_box.update(report)
+            with torch.no_grad():
+                for p in bank.parameters():
+                    if p.grad is not None:
+                        p.sub_(0.1 * p.grad)
+                bank.update_load_balance_bias()
+                bank.register_scope_prototypes(15, F.normalize(torch.randn(1, cfg.d_model), dim=-1))
+            bank.zero_grad(set_to_none=True)
+            sel_experts = sorted(
+                {e for exps in report["selected_experts_by_layer"].values() for e in exps}
+            )
+            return {"anchor_layers": (15, 19), "expert_ids": sel_experts}
+
+        promo_res = loop.graduate_to_engram(
+            compile_fn=_compile_smf_promote,
+            eval_fn=lambda _b, _e: {**loop.baseline_items, "m6": 1.0},
+            candidate_blobs=[b_promo],
+            now=3.0,
+        )
+        assert len(promo_res) == 1
+        r_promo = promo_res[0]
+        assert isinstance(r_promo, GuardEngramGraduationResult)
+        assert r_promo.promoted is True
+        assert r_promo.rolled_back is False
+        assert r_promo.superseded_in_kv is True
+        assert r_promo.max_rollback_diff == 0.0
+        assert r_promo.anchor_layers == (15, 19)
+        assert len(r_promo.expert_ids) >= 1
+        assert snap_spy.call_count == 1
+        assert restore_spy.call_count == 0
+        assert load_sd_spy.call_count == 0
+        assert store.blobs["smf_engram_promo"].header.is_active(3.0) is False
+        assert engram_bank.anchor(15).scope_prototypes.shape == (1, cfg.d_model)
+
+        # Verify SMF exact 0.0 drift outside selected Tier-1 buckets and selected routed experts
+        sel_1a = set(smf_report_box["tier1a_selected_indices"])
+        sel_1b = set(smf_report_box["tier1b_selected_indices"])
+        assert len(sel_1a) > 0 and len(sel_1b) > 0
+        w1a_now = engram_bank.tier1.tier1a_embed.weight.detach()
+        w1a_ref = pre_promo_params["tier1.tier1a_embed.weight"]
+        for row in range(cfg.tier1a_buckets):
+            diff = float((w1a_now[row] - w1a_ref[row]).abs().max())
+            if row in sel_1a:
+                assert diff > 0.0
+            else:
+                assert diff == 0.0
+        for lyr in engram_bank.anchor_layers:
+            anc = engram_bank.anchor(lyr)
+            sel_e = set(smf_report_box["selected_experts_by_layer"][lyr])
+            assert len(sel_e) > 0
+            for pname in ("routed_gate_proj", "routed_up_proj", "routed_down_proj"):
+                cur_p = getattr(anc, pname).detach()
+                ref_p = pre_promo_params[f"anchors.L{lyr}.{pname}"]
+                for eid in range(cfg.num_experts):
+                    if eid not in sel_e:
+                        assert torch.equal(cur_p[eid], ref_p[eid])
+            assert torch.equal(
+                anc.shared_down_proj.weight.detach(),
+                pre_promo_params[f"anchors.L{lyr}.shared_down_proj.weight"],
+            )
+            assert torch.equal(
+                anc.router.weight.detach(),
+                pre_promo_params[f"anchors.L{lyr}.router.weight"],
+            )
+
+        # ------------------------------------------------------------------
+        # Phase 2: Soft-HURT rejection -> native `restore_slots` exact 0.0 rollback
+        # ------------------------------------------------------------------
+        sd_before_rej = _snapshot_module_tensors(engram_bank)
+        assert engram_bank.anchor(15)._conv_states == {}
+        assert engram_bank.anchor(19)._conv_states == {}
+
+        def _compile_smf_reject(_blob: KVMemBlob, bank: AnchoredMoEEngramBank) -> dict[str, Any]:
+            bank.zero_grad(set_to_none=True)
+            d15 = bank(15, h_dom, input_ids=dom_ids, use_conv_cache=True, force_module_drop=False)
+            d19 = bank(19, h_dom + d15, input_ids=dom_ids, use_conv_cache=True, force_module_drop=False)
+            loss = (d15 * target_dom).sum() + (d19 * target_dom).sum()
+            loss.backward()
+            smf.apply_sparse_grad_mask(
+                bank,
+                input_ids=dom_ids,
+                top_t_tier1a=4,
+                top_t_tier1b=6,
+                top_k_experts=2,
+                freeze_shared_and_router=True,
+            )
+            with torch.no_grad():
+                for p in bank.parameters():
+                    if p.grad is not None:
+                        p.sub_(0.2 * p.grad)
+                bank.anchor(15).gamma.fill_(0.75)
+                bank.anchor(19).router_load_bias.add_(0.05)
+                bank.register_scope_prototypes(15, F.normalize(torch.randn(2, cfg.d_model), dim=-1))
+                bank.register_scope_prototypes(19, F.normalize(torch.randn(1, cfg.d_model), dim=-1))
+            bank.zero_grad(set_to_none=True)
+            assert len(bank.anchor(15)._conv_states) > 0
+            assert len(bank.anchor(19)._conv_states) > 0
+            return {"anchor_layers": (15, 19), "expert_ids": (0, 1)}
+
+        rej_res = loop.graduate_to_engram(
+            compile_fn=_compile_smf_reject,
+            eval_fn=lambda _b, _e: {**loop.baseline_items, "m0": 0.0, "m1": 0.0},
+            candidate_blobs=[b_reject],
+            now=4.0,
+        )
+        assert len(rej_res) == 1
+        r_rej = rej_res[0]
+        assert r_rej.promoted is False
+        assert r_rej.rolled_back is True
+        assert r_rej.superseded_in_kv is False
+        assert r_rej.max_rollback_diff == 0.0
+        assert snap_spy.call_count == 2
+        assert restore_spy.call_count == 1
+        assert load_sd_spy.call_count == 0
+        _assert_state_dict_bit_identical(engram_bank, sd_before_rej)
+        assert engram_bank.anchor(15)._conv_states == {}
+        assert engram_bank.anchor(19)._conv_states == {}
+        assert store.blobs["smf_engram_reject"].header.is_active(4.0) is True
+
+        # ------------------------------------------------------------------
+        # Phase 3: Non-slot `NaN` corruption -> `state_dict` fallback exact 0.0 rollback
+        # ------------------------------------------------------------------
+        def _compile_non_slot_nan(_blob: KVMemBlob, bank: AnchoredMoEEngramBank) -> dict[str, Any]:
+            with torch.no_grad():
+                bank.tier1.tier1a_embed.weight[0].add_(3.0)
+                bank.anchor(15).routed_down_proj[0].add_(1.5)
+                bank.anchor(15).gamma.fill_(float("nan"))
+                bank.register_scope_prototypes(19, F.normalize(torch.randn(2, cfg.d_model), dim=-1))
+                # Corrupt persistent non-slot buffer outside `snapshot_slots()` to `NaN`
+                bank.non_slot_guard_probe.fill_(float("nan"))
+            return {"anchor_layers": (15, 19), "expert_ids": (0,)}
+
+        nan_res = loop.graduate_to_engram(
+            compile_fn=_compile_non_slot_nan,
+            eval_fn=lambda _b, _e: {**loop.baseline_items, "m0": 0.0},
+            candidate_blobs=[b_reject],
+            now=5.0,
+        )
+        assert len(nan_res) == 1
+        r_nan = nan_res[0]
+        assert r_nan.promoted is False
+        assert r_nan.rolled_back is True
+        assert r_nan.superseded_in_kv is False
+        assert r_nan.max_rollback_diff == 0.0
+        assert snap_spy.call_count == 3
+        assert restore_spy.call_count == 2
+        assert load_sd_spy.call_count == 1
+        assert bool(torch.isfinite(engram_bank.non_slot_guard_probe).all().item())
+        assert torch.equal(engram_bank.non_slot_guard_probe, probe_init)
+        assert bool(torch.isfinite(engram_bank.anchor(15).gamma).all().item())
+        _assert_state_dict_bit_identical(engram_bank, sd_before_rej)
+        assert store.blobs["smf_engram_reject"].header.is_active(5.0) is True
+
 
 

@@ -1747,6 +1747,9 @@ class SegmentedKVBPTTRunner:
                 if pos_emb is None:
                     return None
 
+                # Skip auxiliary coda forwards (`LoopController.forward_coda_from_core`) so replay state stays intact
+                if loop_ctl is not None and getattr(loop_ctl, "_in_aux_coda", False):
+                    return None
                 # Skip pass >= 2 when kv_share=True (Pass 1 already computed live replay for this slot)
                 if loop_ctl is not None and getattr(loop_ctl, "_cur", None) is not None:
                     _ctx, r_pass = loop_ctl._cur

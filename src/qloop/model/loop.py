@@ -886,6 +886,7 @@ class LoopController:
         )
         self.ctx = LoopContext()
         self._cur: tuple[LoopContext, int] | None = None
+        self._in_aux_coda: bool = False
         self._tuple_out = False
         self._tuple_extra = 0
         self._hooks: list[Any] = []
@@ -1316,10 +1317,11 @@ class LoopController:
         tm = self.parts.text_model
         coda_slots = [s for s in self.schedule if s.r == 0 and s.phys >= self.spec.core_end]
         use_ckpt = bool(self.spec.checkpoint and tm.training and torch.is_grad_enabled() and h_core.requires_grad)
+        seqlen = int(h_core.shape[1])
 
         fallback_kw: dict[str, Any] = {}
         if coda_slots and any(s.phys not in self.ctx.coda_call_args for s in coda_slots):
-            bsz, seqlen = int(h_core.shape[0]), int(h_core.shape[1])
+            bsz = int(h_core.shape[0])
             pos_ids = kwargs.get("position_ids")
             if pos_ids is None:
                 cache_pos = kwargs.get("cache_position")
@@ -1336,14 +1338,32 @@ class LoopController:
                     fallback_kw["position_embeddings"] = rot(h_core, pos_ids)
 
         coda_lsa_lens: list[tuple[Any, int]] = []
+        coda_hssd_lens: list[tuple[Any, int]] = []
+        seen_lsa: set[int] = set()
+        seen_hssd: set[int] = set()
         for s in coda_slots:
             inner = self._orig["layers"][s.phys]
-            attn_mod = getattr(inner, "self_attn", None)
-            lsa_ix = getattr(attn_mod, "lsa_indexer", None) if attn_mod is not None else None
-            if lsa_ix is not None and isinstance(getattr(lsa_ix, "pending", None), list):
-                coda_lsa_lens.append((lsa_ix, len(lsa_ix.pending)))
+            for mod in inner.modules():
+                lsa_ix = getattr(mod, "lsa_indexer", None)
+                if (
+                    lsa_ix is not None
+                    and id(lsa_ix) not in seen_lsa
+                    and isinstance(getattr(lsa_ix, "pending", None), list)
+                ):
+                    seen_lsa.add(id(lsa_ix))
+                    coda_lsa_lens.append((lsa_ix, len(lsa_ix.pending)))
+                hssd_ad = getattr(mod, "hssd_adapter", None)
+                if (
+                    hssd_ad is not None
+                    and id(hssd_ad) not in seen_hssd
+                    and isinstance(getattr(hssd_ad, "_pending_aux", None), list)
+                ):
+                    seen_hssd.add(id(hssd_ad))
+                    coda_hssd_lens.append((hssd_ad, len(hssd_ad._pending_aux)))
 
         h = h_core
+        prev_outer_aux = self._in_aux_coda
+        self._in_aux_coda = True
         try:
             for s in coda_slots:
                 inner = self._orig["layers"][s.phys]
@@ -1363,6 +1383,24 @@ class LoopController:
                         call_kw[ck] = None
                 if "use_cache" in call_kw and "use_cache" not in kwargs:
                     call_kw["use_cache"] = False
+                no_cache = (
+                    call_kw.get("past_key_values") is None
+                    and call_kw.get("cache_params") is None
+                    and call_kw.get("past_key_value") is None
+                )
+                if no_cache and "attention_mask" not in kwargs and "attention_mask" in call_kw:
+                    am = call_kw["attention_mask"]
+                    if isinstance(am, torch.Tensor) and am.ndim >= 2 and am.shape[-1] > seqlen:
+                        call_kw["attention_mask"] = am[..., -seqlen:]
+                    elif isinstance(am, dict):
+                        call_kw["attention_mask"] = {
+                            mk: (
+                                mv[..., -seqlen:]
+                                if isinstance(mv, torch.Tensor) and mv.ndim >= 2 and mv.shape[-1] > seqlen
+                                else mv
+                            )
+                            for mk, mv in am.items()
+                        }
 
                 def _run_coda(
                     inp: torch.Tensor,
@@ -1374,7 +1412,9 @@ class LoopController:
                     _kw: dict[str, Any] = call_kw,
                 ) -> Any:
                     prev_cur = self._cur
+                    prev_in_aux = self._in_aux_coda
                     self._cur = None
+                    self._in_aux_coda = True
                     for m in _idx_mods:
                         m.layer_idx = _cache_idx
                     lsa_ix = getattr(_attn_mod, "lsa_indexer", None) if _attn_mod is not None else None
@@ -1387,13 +1427,18 @@ class LoopController:
                         if callable(set_pass):
                             set_pass(1)
                         self._cur = prev_cur
+                        self._in_aux_coda = prev_in_aux
 
                 out = checkpoint(_run_coda, h, use_reentrant=False) if use_ckpt else _run_coda(h)
                 h = out[0] if isinstance(out, tuple) else out
         finally:
+            self._in_aux_coda = prev_outer_aux
             for lsa_ix, n_before in coda_lsa_lens:
                 if len(lsa_ix.pending) > n_before:
                     del lsa_ix.pending[n_before:]
+            for hssd_ad, n_before in coda_hssd_lens:
+                if len(hssd_ad._pending_aux) > n_before:
+                    del hssd_ad._pending_aux[n_before:]
 
         norm = getattr(tm, "norm", None)
         if isinstance(norm, nn.Module):

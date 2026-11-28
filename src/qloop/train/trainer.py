@@ -956,7 +956,9 @@ class LMTrainer:
         if stage_u1_active and st.loop is not None and not st.loop.spec.capture_pass_hiddens:
             st.loop.spec.capture_pass_hiddens = True
 
-        u1_direct_vals: list[float] = []
+        u1_ce_wsum = 0.0
+        u1_direct_wsum = 0.0
+        u1_valid_toks = 0
         u1_surprisal_max: list[float] = []
         u1_surprisal_ce: list[float] = []
         loss_fn_arg: Any = None
@@ -970,6 +972,7 @@ class LMTrainer:
                 seg_ids: torch.Tensor,
                 seg_targets: torch.Tensor | None,
             ) -> torch.Tensor | None:
+                nonlocal u1_ce_wsum, u1_direct_wsum, u1_valid_toks
                 if seg_targets is None or seg_targets.numel() == 0:
                     return None
                 t_tgt = int(seg_targets.shape[1])
@@ -978,6 +981,7 @@ class LMTrainer:
                 idx = valid.reshape(-1).nonzero(as_tuple=True)[0]
                 if idx.numel() == 0:
                     return logits_use.float().sum() * 0.0
+                n_v = int(idx.numel())
                 yv = seg_targets.reshape(-1).index_select(0, idx)
                 logits_v = logits_use.reshape(-1, logits_use.shape[-1]).index_select(0, idx).float()
                 ce_d2 = F.cross_entropy(logits_v, yv, reduction="none")
@@ -993,16 +997,19 @@ class LMTrainer:
                         w_tok = (ce_d1 / ce_d1_mean.clamp_min(1e-6)).clamp(s_clamp[0], s_clamp[1]).detach()
                         u1_surprisal_max.append(float(w_tok.max()))
                         u1_surprisal_ce.append(float(ce_d1_mean))
-                    seg_loss = (ce_d2 * w_tok.to(ce_d2.dtype)).mean()
+                    seg_ce = (ce_d2 * w_tok.to(ce_d2.dtype)).mean()
                 else:
-                    seg_loss = ce_d2.mean()
+                    seg_ce = ce_d2.mean()
+                u1_ce_wsum += n_v * float(seg_ce.detach())
+                u1_valid_toks += n_v
+                seg_loss = seg_ce
                 if w_direct > 0.0 and st.loop is not None and 2 in st.loop.ctx.pass_raw_h:
                     h_direct = st.loop.forward_coda_from_core(st.loop.ctx.pass_raw_h[2])[:, :t_tgt]
                     loss_direct, _ = lm_loss(
                         h_direct, st.lm_head_weight, seg_targets, impl=impl, shift=False
                     )
                     seg_loss = seg_loss + w_direct * loss_direct
-                    u1_direct_vals.append(float(loss_direct.detach()))
+                    u1_direct_wsum += n_v * float(loss_direct.detach())
                 return seg_loss
 
             loss_fn_arg = _u1_bptt_loss_fn
@@ -1037,15 +1044,15 @@ class LMTrainer:
                     ad.clear_aux()
 
         out: dict[str, float] = {
-            "lm": float(res.ce_loss),
+            "lm": (u1_ce_wsum / u1_valid_toks) if (stage_u1_active and u1_valid_toks > 0) else float(res.ce_loss),
             "aux": float(res.aux_loss),
             "total": float(res.total_loss),
             "bptt_segments": float(res.num_segments),
             "bptt_replayed_tokens": float(res.stats.get("bptt/mean_replayed_tokens", 0.0)),
             "bptt_offload_to_cpu": float(res.stats.get("bptt/offload_to_cpu", 0.0)),
         }
-        if u1_direct_vals:
-            out["direct_h2_coda"] = sum(u1_direct_vals) / len(u1_direct_vals)
+        if stage_u1_active and w_direct > 0.0 and u1_valid_toks > 0:
+            out["direct_h2_coda"] = u1_direct_wsum / u1_valid_toks
             if step_metrics is not None:
                 step_metrics["train/direct_h2_coda_w"] = float(w_direct)
         if u1_surprisal_max and step_metrics is not None:

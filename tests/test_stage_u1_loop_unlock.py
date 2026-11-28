@@ -348,6 +348,85 @@ def test_forward_coda_from_core_preserves_hf_per_layer_type_attention_masks() ->
         ctl.release_graph(clear_routing=True)
 
 
+def test_forward_coda_from_core_slices_cached_4d_and_2d_attention_masks() -> None:
+    """Uncached forward_coda_from_core must slice cached [B,1,T_q,T_past+T_q] / [B,T_past+T_q] masks to T_q."""
+    model = build_toy()
+    ctl = apply_loop(model, {**TOY_SPEC, "capture_pass_hiddens": True})
+    seen_masks: dict[int, torch.Tensor | None] = {}
+    hooks = []
+    for phys in range(12, 16):
+        def _pre(_mod: nn.Module, _args: tuple[Any, ...], kw: dict[str, Any], p: int = phys) -> None:
+            seen_masks[p] = kw.get("attention_mask")
+        hooks.append(ctl._orig["layers"][phys].register_forward_pre_hook(_pre, with_kwargs=True))
+
+    bsz, t_past, t_q = 2, 12, 8
+    lin_mask_cached = torch.arange(bsz * (t_past + t_q)).reshape(bsz, t_past + t_q)
+    full_mask_cached = torch.arange(bsz * t_q * (t_past + t_q), dtype=torch.float32).reshape(
+        bsz, 1, t_q, t_past + t_q
+    )
+    ids = _ids(b=bsz, t=t_q, seed=73)
+    try:
+        tm = model.model
+        h = tm.embed_tokens(ids)
+        pos_ids = torch.arange(t_past, t_past + t_q)[None].expand(bsz, -1)
+        pos_emb = tm.rotary_emb(h, pos_ids)
+        for vlayer in tm.layers:
+            am = full_mask_cached if vlayer.layer_type == "full_attention" else lin_mask_cached
+            h = vlayer(h, position_embeddings=pos_emb, attention_mask=am, position_ids=pos_ids)
+        seen_masks.clear()
+        with torch.no_grad():
+            _ = ctl.forward_coda_from_core(ctl.ctx.pass_exit_h[1])
+        for phys in range(12, 16):
+            got = seen_masks[phys]
+            assert got is not None
+            if TOY_TYPES[phys] == "full_attention":
+                assert tuple(got.shape) == (bsz, 1, t_q, t_q)
+                assert torch.equal(got, full_mask_cached[..., -t_q:])
+            else:
+                assert tuple(got.shape) == (bsz, t_q)
+                assert torch.equal(got, lin_mask_cached[..., -t_q:])
+    finally:
+        for h_reg in hooks:
+            h_reg.remove()
+        ctl.release_graph(clear_routing=True)
+
+
+def test_forward_coda_from_core_clears_coda_hssd_pending_aux_no_leak(tmp_path: Path) -> None:
+    """When HSSD is active on coda linear layers, forward_coda_from_core must not leak _pending_aux tensors."""
+    cfg = _toy_stage_u1_cfg(steps=1, checkpoint=True, direct_w=0.25, surprisal=True)
+    cfg["gdn2"]["enabled"] = False
+    cfg["hssd"] = {
+        "enabled": True,
+        "rank": 4,
+        "chunk_size": 8,
+        "budget_weight": 0.1,
+    }
+    tr = LMTrainer(Cfg(cfg), str(tmp_path / "hssd_u1"))
+    st = tr.stack
+    assert st.loop is not None and st.hssd is not None
+    st.loop.set_active_passes(2)
+    st.model.train()
+    ids = _ids(b=1, t=16, seed=83)
+    batch = {"input_ids": ids, "labels": ids}
+    losses: dict[str, float] = {}
+    step_metrics: dict[str, float] = {}
+    tr.opt.zero_grad(set_to_none=True)
+    tr._run_lm_microstep(
+        batch,
+        accum=1,
+        aux_w={"loop_aux": 1.0, "hssd_budget": 1.0, "lsa_kl": 0.0},
+        impl="chunked",
+        depth=2,
+        direct_h2_coda_w=0.25,
+        surprisal_on=True,
+        losses=losses,
+        step_metrics=step_metrics,
+    )
+    leftover = {k: len(ad._pending_aux) for k, ad in st.hssd.adapters.items() if ad._pending_aux}
+    assert not leftover, f"leaked coda hssd_adapter._pending_aux tensors: {leftover}"
+    assert not st.loop.ctx.pass_raw_h and not st.loop.ctx.pass_exit_h
+
+
 # ==============================================================================
 # 3. direct_h2_coda_weight (>10x Gradient Unlock) & 100% Frozen d=1 Parity
 # ==============================================================================
@@ -610,10 +689,58 @@ def test_bptt_microstep_supports_stage_u1_controls(tmp_path: Path) -> None:
         step_metrics=step_metrics,
     )
     assert math.isfinite(out["lm"]) and math.isfinite(out["direct_h2_coda"])
+    assert out["total"] == pytest.approx(out["lm"] + 0.25 * out["direct_h2_coda"] + out["aux"], rel=1e-4)
     assert step_metrics["train/direct_h2_coda_w"] == pytest.approx(0.25)
     assert 0.25 <= step_metrics["train/surprisal_w_max"] <= 4.0
     assert step_metrics["train/surprisal_ce_d1"] > 0.0
     assert not st.loop.ctx.pass_raw_h and not st.loop.ctx.pass_exit_h
+
+
+def test_bptt_checkpoint_true_3segment_stage_u1_replay_intact(tmp_path: Path) -> None:
+    """3-segment BPTT (seg_len=8, seq_len=24) with checkpoint=True and Stage U1 must not hit CheckpointError."""
+    cfg = _toy_stage_u1_cfg(
+        steps=2,
+        checkpoint=True,
+        direct_w=0.25,
+        surprisal=True,
+        bptt_enabled=True,
+        seq_len=24,
+    )
+    cfg["bptt"]["seg_len"] = 8
+    cfg["bptt"]["replay_enabled"] = True
+    cfg["bptt"]["replay_k"] = 4
+    tr = LMTrainer(Cfg(cfg), str(tmp_path / "bptt_u1_ckpt"))
+    st = tr.stack
+    assert st.loop is not None
+    st.loop.set_active_passes(2)
+    st.model.train()
+    bptt_runner = SegmentedKVBPTTRunner(st.model, cfg=BPTTConfig.from_dict(cfg["bptt"]))
+    ids = _ids(b=1, t=24, seed=107)
+    batch = {"input_ids": ids, "labels": ids}
+    step_metrics: dict[str, float] = {}
+    tr.opt.zero_grad(set_to_none=True)
+    tr.opt.set_boundary(True)
+    out = tr._run_bptt_microstep(
+        bptt_runner,
+        batch,
+        accum=1,
+        aux_w={"loop_aux": 1.0, "lsa_kl": 0.0},
+        direct_h2_coda_w=0.25,
+        surprisal_on=True,
+        surprisal_clamp=(0.25, 4.0),
+        step_metrics=step_metrics,
+    )
+    assert out["bptt_segments"] == pytest.approx(3.0)
+    assert out["bptt_replayed_tokens"] > 0.0
+    assert math.isfinite(out["lm"]) and math.isfinite(out["direct_h2_coda"])
+    assert step_metrics["train/direct_h2_coda_w"] == pytest.approx(0.25)
+    assert 0.25 <= step_metrics["train/surprisal_w_max"] <= 4.0
+    assert step_metrics["train/surprisal_ce_d1"] > 0.0
+    assert st.loop._in_aux_coda is False
+    assert not st.loop.ctx.pass_raw_h and not st.loop.ctx.pass_exit_h and not st.loop.ctx.coda_call_args
+    assert st.loop.adapters.gates.grad is not None and float(st.loop.adapters.gates.grad.abs().sum()) > 0.0
+    assert st.loop.adapters.bridge.downs[0].weight.grad is not None
+    assert float(st.loop.adapters.bridge.downs[0].weight.grad.abs().sum()) > 0.0
 
 
 # ==============================================================================

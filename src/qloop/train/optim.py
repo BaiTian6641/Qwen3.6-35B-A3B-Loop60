@@ -344,6 +344,12 @@ DEFAULT_OPTIM_CFG: dict[str, Any] = {
         r"lsa_indexer\.",
         r"gdn2_adapter\.",
     ],
+    # regexes (re.search on the parameter name) always assigned weight_decay = 0.0
+    "no_decay_patterns": [
+        r"loop_adapters\.gates$",
+        r"\.gamma$",
+        r"\.s_null_raw$",
+    ],
     # regex -> lr multiplier; first match wins
     "lr_mult": {r"loop_adapters": 10.0, r"gdn2_adapter": 5.0, r"mlp\.gate\.weight$": 0.5},
 }
@@ -390,6 +396,7 @@ def build_param_groups(named_params: Iterable[tuple[str, nn.Parameter]], cfg: An
     c = resolve_optim_cfg(cfg)
     ap = c["apollo"]
     excl = [re.compile(p) for p in c.get("adamw_patterns") or []]
+    no_decay = [re.compile(p) for p in c.get("no_decay_patterns") or []]
     mults = [(re.compile(k), float(v)) for k, v in (c.get("lr_mult") or {}).items()]
     buckets: dict[tuple[str, float, float], dict[str, Any]] = {}
     seen: set[int] = set()
@@ -401,7 +408,8 @@ def build_param_groups(named_params: Iterable[tuple[str, nn.Parameter]], cfg: An
                      and not any(r.search(name) for r in excl))
         kind = "apollo" if is_apollo else "adamw"
         mult = next((m for r, m in mults if r.search(name)), 1.0)
-        wd = float(c["weight_decay"]) if (p.dim() >= 2 or c.get("decay_1d")) else 0.0
+        no_wd = any(r.search(name) for r in no_decay)
+        wd = 0.0 if no_wd else (float(c["weight_decay"]) if (p.dim() >= 2 or c.get("decay_1d")) else 0.0)
         key = (kind, mult, wd)
         if key not in buckets:
             g: dict[str, Any] = {"group": f"{kind}/lr_x{mult:g}/wd{wd:g}", "kind": kind, "params": [], "names": [],

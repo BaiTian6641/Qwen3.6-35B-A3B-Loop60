@@ -41,6 +41,7 @@ Isolated, CPU-verifiable native `2048`-D Anchored `MoE-Engram` module placed str
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass, fields
 from typing import Any
 
@@ -234,6 +235,9 @@ class EngramConfig:
     signed_sqrt_eps: float = 1e-6
     allow_coda: bool = False
     coda_start: int = DEFAULT_CORE_LOOP_SPEC.core_end
+    use_aux_free_balance: bool = False
+    balance_update_rate: float = 1e-3
+    balance_bias_clamp: float = 2.0
     seed: int = 2026
 
     def __post_init__(self) -> None:
@@ -268,6 +272,9 @@ class EngramConfig:
         self.signed_sqrt_eps = float(self.signed_sqrt_eps)
         self.allow_coda = bool(self.allow_coda)
         self.coda_start = int(self.coda_start)
+        self.use_aux_free_balance = bool(self.use_aux_free_balance)
+        self.balance_update_rate = float(self.balance_update_rate)
+        self.balance_bias_clamp = float(self.balance_bias_clamp)
         self.seed = int(self.seed)
         self.validate()
 
@@ -308,16 +315,107 @@ class EngramConfig:
         return cls(**params)
 
     @classmethod
+    def lora_matched(cls, **overrides: Any) -> EngramConfig:
+        """Single-GPU LoRA-matched preset (`~20.25M` MoE / `~25.58M` total / `+3.74M` active at `d=1`)."""
+        params: dict[str, Any] = {
+            "num_experts": 16,
+            "top_k": 2,
+            "moe_intermediate_size": 32,
+            "shared_intermediate_size": 32,
+            "tier1a_buckets": 4096,
+            "tier1b_buckets": 12288,
+            "tier1_dim": 128,
+        }
+        params.update(overrides)
+        return cls(**params)
+
+    @classmethod
+    def blackwell_sparse(cls, **overrides: Any) -> EngramConfig:
+        """Blackwell single-GPU sparse preset (`~311.82M` MoE / `~334.98M` total / `0.18 GiB` NVFP4)."""
+        params: dict[str, Any] = {
+            "num_experts": 32,
+            "top_k": 4,
+            "moe_intermediate_size": 256,
+            "shared_intermediate_size": 256,
+            "tier1a_buckets": 16384,
+            "tier1b_buckets": 49152,
+            "tier1_dim": 256,
+        }
+        params.update(overrides)
+        return cls(**params)
+
+    @classmethod
+    def blackwell_early_core(cls, **overrides: Any) -> EngramConfig:
+        """Blackwell sparse + DeepSeek Layer-2 early lexical offload (`anchors=(2, 15..35)`, no Coda `>=36`)."""
+        params: dict[str, Any] = {
+            "anchor_layers": (2, 15, 19, 23, 27, 31, 35),
+        }
+        params.update(overrides)
+        return cls.blackwell_sparse(**params)
+
+    @classmethod
     def from_dict(cls, d: dict[str, Any] | None) -> EngramConfig:
         raw = dict(d or {})
+        preset = raw.pop("preset", None)
         known = {f.name for f in fields(cls)}
         bad = set(raw) - known
         if bad:
-            raise ValueError(f"unknown engram.* keys {sorted(bad)}; valid: {sorted(known)}")
+            raise ValueError(f"unknown engram.* keys {sorted(bad)}; valid: {sorted(known | {'preset'})}")
         for tup_key in ("anchor_layers", "matryoshka_expert_tiers"):
             if tup_key in raw and isinstance(raw[tup_key], list):
                 raw[tup_key] = tuple(raw[tup_key])
+        if preset is not None:
+            preset_map = {
+                "compact": cls.compact,
+                "native_grain": cls.native_grain,
+                "full_spark_x": cls.full_spark_x,
+                "lora_matched": cls.lora_matched,
+                "blackwell_sparse": cls.blackwell_sparse,
+                "blackwell_early_core": cls.blackwell_early_core,
+            }
+            if not isinstance(preset, str) or preset not in preset_map:
+                raise ValueError(
+                    f"unknown engram preset {preset!r}; valid presets: {sorted(preset_map)}"
+                )
+            return preset_map[preset](**raw)
         return cls(**raw)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "d_model": int(self.d_model),
+            "anchor_layers": list(self.anchor_layers),
+            "num_passes": int(self.num_passes),
+            "num_experts": int(self.num_experts),
+            "top_k": int(self.top_k),
+            "moe_intermediate_size": int(self.moe_intermediate_size),
+            "shared_intermediate_size": int(self.shared_intermediate_size),
+            "tier1a_buckets": int(self.tier1a_buckets),
+            "tier1b_buckets": int(self.tier1b_buckets),
+            "tier1_dim": int(self.tier1_dim),
+            "conv_kernel_size": int(self.conv_kernel_size),
+            "gamma_init": float(self.gamma_init),
+            "min_active_pos": None if self.min_active_pos is None else int(self.min_active_pos),
+            "scope_threshold": float(self.scope_threshold),
+            "max_rel_delta_norm": float(self.max_rel_delta_norm),
+            "router_threshold": float(self.router_threshold),
+            "null_sink_init": float(self.null_sink_init),
+            "null_sink_eps": float(self.null_sink_eps),
+            "active_experts": None if self.active_experts is None else int(self.active_experts),
+            "active_top_k": None if self.active_top_k is None else int(self.active_top_k),
+            "module_drop_prob": float(self.module_drop_prob),
+            "elastic_training": bool(self.elastic_training),
+            "matryoshka_expert_tiers": (
+                None if self.matryoshka_expert_tiers is None else list(self.matryoshka_expert_tiers)
+            ),
+            "rmsnorm_eps": float(self.rmsnorm_eps),
+            "signed_sqrt_eps": float(self.signed_sqrt_eps),
+            "allow_coda": bool(self.allow_coda),
+            "coda_start": int(self.coda_start),
+            "use_aux_free_balance": bool(self.use_aux_free_balance),
+            "balance_update_rate": float(self.balance_update_rate),
+            "balance_bias_clamp": float(self.balance_bias_clamp),
+            "seed": int(self.seed),
+        }
 
     @classmethod
     def from_loop_spec(
@@ -412,6 +510,10 @@ class EngramConfig:
             raise ValueError(f"rmsnorm_eps must be finite and > 0, got {self.rmsnorm_eps}")
         if not math.isfinite(self.signed_sqrt_eps) or self.signed_sqrt_eps <= 0.0:
             raise ValueError(f"signed_sqrt_eps must be finite and > 0, got {self.signed_sqrt_eps}")
+        if not math.isfinite(self.balance_update_rate) or self.balance_update_rate < 0.0:
+            raise ValueError(f"balance_update_rate must be finite and >= 0, got {self.balance_update_rate}")
+        if not math.isfinite(self.balance_bias_clamp) or self.balance_bias_clamp < 0.0:
+            raise ValueError(f"balance_bias_clamp must be finite and >= 0, got {self.balance_bias_clamp}")
 
     def conv_state_bytes_per_anchor(self, batch_size: int = 1, dtype_bytes: int = BF16_DTYPE_BYTES) -> int:
         """Exact rolling `conv1d` sliding-buffer bytes per anchor (`3 * 2048 * 2 = 12,288 B = 12 KiB`)."""
@@ -602,9 +704,10 @@ class Tier1NgramTable(nn.Module):
 
 
 class ZipfianTieredMoEEngram(nn.Module):
-    """Single-anchor native `2048`-D `ZipfianTieredMoEEngram` with all 5 stability shields & `O(1)` rollback."""
+    """Single-anchor native `2048`-D `ZipfianTieredMoEEngram` with all 6 stability shields & `O(1)` rollback."""
 
     scope_prototypes: torch.Tensor
+    router_load_bias: torch.Tensor
 
     def __init__(
         self,
@@ -649,6 +752,9 @@ class ZipfianTieredMoEEngram(nn.Module):
         self.router = nn.Linear(d, e_cnt, bias=True)
         self.s_null_raw = nn.Parameter(torch.tensor(config.null_sink_init, dtype=torch.float32))
 
+        # Shield 6: Auxiliary-loss-free dynamic load-balance bias (`arXiv:2408.15664`, non-gradient buffer)
+        self.register_buffer("router_load_bias", torch.zeros(e_cnt, dtype=torch.float32))
+
         # Routed SwiGLU experts `[E, d_moe, d]` / `[E, d, d_moe]` (sparse active-only dispatch)
         self.routed_gate_proj = nn.Parameter(torch.empty((e_cnt, d_moe, d), dtype=torch.float32))
         self.routed_up_proj = nn.Parameter(torch.empty((e_cnt, d_moe, d), dtype=torch.float32))
@@ -665,8 +771,9 @@ class ZipfianTieredMoEEngram(nn.Module):
         # Shield 4: WISE scope prototypes buffer (empty => pass-through; non-empty + threshold > 0 => hard gate)
         self.register_buffer("scope_prototypes", torch.empty((0, d), dtype=torch.float32))
 
-        # Per-pass rolling conv1d / N-gram streaming caches (non-persistent runtime state)
+        # Per-pass rolling conv1d / N-gram streaming caches & detached last-route telemetry (non-persistent)
         self._conv_states: dict[int, EngramConvState] = {}
+        self._last_route: EngramRouteOutput | None = None
 
         self._init_weights()
 
@@ -682,6 +789,7 @@ class ZipfianTieredMoEEngram(nn.Module):
             self.val_proj.weight.normal_(0.0, inv_sqrt_t1, generator=gen)
             self.router.weight.normal_(0.0, 0.02, generator=gen)
             self.router.bias.zero_()
+            self.router_load_bias.zero_()
 
             self.routed_gate_proj.normal_(0.0, inv_sqrt_d, generator=gen)
             self.routed_up_proj.normal_(0.0, inv_sqrt_d, generator=gen)
@@ -981,7 +1089,7 @@ class ZipfianTieredMoEEngram(nn.Module):
             empty_w = torch.empty((bsz, seq_len, 0), dtype=xw.dtype, device=xw.device)
             full_w = torch.zeros((bsz, seq_len, n_user), dtype=xw.dtype, device=xw.device)
             total_gate = torch.zeros((bsz, seq_len, 1), dtype=xw.dtype, device=xw.device)
-            return EngramRouteOutput(
+            out = EngramRouteOutput(
                 top_indices=empty_idx,
                 top_weights=empty_w,
                 full_weights=full_w,
@@ -990,13 +1098,37 @@ class ZipfianTieredMoEEngram(nn.Module):
                 active_experts=n_user,
                 active_top_k=k_eff,
             )
+            self._last_route = EngramRouteOutput(
+                top_indices=empty_idx.detach(),
+                top_weights=empty_w.detach(),
+                full_weights=full_w.detach(),
+                total_gate=total_gate.detach(),
+                s_null=s_null.detach(),
+                active_experts=n_user,
+                active_top_k=k_eff,
+            )
+            return out
 
         w_r = self.router.weight[:n_user].to(device=xw.device, dtype=xw.dtype)
         b_r = self.router.bias[:n_user].to(device=xw.device, dtype=xw.dtype)
         probs = torch.sigmoid(F.linear(xw, w_r, b_r))  # [B, T, N_user]
         s_thresh = torch.where(probs > self.config.router_threshold, probs, torch.zeros_like(probs))
 
-        top_vals, top_idx = torch.topk(s_thresh, k=k_eff, dim=-1)  # [B, T, k_eff]
+        if self.config.use_aux_free_balance:
+            with torch.no_grad():
+                bias_slice = self.router_load_bias[:n_user].to(device=xw.device, dtype=xw.dtype)
+                active_mask = s_thresh > 0.0
+                # Ensure strictly active entries (`s_thresh > 0`) always outrank inactive zeroed entries
+                # even when `bias_slice < 0`, while NEVER adding bias to zeroed `s_i <= tau` entries.
+                inactive_floor = (
+                    torch.minimum(torch.zeros((), device=xw.device, dtype=xw.dtype), bias_slice.min()) - 1.0
+                )
+                sel_scores = torch.where(active_mask, s_thresh.detach() + bias_slice, inactive_floor)
+                top_idx = torch.topk(sel_scores, k=k_eff, dim=-1).indices
+            top_vals = s_thresh.gather(-1, top_idx)
+        else:
+            top_vals, top_idx = torch.topk(s_thresh, k=k_eff, dim=-1)  # [B, T, k_eff]
+
         active_sum = top_vals.sum(dim=-1, keepdim=True)
         denom = active_sum + s_null  # strictly >= s_null > 0
         top_weights = top_vals / denom  # [B, T, k_eff]
@@ -1005,7 +1137,7 @@ class ZipfianTieredMoEEngram(nn.Module):
         full_weights = torch.zeros((bsz, seq_len, n_user), dtype=xw.dtype, device=xw.device)
         full_weights.scatter_(-1, top_idx, top_weights)
 
-        return EngramRouteOutput(
+        out = EngramRouteOutput(
             top_indices=top_idx,
             top_weights=top_weights,
             full_weights=full_weights,
@@ -1014,6 +1146,51 @@ class ZipfianTieredMoEEngram(nn.Module):
             active_experts=n_user,
             active_top_k=k_eff,
         )
+        self._last_route = EngramRouteOutput(
+            top_indices=top_idx.detach(),
+            top_weights=top_weights.detach(),
+            full_weights=full_weights.detach(),
+            total_gate=total_gate.detach(),
+            s_null=s_null.detach(),
+            active_experts=n_user,
+            active_top_k=k_eff,
+        )
+        return out
+
+    @torch.no_grad()
+    def update_load_balance_bias(self, route_out: EngramRouteOutput | None = None) -> torch.Tensor:
+        """Shield 6 — Auxiliary-loss-free dynamic load-balance bias update (`arXiv:2408.15664`).
+
+        Updates `router_load_bias[:n_user]` in-place via `b -= lr * sign(load - target_load)` computed
+        strictly over active tokens (`total_gate > 0`) and clamped to `[-balance_bias_clamp, +balance_bias_clamp]`.
+        Strictly a no-op if `route_out` is absent or has zero active tokens.
+        """
+        ro = self._last_route if route_out is None else route_out
+        if ro is None:
+            return self.router_load_bias
+        n_user = int(ro.active_experts)
+        k_eff = int(ro.active_top_k)
+        if n_user <= 0 or k_eff <= 0:
+            return self.router_load_bias
+
+        active_tok = ro.total_gate.detach().squeeze(-1) > 0.0
+        if not bool(active_tok.any()):
+            return self.router_load_bias
+
+        sel_mask = active_tok.unsqueeze(-1) & (ro.top_weights.detach() > 0.0)
+        if not bool(sel_mask.any()):
+            return self.router_load_bias
+
+        sel_idx = ro.top_indices.detach()[sel_mask].to(device=self.router_load_bias.device, dtype=torch.long)
+        load = torch.bincount(sel_idx, minlength=n_user).to(dtype=torch.float32)
+        target_load = load.sum() / float(n_user)
+        diff = load - target_load
+        step_dir = torch.where(diff.abs() <= 1e-6, torch.zeros_like(diff), torch.sign(diff))
+
+        lr = float(self.config.balance_update_rate)
+        clamp_val = float(self.config.balance_bias_clamp)
+        self.router_load_bias[:n_user].sub_(lr * step_dir).clamp_(-clamp_val, clamp_val)
+        return self.router_load_bias
 
     def _run_routed_experts(
         self,
@@ -1500,6 +1677,560 @@ class AnchoredMoEEngramBank(nn.Module):
             return_aux=return_aux,
         )
 
+    @torch.no_grad()
+    def update_load_balance_bias(
+        self,
+        route_by_layer: dict[int, EngramRouteOutput] | None = None,
+    ) -> dict[int, torch.Tensor]:
+        """Update Shield-6 load-balance bias across anchored layers from `route_by_layer` or cached `_last_route`."""
+        updated: dict[int, torch.Tensor] = {}
+        if route_by_layer is not None:
+            for lyr, ro in route_by_layer.items():
+                anc = self.anchor(int(lyr))
+                updated[int(lyr)] = anc.update_load_balance_bias(ro)
+            return updated
+        for lyr in self.config.anchor_layers:
+            anc = self.anchor(lyr)
+            if anc._last_route is not None:
+                updated[lyr] = anc.update_load_balance_bias(anc._last_route)
+        return updated
+
+    @torch.no_grad()
+    def snapshot_slots(
+        self,
+        *,
+        layer_ids: Iterable[int] | None = None,
+        expert_ids: Iterable[int] | dict[int, Iterable[int]] | None = None,
+        include_tier1: bool = True,
+        include_scope: bool = True,
+    ) -> dict[str, Any]:
+        """Capture an exact CPU-cloned transactional snapshot of Tier-1, expert slices, and `scope_prototypes`."""
+        layers = (
+            list(self.config.anchor_layers)
+            if layer_ids is None
+            else [int(lyr) for lyr in layer_ids]
+        )
+        for lyr in layers:
+            self.anchor(lyr)  # validate layer membership
+
+        tier1_snap: dict[str, torch.Tensor] | None = None
+        if include_tier1:
+            tier1_snap = {
+                "tier1a_embed.weight": self.tier1.tier1a_embed.weight.detach().to("cpu").clone(),
+                "tier1b_embed.weight": self.tier1.tier1b_embed.weight.detach().to("cpu").clone(),
+            }
+
+        anchors_snap: dict[int, dict[str, Any]] = {}
+        e_max = self.config.num_experts
+        for lyr in layers:
+            anc = self.anchor(lyr)
+            if expert_ids is None:
+                exp_list: list[int] | None = None
+            elif isinstance(expert_ids, dict):
+                raw_ids = expert_ids.get(lyr)
+                exp_list = None if raw_ids is None else sorted({int(e) for e in raw_ids})
+            else:
+                exp_list = sorted({int(e) for e in expert_ids})
+
+            if exp_list is not None:
+                for e in exp_list:
+                    if not (0 <= e < e_max):
+                        raise ValueError(f"expert_id {e} out of bounds for num_experts={e_max}")
+                idx_cpu = torch.tensor(exp_list, dtype=torch.long)
+                params_snap = {
+                    "routed_gate_proj": anc.routed_gate_proj.detach().to("cpu")[idx_cpu].clone(),
+                    "routed_up_proj": anc.routed_up_proj.detach().to("cpu")[idx_cpu].clone(),
+                    "routed_down_proj": anc.routed_down_proj.detach().to("cpu")[idx_cpu].clone(),
+                    "router.weight": anc.router.weight.detach().to("cpu")[idx_cpu].clone(),
+                    "router.bias": anc.router.bias.detach().to("cpu")[idx_cpu].clone(),
+                }
+                bufs_snap = {
+                    "router_load_bias": anc.router_load_bias.detach().to("cpu")[idx_cpu].clone(),
+                }
+            else:
+                params_snap = {
+                    name: p.detach().to("cpu").clone()
+                    for name, p in anc.named_parameters()
+                }
+                bufs_snap = {
+                    name: b.detach().to("cpu").clone()
+                    for name, b in anc.named_buffers()
+                    if name != "scope_prototypes"
+                }
+
+            scope_snap = (
+                anc.scope_prototypes.detach().to("cpu").clone()
+                if include_scope
+                else None
+            )
+            anchors_snap[lyr] = {
+                "expert_ids": exp_list,
+                "params": params_snap,
+                "buffers": bufs_snap,
+                "scope_prototypes": scope_snap,
+            }
+
+        return {
+            "version": 1,
+            "layer_ids": layers,
+            "include_tier1": bool(include_tier1),
+            "include_scope": bool(include_scope),
+            "tier1": tier1_snap,
+            "anchors": anchors_snap,
+        }
+
+    @torch.no_grad()
+    def restore_slots(self, snapshot: dict[str, Any]) -> None:
+        """Restore an exact transactional slot snapshot (bit-exact `max_abs_diff == 0.0`)."""
+        tier1_snap = snapshot.get("tier1")
+        if isinstance(tier1_snap, dict):
+            if "tier1a_embed.weight" in tier1_snap:
+                w1a = self.tier1.tier1a_embed.weight
+                w1a.copy_(tier1_snap["tier1a_embed.weight"].to(device=w1a.device, dtype=w1a.dtype))
+            if "tier1b_embed.weight" in tier1_snap:
+                w1b = self.tier1.tier1b_embed.weight
+                w1b.copy_(tier1_snap["tier1b_embed.weight"].to(device=w1b.device, dtype=w1b.dtype))
+
+        anchors_snap = snapshot.get("anchors") or {}
+        for lyr_key, entry in anchors_snap.items():
+            anc = self.anchor(int(lyr_key))
+            exp_list = entry.get("expert_ids")
+            params_snap: dict[str, torch.Tensor] = entry.get("params") or {}
+            bufs_snap: dict[str, torch.Tensor] = entry.get("buffers") or {}
+
+            named_p = dict(anc.named_parameters())
+            named_b = dict(anc.named_buffers())
+
+            if exp_list is None:
+                for pname, saved_t in params_snap.items():
+                    if pname in named_p:
+                        p = named_p[pname]
+                        p.copy_(saved_t.to(device=p.device, dtype=p.dtype))
+                for bname, saved_t in bufs_snap.items():
+                    if bname in named_b:
+                        b = named_b[bname]
+                        b.copy_(saved_t.to(device=b.device, dtype=b.dtype))
+            else:
+                idx_list = [int(e) for e in exp_list]
+                if idx_list:
+                    for pname, saved_t in params_snap.items():
+                        if pname in named_p:
+                            p = named_p[pname]
+                            idx = torch.tensor(idx_list, dtype=torch.long, device=p.device)
+                            p.index_copy_(0, idx, saved_t.to(device=p.device, dtype=p.dtype))
+                    for bname, saved_t in bufs_snap.items():
+                        if bname in named_b:
+                            b = named_b[bname]
+                            idx = torch.tensor(idx_list, dtype=torch.long, device=b.device)
+                            b.index_copy_(0, idx, saved_t.to(device=b.device, dtype=b.dtype))
+
+            scope_saved = entry.get("scope_prototypes")
+            if scope_saved is not None:
+                anc.scope_prototypes = scope_saved.to(
+                    device=anc.scope_prototypes.device,
+                    dtype=anc.scope_prototypes.dtype,
+                ).clone()
+
+
+def _extract_expert_counts(src: Any, num_experts: int) -> torch.Tensor:
+    """Convert an `EngramRouteOutput`, per-expert count vector `[E]`, or index collection into `[E]` float32 counts."""
+    if isinstance(src, EngramRouteOutput):
+        mask = src.top_weights.detach() > 0.0
+        ids = src.top_indices.detach()[mask].reshape(-1).to(device="cpu", dtype=torch.long)
+        if ids.numel() == 0:
+            return torch.zeros(num_experts, dtype=torch.float32)
+        return torch.bincount(ids, minlength=num_experts).to(dtype=torch.float32)[:num_experts]
+    if isinstance(src, torch.Tensor):
+        t_cpu = src.detach().to("cpu")
+        if t_cpu.ndim == 1 and t_cpu.shape[0] == num_experts:
+            return t_cpu.to(dtype=torch.float32).clamp_min(0.0)
+        ids = t_cpu.reshape(-1).to(dtype=torch.long)
+        ids = ids[(ids >= 0) & (ids < num_experts)]
+        if ids.numel() == 0:
+            return torch.zeros(num_experts, dtype=torch.float32)
+        return torch.bincount(ids, minlength=num_experts).to(dtype=torch.float32)[:num_experts]
+    ids_list = [int(x) for x in src if 0 <= int(x) < num_experts]
+    if not ids_list:
+        return torch.zeros(num_experts, dtype=torch.float32)
+    return torch.bincount(torch.tensor(ids_list, dtype=torch.long), minlength=num_experts).to(dtype=torch.float32)
+
+
+def _select_top_tfidf_mask(
+    batch_counts: torch.Tensor,
+    bg_df: torch.Tensor,
+    bg_batches: int,
+    top_n: int,
+) -> torch.Tensor:
+    """Return a CPU boolean mask of length `N` keeping at most `top_n` active slots with highest TF-IDF."""
+    n = int(batch_counts.shape[0])
+    keep = torch.zeros(n, dtype=torch.bool)
+    if top_n <= 0 or n == 0:
+        return keep
+    counts_f = batch_counts.detach().to(device="cpu", dtype=torch.float32)
+    active_idx = (counts_f > 0.0).nonzero(as_tuple=True)[0]
+    if active_idx.numel() == 0:
+        return keep
+    k = min(int(top_n), int(active_idx.numel()))
+    if bg_batches > 0:
+        scores = EngramSMFTracker.compute_tfidf_scores(counts_f, bg_df, bg_batches)
+        act_scores = scores[active_idx]
+        if float(act_scores.max().item()) > 0.0:
+            chosen_rel = torch.topk(act_scores, k=k, largest=True, sorted=True).indices
+        else:
+            chosen_rel = torch.topk(counts_f[active_idx], k=k, largest=True, sorted=True).indices
+    else:
+        chosen_rel = torch.topk(counts_f[active_idx], k=k, largest=True, sorted=True).indices
+    chosen = active_idx[chosen_rel]
+    keep[chosen] = True
+    return keep
+
+
+class EngramSMFTracker:
+    """Anti-Collapse Continual Update Engine (`SMF` TF-IDF Sparse Gradient Masking + `EngramEdit` Freq Reg).
+
+    Combines:
+      1. **Sparse Memory Finetuning (`SMF`, `arXiv:2510.15103`):** Tracks background document-frequency
+         (`df_bg`) counts over Tier-1A/1B N-gram buckets and per-layer routed experts, computes
+         `TF(i) * log((B + 1) / (df(i) + 1))`, and strictly zeroes `.grad` outside the top-TF-IDF slots
+         so un-selected general-knowledge memory slots receive exact `0.0` weight update.
+      2. **EngramEdit Frequency-Weighted L2 Anchor (`arXiv:2610.10533`):** Computes
+         `lam * sum_i log(1 + df_bg(i)) * ||theta_i - theta_i^(0)||^2` over Tier-1 embeddings and
+         routed experts, penalizing drift proportionally to background memory frequency.
+    """
+
+    def __init__(
+        self,
+        config_or_bank: EngramConfig | AnchoredMoEEngramBank | None = None,
+        *,
+        tier1a_buckets: int | None = None,
+        tier1b_buckets: int | None = None,
+        anchor_layers: Iterable[int] | None = None,
+        num_experts: int | None = None,
+        ref_state: dict[str, Any] | None = None,
+    ) -> None:
+        cfg: EngramConfig | None = None
+        if isinstance(config_or_bank, AnchoredMoEEngramBank):
+            cfg = config_or_bank.config
+        elif isinstance(config_or_bank, EngramConfig):
+            cfg = config_or_bank
+        elif config_or_bank is not None:
+            raise TypeError(
+                f"config_or_bank must be EngramConfig, AnchoredMoEEngramBank, or None; got {type(config_or_bank)}"
+            )
+
+        t1a = int(tier1a_buckets) if tier1a_buckets is not None else (cfg.tier1a_buckets if cfg is not None else 0)
+        t1b = int(tier1b_buckets) if tier1b_buckets is not None else (cfg.tier1b_buckets if cfg is not None else 0)
+        e_cnt = int(num_experts) if num_experts is not None else (cfg.num_experts if cfg is not None else 0)
+        layers = (
+            tuple(int(lyr) for lyr in anchor_layers)
+            if anchor_layers is not None
+            else (cfg.anchor_layers if cfg is not None else ())
+        )
+
+        self.bg_batches: int = 0
+        self.bg_tier1a_df: torch.Tensor = torch.zeros(max(t1a, 0), dtype=torch.float32)
+        self.bg_tier1b_df: torch.Tensor = torch.zeros(max(t1b, 0), dtype=torch.float32)
+        self.bg_expert_df: dict[int, torch.Tensor] = {
+            lyr: torch.zeros(max(e_cnt, 0), dtype=torch.float32) for lyr in layers
+        }
+        self.ref_state: dict[str, Any] | None = ref_state
+
+    @classmethod
+    def from_bank(cls, bank: AnchoredMoEEngramBank, *, capture_ref: bool = False) -> EngramSMFTracker:
+        ref = bank.snapshot_slots(include_tier1=True, include_scope=False) if capture_ref else None
+        return cls(bank, ref_state=ref)
+
+    def _ensure_shapes(self, bank: AnchoredMoEEngramBank) -> None:
+        cfg = bank.config
+        if self.bg_tier1a_df.numel() != cfg.tier1a_buckets:
+            self.bg_tier1a_df = torch.zeros(cfg.tier1a_buckets, dtype=torch.float32)
+        if self.bg_tier1b_df.numel() != cfg.tier1b_buckets:
+            self.bg_tier1b_df = torch.zeros(cfg.tier1b_buckets, dtype=torch.float32)
+        for lyr in cfg.anchor_layers:
+            cur = self.bg_expert_df.get(lyr)
+            if cur is None or cur.numel() != cfg.num_experts:
+                self.bg_expert_df[lyr] = torch.zeros(cfg.num_experts, dtype=torch.float32)
+
+    @torch.no_grad()
+    def capture_reference(self, bank: AnchoredMoEEngramBank) -> dict[str, Any]:
+        """Capture and store a CPU reference snapshot of `bank` for `frequency_reg_loss`."""
+        self.ref_state = bank.snapshot_slots(include_tier1=True, include_scope=False)
+        return self.ref_state
+
+    @staticmethod
+    def compute_tfidf_scores(
+        batch_counts: torch.Tensor,
+        bg_df: torch.Tensor,
+        bg_batches: int,
+    ) -> torch.Tensor:
+        """Compute exact SMF TF-IDF scores: `TF(i) * log((B + 1) / (df(i) + 1))`."""
+        tf = batch_counts.detach().to(dtype=torch.float32)
+        df = bg_df.detach().to(device=tf.device, dtype=torch.float32).clamp_min(0.0)
+        if tf.shape != df.shape:
+            raise ValueError(f"batch_counts shape {tuple(tf.shape)} != bg_df shape {tuple(df.shape)}")
+        b_total = float(max(int(bg_batches), 0))
+        idf = torch.log((b_total + 1.0) / (df + 1.0)).clamp_min(0.0)
+        return tf * idf
+
+    @torch.no_grad()
+    def record_background_batch(
+        self,
+        bank: AnchoredMoEEngramBank,
+        input_ids: torch.Tensor | None,
+        expert_usage_by_layer: dict[int, Any] | None = None,
+    ) -> int:
+        """Record one background corpus batch, incrementing per-bucket & per-expert presence (`> 0` once/batch)."""
+        self._ensure_shapes(bank)
+        self.bg_batches += 1
+
+        if input_ids is not None and input_ids.numel() > 0:
+            idx_2g, idx_3g, idx_s2 = compute_causal_ngram_hashes(
+                input_ids,
+                bank.config.tier1a_buckets,
+                bank.config.tier1b_buckets,
+            )
+            u1a = torch.unique(idx_2g.detach().reshape(-1)).to(device="cpu", dtype=torch.long)
+            self.bg_tier1a_df[u1a] += 1.0
+            u1b = torch.unique(
+                torch.cat([idx_3g.detach().reshape(-1), idx_s2.detach().reshape(-1)], dim=0)
+            ).to(device="cpu", dtype=torch.long)
+            self.bg_tier1b_df[u1b] += 1.0
+
+        e_cnt = bank.config.num_experts
+        for lyr in bank.anchor_layers:
+            src = (
+                expert_usage_by_layer.get(lyr)
+                if expert_usage_by_layer is not None
+                else bank.anchor(lyr)._last_route
+            )
+            if src is None:
+                continue
+            counts = _extract_expert_counts(src, e_cnt)
+            self.bg_expert_df[lyr] += (counts > 0.0).to(dtype=torch.float32)
+
+        return self.bg_batches
+
+    @torch.no_grad()
+    def apply_sparse_grad_mask(
+        self,
+        bank: AnchoredMoEEngramBank,
+        *,
+        input_ids: torch.Tensor | None = None,
+        last_route_by_layer: dict[int, Any] | None = None,
+        top_t_tier1a: int = 256,
+        top_t_tier1b: int = 512,
+        top_k_experts: int = 2,
+        freeze_shared_and_router: bool = True,
+    ) -> dict[str, Any]:
+        """Zero `.grad` on all un-selected Tier-1A/1B buckets and routed expert slices outside the top-TF-IDF set."""
+        self._ensure_shapes(bank)
+        cfg = bank.config
+
+        # 1. Tier-1A & Tier-1B TF-IDF row masking
+        if input_ids is not None and input_ids.numel() > 0:
+            idx_2g, idx_3g, idx_s2 = compute_causal_ngram_hashes(
+                input_ids,
+                cfg.tier1a_buckets,
+                cfg.tier1b_buckets,
+            )
+            counts_1a = torch.bincount(
+                idx_2g.detach().reshape(-1).to(device="cpu", dtype=torch.long),
+                minlength=cfg.tier1a_buckets,
+            ).to(dtype=torch.float32)
+            counts_1b = torch.bincount(
+                torch.cat([idx_3g.detach().reshape(-1), idx_s2.detach().reshape(-1)], dim=0).to(
+                    device="cpu", dtype=torch.long
+                ),
+                minlength=cfg.tier1b_buckets,
+            ).to(dtype=torch.float32)
+        else:
+            g1a = bank.tier1.tier1a_embed.weight.grad
+            g1b = bank.tier1.tier1b_embed.weight.grad
+            counts_1a = (
+                g1a.detach().float().norm(dim=-1).to("cpu")
+                if g1a is not None
+                else torch.zeros(cfg.tier1a_buckets, dtype=torch.float32)
+            )
+            counts_1b = (
+                g1b.detach().float().norm(dim=-1).to("cpu")
+                if g1b is not None
+                else torch.zeros(cfg.tier1b_buckets, dtype=torch.float32)
+            )
+
+        keep_1a = _select_top_tfidf_mask(counts_1a, self.bg_tier1a_df, self.bg_batches, int(top_t_tier1a))
+        keep_1b = _select_top_tfidf_mask(counts_1b, self.bg_tier1b_df, self.bg_batches, int(top_t_tier1b))
+
+        if bank.tier1.tier1a_embed.weight.grad is not None:
+            g1a = bank.tier1.tier1a_embed.weight.grad
+            g1a[~keep_1a.to(device=g1a.device)] = 0.0
+        if bank.tier1.tier1b_embed.weight.grad is not None:
+            g1b = bank.tier1.tier1b_embed.weight.grad
+            g1b[~keep_1b.to(device=g1b.device)] = 0.0
+
+        # 2. Per-layer routed expert TF-IDF slice masking (+ optional shared/router/qk_conv freeze)
+        exp_updated_by_layer: dict[int, int] = {}
+        exp_zeroed_by_layer: dict[int, int] = {}
+        selected_experts_by_layer: dict[int, list[int]] = {}
+        total_exp_updated = 0
+        total_exp_zeroed = 0
+
+        for lyr in bank.anchor_layers:
+            anc = bank.anchor(lyr)
+            src = (
+                last_route_by_layer.get(lyr)
+                if last_route_by_layer is not None
+                else anc._last_route
+            )
+            if src is not None:
+                exp_counts = _extract_expert_counts(src, cfg.num_experts)
+            else:
+                exp_counts = torch.zeros(cfg.num_experts, dtype=torch.float32)
+                for p in (anc.routed_gate_proj, anc.routed_up_proj, anc.routed_down_proj):
+                    if p.grad is not None:
+                        exp_counts += p.grad.detach().float().abs().sum(dim=(1, 2)).to("cpu")
+
+            keep_e = _select_top_tfidf_mask(exp_counts, self.bg_expert_df[lyr], self.bg_batches, int(top_k_experts))
+            for p in (anc.routed_gate_proj, anc.routed_up_proj, anc.routed_down_proj):
+                if p.grad is not None:
+                    p.grad[~keep_e.to(device=p.grad.device)] = 0.0
+
+            n_upd = int(keep_e.sum().item())
+            n_zero = cfg.num_experts - n_upd
+            exp_updated_by_layer[lyr] = n_upd
+            exp_zeroed_by_layer[lyr] = n_zero
+            selected_experts_by_layer[lyr] = keep_e.nonzero(as_tuple=True)[0].tolist()
+            total_exp_updated += n_upd
+            total_exp_zeroed += n_zero
+
+            if freeze_shared_and_router:
+                for p in (
+                    anc.shared_gate_proj.weight,
+                    anc.shared_up_proj.weight,
+                    anc.shared_down_proj.weight,
+                    anc.router.weight,
+                    anc.router.bias,
+                    anc.s_null_raw,
+                    anc.key_proj.weight,
+                    anc.val_proj.weight,
+                    anc.rmsnorm_q.weight,
+                    anc.rmsnorm_k.weight,
+                    anc.rmsnorm_conv.weight,
+                    anc.conv1d.weight,
+                ):
+                    if p.grad is not None:
+                        p.grad.zero_()
+
+        return {
+            "tier1a_updated": int(keep_1a.sum().item()),
+            "tier1a_zeroed": int((~keep_1a).sum().item()),
+            "tier1b_updated": int(keep_1b.sum().item()),
+            "tier1b_zeroed": int((~keep_1b).sum().item()),
+            "tier1a_selected_indices": keep_1a.nonzero(as_tuple=True)[0].tolist(),
+            "tier1b_selected_indices": keep_1b.nonzero(as_tuple=True)[0].tolist(),
+            "experts_updated_total": total_exp_updated,
+            "experts_zeroed_total": total_exp_zeroed,
+            "experts_updated_by_layer": exp_updated_by_layer,
+            "experts_zeroed_by_layer": exp_zeroed_by_layer,
+            "selected_experts_by_layer": selected_experts_by_layer,
+            "shared_and_router_zeroed": bool(freeze_shared_and_router),
+        }
+
+    def frequency_reg_loss(
+        self,
+        bank: AnchoredMoEEngramBank,
+        ref_state: dict[str, Any] | None = None,
+        lam: float = 1e-3,
+    ) -> torch.Tensor:
+        """`EngramEdit` frequency-weighted L2 anchor: `lam * sum_i log(1 + df_bg(i)) * ||theta_i - theta_i^(0)||^2`.
+
+        Accepts either a `bank.snapshot_slots(...)` dict or a plain `bank.state_dict()` mapping
+        (or falls back to `self.ref_state` when `ref_state is None`).
+        """
+        self._ensure_shapes(bank)
+        ref = self.ref_state if ref_state is None else ref_state
+        if ref is None:
+            raise ValueError("ref_state must be provided or captured via capture_reference(bank) first")
+        lam_f = float(lam)
+        if not math.isfinite(lam_f) or lam_f < 0.0:
+            raise ValueError(f"lam must be finite and >= 0, got {lam}")
+
+        dev = bank.tier1.tier1a_embed.weight.device
+        total = torch.zeros((), device=dev, dtype=torch.float32)
+
+        is_snapshot = isinstance(ref.get("anchors"), dict)
+
+        # Tier-1A & Tier-1B reference lookup
+        ref_1a: torch.Tensor | None = None
+        ref_1b: torch.Tensor | None = None
+        if is_snapshot:
+            t1_snap = ref.get("tier1")
+            if isinstance(t1_snap, dict):
+                ref_1a = t1_snap.get("tier1a_embed.weight")
+                ref_1b = t1_snap.get("tier1b_embed.weight")
+        else:
+            ref_1a = ref.get("tier1.tier1a_embed.weight")
+            ref_1b = ref.get("tier1.tier1b_embed.weight")
+
+        if ref_1a is not None:
+            w1a = bank.tier1.tier1a_embed.weight
+            freq_w1a = torch.log1p(self.bg_tier1a_df.to(device=w1a.device, dtype=torch.float32))
+            diff1a = (w1a.float() - ref_1a.detach().to(device=w1a.device, dtype=torch.float32)).square().sum(dim=-1)
+            total = total + (freq_w1a * diff1a).sum().to(device=dev)
+
+        if ref_1b is not None:
+            w1b = bank.tier1.tier1b_embed.weight
+            freq_w1b = torch.log1p(self.bg_tier1b_df.to(device=w1b.device, dtype=torch.float32))
+            diff1b = (w1b.float() - ref_1b.detach().to(device=w1b.device, dtype=torch.float32)).square().sum(dim=-1)
+            total = total + (freq_w1b * diff1b).sum().to(device=dev)
+
+        # Per-layer routed experts reference lookup
+        for lyr in bank.anchor_layers:
+            anc = bank.anchor(lyr)
+            df_e = self.bg_expert_df[lyr]
+            if is_snapshot:
+                entry = ref["anchors"].get(lyr)
+                if entry is None:
+                    entry = ref["anchors"].get(str(lyr))
+                if entry is None:
+                    continue
+                exp_ids = entry.get("expert_ids")
+                p_dict = entry.get("params") or {}
+                for pname in ("routed_gate_proj", "routed_up_proj", "routed_down_proj"):
+                    ref_p = p_dict.get(pname)
+                    if ref_p is None:
+                        continue
+                    param: torch.Tensor = getattr(anc, pname)
+                    if exp_ids is None:
+                        freq_w = torch.log1p(df_e.to(device=param.device, dtype=torch.float32))
+                        diff_e = (
+                            (param.float() - ref_p.detach().to(device=param.device, dtype=torch.float32))
+                            .square()
+                            .sum(dim=(1, 2))
+                        )
+                    else:
+                        idx_cpu = torch.tensor(exp_ids, dtype=torch.long)
+                        idx_dev = idx_cpu.to(device=param.device)
+                        freq_w = torch.log1p(df_e[idx_cpu].to(device=param.device, dtype=torch.float32))
+                        ref_t = ref_p.detach().to(device=param.device, dtype=torch.float32)
+                        diff_e = (param.index_select(0, idx_dev).float() - ref_t).square().sum(dim=(1, 2))
+                    total = total + (freq_w * diff_e).sum().to(device=dev)
+            else:
+                for pname in ("routed_gate_proj", "routed_up_proj", "routed_down_proj"):
+                    key = f"anchors.L{lyr}.{pname}"
+                    ref_p = ref.get(key)
+                    if ref_p is None:
+                        continue
+                    param = getattr(anc, pname)
+                    freq_w = torch.log1p(df_e.to(device=param.device, dtype=torch.float32))
+                    diff_e = (
+                        (param.float() - ref_p.detach().to(device=param.device, dtype=torch.float32))
+                        .square()
+                        .sum(dim=(1, 2))
+                    )
+                    total = total + (freq_w * diff_e).sum().to(device=dev)
+
+        return total * lam_f
+
 
 __all__ = [
     "BF16_DTYPE_BYTES",
@@ -1510,6 +2241,7 @@ __all__ = [
     "EngramConvState",
     "EngramForwardAux",
     "EngramRouteOutput",
+    "EngramSMFTracker",
     "Tier1NgramTable",
     "ZipfianTieredMoEEngram",
     "compute_causal_ngram_hashes",

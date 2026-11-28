@@ -18,6 +18,7 @@ from torch import nn
 
 from ..debug import register_nonfinite_hooks, require, stage
 from ..model.d1_lora import D1LoRAConfig, D1LoRAManager, install_d1_lora
+from ..model.engram_mount import EngramMountManager, install_engram
 from ..model.experts import (
     ExpertStats,
     HotExpertDeltas,
@@ -59,6 +60,8 @@ class Stack:
     hot_map: dict[int, list[int]] | None = None
     d1_lora: D1LoRAManager | None = None
     carried_d1_lora_cfg: dict[str, Any] | None = None
+    engram: EngramMountManager | None = None
+    carried_engram_cfg: dict[str, Any] | None = None
 
     @property
     def device(self) -> torch.device:
@@ -101,6 +104,8 @@ class Stack:
             s.update(self.lsa.stats())
         if self.d1_lora is not None:
             s.update(self.d1_lora.stats())
+        if self.engram is not None:
+            s.update(self.engram.stats())
         return s
 
     def verify_frozen_experts(self) -> str:
@@ -115,11 +120,14 @@ class Stack:
         return digest
 
     def checkpoint_params(self) -> dict[str, torch.Tensor]:
-        """Cumulative diff relative to the pristine HF base model (`passthrough + carried + trainable`)."""
+        """Cumulative diff relative to the pristine HF base model (`passthrough + carried + trainable + buffers`)."""
         out: dict[str, torch.Tensor] = dict(self.passthrough_tensors)
         for k, p in self.carried_params.items():
             out[k] = p.detach()
         out.update(collect_trainable(self.named_trainable))
+        if self.engram is not None:
+            for bname, buf in self.engram.bank.named_buffers():
+                out[f"engram.{bname}"] = buf.detach()
         return out
 
     def _is_active_subsystem_param(self, name: str) -> bool:
@@ -129,7 +137,9 @@ class Stack:
             return True
         if self.lsa is not None and (name.startswith("lsa_indexer.") or ".lsa_indexer." in name):
             return True
-        return bool(self.d1_lora is not None and (name.startswith("d1_lora.") or ".d1_lora." in name))
+        if self.d1_lora is not None and (name.startswith("d1_lora.") or ".d1_lora." in name):
+            return True
+        return bool(self.engram is not None and (name.startswith("engram.") or ".engram." in name))
 
     def restore_checkpoint(
         self,
@@ -150,6 +160,8 @@ class Stack:
                 self.carried_lsa_cfg = dict(prior_stack_meta["lsa"])
             if self.d1_lora is None and isinstance(prior_stack_meta.get("d1_lora"), dict):
                 self.carried_d1_lora_cfg = dict(prior_stack_meta["d1_lora"])
+            if self.engram is None and isinstance(prior_stack_meta.get("engram"), dict):
+                self.carried_engram_cfg = dict(prior_stack_meta["engram"])
             if self.deltas is None and prior_stack_meta.get("expert_delta_scale") is not None:
                 expert_delta_scale = float(prior_stack_meta["expert_delta_scale"])
         if strict:
@@ -160,7 +172,18 @@ class Stack:
                     "Did the loop/LSA/expert config change? use strict=false to load partially."
                 )
         lookup = self.named_all or self.named_trainable
+        engram_buffers: dict[str, tuple[nn.Module, str, torch.Tensor]] = {}
+        if self.engram is not None:
+            for bname, buf in self.engram.bank.named_buffers():
+                full_key = f"engram.{bname}"
+                if "." in bname:
+                    parent_path, attr = bname.rsplit(".", 1)
+                    owner = self.engram.bank.get_submodule(parent_path)
+                else:
+                    owner, attr = self.engram.bank, bname
+                engram_buffers[full_key] = (owner, attr, buf)
         n_train = 0
+        n_buffers = 0
         n_pruned = 0
         n_dropped_loop = 0
         with torch.no_grad():
@@ -192,6 +215,22 @@ class Stack:
                         n_train += 1
                     else:
                         self.carried_params[n] = p
+                elif n in engram_buffers:
+                    owner, attr, cur_buf = engram_buffers[n]
+                    if attr == "scope_prototypes":
+                        if t.ndim != 2 or t.shape[-1] != cur_buf.shape[-1]:
+                            raise RuntimeError(
+                                f"shape mismatch for {n}: expected [M, {cur_buf.shape[-1]}], "
+                                f"got ckpt {tuple(t.shape)}"
+                            )
+                        setattr(owner, attr, t.detach().to(device=cur_buf.device, dtype=cur_buf.dtype).clone())
+                    else:
+                        if cur_buf.shape != t.shape:
+                            raise RuntimeError(
+                                f"shape mismatch for {n}: model {tuple(cur_buf.shape)} vs ckpt {tuple(t.shape)}"
+                            )
+                        cur_buf.copy_(t.to(device=cur_buf.device, dtype=cur_buf.dtype))
+                    n_buffers += 1
                 else:
                     if strict and not self.named_all:
                         raise RuntimeError(f"checkpoint mismatch: unexpected key {n!r}")
@@ -235,6 +274,7 @@ class Stack:
             "carried": len(self.carried_params),
             "passthrough": len(self.passthrough_tensors),
             "folded_experts": len(folded),
+            "buffers": n_buffers,
         }
 
     def describe(self) -> dict[str, Any]:
@@ -249,6 +289,7 @@ class Stack:
             "hssd": hssd_desc,
             "lsa": (self.lsa.cfg.__dict__ if self.lsa is not None else self.carried_lsa_cfg),
             "d1_lora": (self.d1_lora.describe() if self.d1_lora is not None else self.carried_d1_lora_cfg),
+            "engram": (self.engram.describe() if self.engram is not None else self.carried_engram_cfg),
             "hot_experts": None if self.hot_map is None else {str(k): v for k, v in self.hot_map.items()},
             "expert_delta_scale": None if self.deltas is None else self.deltas.scale,
             "frozen_experts_sha256": self.frozen_experts_sha256,
@@ -425,9 +466,22 @@ def build_stack(cfg: dict[str, Any]) -> Stack:
                 names[id(p)] = f"d1_lora.{n}"
                 p.requires_grad_(d1_train)
 
+    engram_cfg_raw = dict(cfg.get("engram") or {})
+    if bool(engram_cfg_raw.get("enabled", False)):
+        with stage("model:engram"):
+            st.engram = install_engram(model, engram_cfg_raw, loop_spec=loop_spec_pre)
+            engram_train = bool(tcfg.get("train_engram", True))
+            if allowed_groups is not None and "engram" not in allowed_groups:
+                engram_train = False
+            for n, p in st.engram.bank.named_parameters():
+                names[id(p)] = f"engram.{n}"
+                p.requires_grad_(engram_train)
+
     if loop_on and loop_spec_pre is not None:
         with stage("model:loop"):
             st.loop = apply_loop(model, loop_spec_pre)
+            if st.engram is not None:
+                st.engram.attach_loop_controller(st.loop)
             for n, p in st.loop.adapters.named_parameters():
                 names[id(p)] = f"loop_adapters.{n}"
                 p.requires_grad_(bool(tcfg.get("train_loop_adapters", True)))
@@ -442,6 +496,8 @@ def build_stack(cfg: dict[str, Any]) -> Stack:
     params = {id(p): p for p in model.parameters()}
     if st.d1_lora is not None:
         params.update({id(p): p for p in st.d1_lora.adapters.parameters()})
+    if st.engram is not None:
+        params.update({id(p): p for p in st.engram.bank.parameters()})
     if st.loop is not None:
         params.update({id(p): p for p in st.loop.adapters.parameters()})
     require(all(i in names for i in params), "a parameter has no stable name (internal error)")

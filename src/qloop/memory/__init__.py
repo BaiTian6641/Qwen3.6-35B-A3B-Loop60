@@ -1,6 +1,20 @@
-"""Phase-2A/2B `LSA-NL` Split-Horizon Continuum Memory primitives (`KVMemBlob`, `DLMG`, `ESM`)."""
+"""Phase-2A/2B/3 `LSA-NL` Split-Horizon Continuum Memory primitives (`KVMemBlob`, `DLMG`, `ESM`, `MoE-Engram`)."""
 from __future__ import annotations
 
+from .engram import (
+    BF16_DTYPE_BYTES,
+    NVFP4_EFFECTIVE_BYTES_PER_PARAM,
+    AnchoredMoEEngramBank,
+    EngramConfig,
+    EngramConvState,
+    EngramForwardAux,
+    EngramRouteOutput,
+    EngramSMFTracker,
+    Tier1NgramTable,
+    ZipfianTieredMoEEngram,
+    compute_causal_ngram_hashes,
+    signed_sqrt,
+)
 from .esm import (
     DEFAULT_CORE_LOOP_SPEC,
     EpisodicSideMemoryBank,
@@ -36,11 +50,19 @@ from .kv_blob import (
 )
 
 __all__ = [
+    "BF16_DTYPE_BYTES",
     "DEFAULT_CORE_LOOP_SPEC",
     "HEADER_METADATA_TAIL_BYTES",
+    "NVFP4_EFFECTIVE_BYTES_PER_PARAM",
+    "AnchoredMoEEngramBank",
     "DynamicLatentMemoryGraph",
     "ESMConfig",
     "ESMLedgerEntry",
+    "EngramConfig",
+    "EngramConvState",
+    "EngramForwardAux",
+    "EngramRouteOutput",
+    "EngramSMFTracker",
     "EpisodicSideMemoryBank",
     "GuardGraduationResult",
     "GuardOuterConfig",
@@ -53,6 +75,9 @@ __all__ = [
     "SoftHurtGateConfig",
     "SoftHurtOutcome",
     "SplitHorizonKVBlobStore",
+    "Tier1NgramTable",
+    "ZipfianTieredMoEEngram",
+    "compute_causal_ngram_hashes",
     "dgks_orthonormalize_rows",
     "evaluate_soft_hurt",
     "gdn2_state_bytes",
@@ -60,6 +85,7 @@ __all__ = [
     "pack_kv_blob",
     "project_orthogonal_dgks",
     "quantize_dequantize_gdn2_state",
+    "signed_sqrt",
     "strip_sinks_and_unrotate_k",
     "theoretical_h64_int4_bytes",
     "theoretical_header_wire_bytes",

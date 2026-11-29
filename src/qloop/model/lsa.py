@@ -4957,6 +4957,1400 @@ def _dense_lower_right_causal_attention(
     return out.transpose(1, 2).contiguous(), None
 
 
+# ============================================================================ Wave 3.3 Static-KV / FP8-KV T=1 Decode
+
+_STATIC_FP8_E4M3_DTYPE = getattr(torch, "float8_e4m3fn", None)
+_STATIC_FP8_E4M3_MAX = 448.0
+_STATIC_FP8_SCALE_MIN = 1e-8
+
+if _TRITON_AVAILABLE:
+
+    @triton.jit
+    def _triton_static_kv_write_kernel(
+        K_NEW_ptr,
+        V_NEW_ptr,
+        K_BUF_ptr,
+        V_BUF_ptr,
+        K_SCALE_ptr,
+        V_SCALE_ptr,
+        POS_ptr,
+        skn_b,
+        skn_g,
+        skn_d,
+        svn_b,
+        svn_g,
+        svn_d,
+        skb_b,
+        skb_g,
+        skb_t,
+        skb_d,
+        svb_b,
+        svb_g,
+        svb_t,
+        svb_d,
+        sks_b,
+        sks_g,
+        sks_t,
+        svs_b,
+        svs_g,
+        svs_t,
+        G,
+        MAX_LEN,
+        D: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        IS_FP8: tl.constexpr,
+    ):
+        """Fused single-launch T=1 in-place write of BOTH K and V (+ per-token-head FP8 scales)."""
+        pid = tl.program_id(0)
+        b_idx = pid // G
+        g_idx = pid % G
+        pos = tl.load(POS_ptr).to(tl.int64)
+        in_bounds = (pos >= 0) & (pos < MAX_LEN)
+        if in_bounds:
+            b64 = b_idx.to(tl.int64)
+            g64 = g_idx.to(tl.int64)
+            offs_d = tl.arange(0, BLOCK_D)
+            d_mask = offs_d < D
+            offs_d64 = offs_d.to(tl.int64)
+
+            k_val = tl.load(
+                K_NEW_ptr + b64 * skn_b + g64 * skn_g + offs_d64 * skn_d,
+                mask=d_mask,
+                other=0.0,
+            )
+            v_val = tl.load(
+                V_NEW_ptr + b64 * svn_b + g64 * svn_g + offs_d64 * svn_d,
+                mask=d_mask,
+                other=0.0,
+            )
+
+            k_dst = K_BUF_ptr + b64 * skb_b + g64 * skb_g + pos * skb_t + offs_d64 * skb_d
+            v_dst = V_BUF_ptr + b64 * svb_b + g64 * svb_g + pos * svb_t + offs_d64 * svb_d
+
+            if IS_FP8:
+                kf = k_val.to(tl.float32)
+                vf = v_val.to(tl.float32)
+                k_amax = tl.max(tl.abs(kf), axis=0)
+                v_amax = tl.max(tl.abs(vf), axis=0)
+                k_sc = tl.maximum(k_amax / 448.0, 1e-8)
+                v_sc = tl.maximum(v_amax / 448.0, 1e-8)
+                k_q = tl.minimum(tl.maximum(kf / k_sc, -448.0), 448.0).to(K_BUF_ptr.dtype.element_ty)
+                v_q = tl.minimum(tl.maximum(vf / v_sc, -448.0), 448.0).to(V_BUF_ptr.dtype.element_ty)
+                tl.store(k_dst, k_q, mask=d_mask)
+                tl.store(v_dst, v_q, mask=d_mask)
+                tl.store(
+                    K_SCALE_ptr + b64 * sks_b + g64 * sks_g + pos * sks_t,
+                    k_sc.to(K_SCALE_ptr.dtype.element_ty),
+                )
+                tl.store(
+                    V_SCALE_ptr + b64 * svs_b + g64 * svs_g + pos * svs_t,
+                    v_sc.to(V_SCALE_ptr.dtype.element_ty),
+                )
+            else:
+                tl.store(k_dst, k_val.to(K_BUF_ptr.dtype.element_ty), mask=d_mask)
+                tl.store(v_dst, v_val.to(V_BUF_ptr.dtype.element_ty), mask=d_mask)
+
+    @triton.jit
+    def _triton_static_splitkv_decode_kernel(
+        Q_ptr,
+        K_ptr,
+        V_ptr,
+        KS_ptr,
+        VS_ptr,
+        VLEN_ptr,
+        PO_ptr,
+        LSE_ptr,
+        sq_b,
+        sq_h,
+        sq_d,
+        sk_b,
+        sk_g,
+        sk_t,
+        sk_d,
+        sv_b,
+        sv_g,
+        sv_t,
+        sv_d,
+        sks_b,
+        sks_g,
+        sks_t,
+        svs_b,
+        svs_g,
+        svs_t,
+        spo_b,
+        spo_h,
+        spo_s,
+        spo_d,
+        sl_b,
+        sl_h,
+        sl_s,
+        G,
+        MAX_LEN,
+        SCALE,
+        HG: tl.constexpr,
+        H_TILES: tl.constexpr,
+        D_HEAD: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        NUM_SPLITS: tl.constexpr,
+        IS_FP8: tl.constexpr,
+        SINGLE_SPLIT: tl.constexpr,
+    ):
+        """CUDA-Graph-safe Split-KV T=1 decode kernel with optional in-register FP8 KV dequantization."""
+        split_id = tl.program_id(0)
+        bgh = tl.program_id(1)
+        h_tile = bgh % H_TILES
+        bg = bgh // H_TILES
+        b_idx = bg // G
+        g_idx = bg % G
+
+        b64 = b_idx.to(tl.int64)
+        g64 = g_idx.to(tl.int64)
+        s64 = split_id.to(tl.int64)
+
+        h_start = h_tile * BLOCK_H
+        offs_h = h_start + tl.arange(0, BLOCK_H)
+        h_mask = offs_h < HG
+        h_glob64 = (g_idx * HG + offs_h).to(tl.int64)
+        offs_d64 = tl.arange(0, D_HEAD).to(tl.int64)
+        offs_k = tl.arange(0, BLOCK_K)
+
+        vlen = tl.load(VLEN_ptr).to(tl.int32)
+        vlen = tl.minimum(tl.maximum(vlen, 0), MAX_LEN)
+        chunk = (vlen + NUM_SPLITS - 1) // NUM_SPLITS
+        chunk = ((chunk + BLOCK_K - 1) // BLOCK_K) * BLOCK_K
+        split_start = split_id * chunk
+        split_end = tl.minimum(vlen, split_start + chunk)
+
+        if split_start < split_end:
+            q_tile = tl.load(
+                Q_ptr + b64 * sq_b + h_glob64[:, None] * sq_h + offs_d64[None, :] * sq_d,
+                mask=h_mask[:, None],
+                other=0.0,
+            )
+            k_base = K_ptr + b64 * sk_b + g64 * sk_g
+            v_base = V_ptr + b64 * sv_b + g64 * sv_g
+            if IS_FP8:
+                ks_base = KS_ptr + b64 * sks_b + g64 * sks_g
+                vs_base = VS_ptr + b64 * svs_b + g64 * svs_g
+
+            m_i = tl.full([BLOCK_H], -float("inf"), dtype=tl.float32)
+            l_i = tl.zeros([BLOCK_H], dtype=tl.float32)
+            acc = tl.zeros([BLOCK_H, D_HEAD], dtype=tl.float32)
+
+            for k0 in range(split_start, split_end, BLOCK_K):
+                k_offs = k0 + offs_k
+                k_valid = k_offs < split_end
+                k64 = k_offs.to(tl.int64)
+                if IS_FP8:
+                    k_raw = tl.load(
+                        k_base + k64[:, None] * sk_t + offs_d64[None, :] * sk_d,
+                        mask=k_valid[:, None],
+                    )
+                    k_tile = tl.where(k_valid[:, None], k_raw.to(tl.float32), 0.0).to(q_tile.dtype)
+                    k_s = tl.load(ks_base + k64 * sks_t, mask=k_valid, other=0.0).to(tl.float32)
+                    v_raw = tl.load(
+                        v_base + k64[:, None] * sv_t + offs_d64[None, :] * sv_d,
+                        mask=k_valid[:, None],
+                    )
+                    v_tile = tl.where(k_valid[:, None], v_raw.to(tl.float32), 0.0).to(q_tile.dtype)
+                    v_s = tl.load(vs_base + k64 * svs_t, mask=k_valid, other=0.0).to(tl.float32)
+                    qk = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32) * (k_s[None, :] * SCALE)
+                else:
+                    k_tile = tl.load(
+                        k_base + k64[:, None] * sk_t + offs_d64[None, :] * sk_d,
+                        mask=k_valid[:, None],
+                        other=0.0,
+                    )
+                    v_tile = tl.load(
+                        v_base + k64[:, None] * sv_t + offs_d64[None, :] * sv_d,
+                        mask=k_valid[:, None],
+                        other=0.0,
+                    )
+                    qk = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32) * SCALE
+
+                qk = tl.where(k_valid[None, :], qk, -float("inf"))
+                m_ij = tl.max(qk, axis=1)
+                m_new = tl.maximum(m_i, m_ij)
+                safe_m_i = tl.where(m_i > -1e30, m_i, 0.0)
+                safe_m_new = tl.where(m_new > -1e30, m_new, 0.0)
+                alpha = tl.where(m_i > -1e30, tl.exp(safe_m_i - safe_m_new), 0.0)
+                p = tl.where(k_valid[None, :], tl.exp(qk - safe_m_new[:, None]), 0.0)
+                l_i = l_i * alpha + tl.sum(p, axis=1)
+                if IS_FP8:
+                    pv = p * v_s[None, :]
+                    pv_max = tl.max(tl.abs(pv), axis=1)
+                    pv_scale = tl.where(pv_max > 0.0, pv_max, 1.0)
+                    pv_norm = (pv / pv_scale[:, None]).to(q_tile.dtype)
+                    acc = acc * alpha[:, None] + tl.dot(pv_norm, v_tile, out_dtype=tl.float32) * pv_scale[:, None]
+                else:
+                    acc = acc * alpha[:, None] + tl.dot(p.to(v_tile.dtype), v_tile, out_dtype=tl.float32)
+                m_i = m_new
+
+            has_val = l_i > 0.0
+            inv_l = tl.where(has_val, 1.0 / tl.where(has_val, l_i, 1.0), 0.0)
+            part_o = acc * inv_l[:, None]
+            part_lse = tl.where(has_val, m_i + tl.log(tl.where(has_val, l_i, 1.0)), -float("inf"))
+            if SINGLE_SPLIT:
+                tl.store(
+                    PO_ptr + b64 * spo_b + h_glob64[:, None] * spo_h + offs_d64[None, :] * spo_d,
+                    part_o.to(PO_ptr.dtype.element_ty),
+                    mask=h_mask[:, None],
+                )
+            else:
+                tl.store(
+                    PO_ptr + b64 * spo_b + h_glob64[:, None] * spo_h + s64 * spo_s + offs_d64[None, :] * spo_d,
+                    part_o,
+                    mask=h_mask[:, None],
+                )
+                tl.store(
+                    LSE_ptr + b64 * sl_b + h_glob64 * sl_h + s64 * sl_s,
+                    part_lse,
+                    mask=h_mask,
+                )
+        else:  # noqa: PLR5501 - keep Triton constexpr branch separate from runtime branch
+            if SINGLE_SPLIT:
+                tl.store(
+                    PO_ptr + b64 * spo_b + h_glob64[:, None] * spo_h + offs_d64[None, :] * spo_d,
+                    tl.zeros([BLOCK_H, D_HEAD], dtype=tl.float32).to(PO_ptr.dtype.element_ty),
+                    mask=h_mask[:, None],
+                )
+            else:
+                tl.store(
+                    LSE_ptr + b64 * sl_b + h_glob64 * sl_h + s64 * sl_s,
+                    tl.full([BLOCK_H], -float("inf"), dtype=tl.float32),
+                    mask=h_mask,
+                )
+
+    @triton.jit
+    def _triton_static_splitkv_combine_kernel(
+        PO_ptr,
+        LSE_ptr,
+        O_ptr,
+        spo_b,
+        spo_h,
+        spo_s,
+        spo_d,
+        sl_b,
+        sl_h,
+        sl_s,
+        so_b,
+        so_h,
+        so_d,
+        H,
+        NUM_SPLITS: tl.constexpr,
+        MAX_SPLITS: tl.constexpr,
+        D_HEAD: tl.constexpr,
+    ):
+        """Exact NaN-free LSE-weighted combine over Split-KV partial outputs."""
+        bh = tl.program_id(0)
+        b_idx = bh // H
+        h_idx = bh % H
+        b64 = b_idx.to(tl.int64)
+        h64 = h_idx.to(tl.int64)
+
+        offs_s = tl.arange(0, MAX_SPLITS)
+        s_mask = offs_s < NUM_SPLITS
+        offs_s64 = offs_s.to(tl.int64)
+        offs_d64 = tl.arange(0, D_HEAD).to(tl.int64)
+
+        lse = tl.load(
+            LSE_ptr + b64 * sl_b + h64 * sl_h + offs_s64 * sl_s,
+            mask=s_mask,
+            other=-float("inf"),
+        ).to(tl.float32)
+
+        valid_s = s_mask & (lse > -1e30)
+        lse_clean = tl.where(valid_s, lse, -float("inf"))
+        m_all = tl.max(lse_clean, axis=0)
+        has_any = m_all > -1e30
+        safe_m = tl.where(has_any, m_all, 0.0)
+        w = tl.where(valid_s, tl.exp(tl.where(valid_s, lse_clean - safe_m, 0.0)), 0.0)
+        denom = tl.sum(w, axis=0)
+        inv_denom = tl.where(denom > 0.0, 1.0 / tl.where(denom > 0.0, denom, 1.0), 0.0)
+        w_norm = w * inv_denom
+
+        part_o = tl.load(
+            PO_ptr + b64 * spo_b + h64 * spo_h + offs_s64[:, None] * spo_s + offs_d64[None, :] * spo_d,
+            mask=valid_s[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        out = tl.sum(w_norm[:, None] * part_o, axis=0).to(O_ptr.dtype.element_ty)
+        tl.store(O_ptr + b64 * so_b + h64 * so_h + offs_d64 * so_d, out)
+
+    @triton.jit
+    def _triton_static_sparse_kv_decode_kernel(
+        Q_ptr,
+        K_ptr,
+        V_ptr,
+        KS_ptr,
+        VS_ptr,
+        VLEN_ptr,
+        MEM_ptr,
+        O_ptr,
+        sq_b,
+        sq_h,
+        sq_d,
+        sk_b,
+        sk_g,
+        sk_t,
+        sk_d,
+        sv_b,
+        sv_g,
+        sv_t,
+        sv_d,
+        sks_b,
+        sks_g,
+        sks_t,
+        svs_b,
+        svs_g,
+        svs_t,
+        sm_b,
+        sm_g,
+        sm_m,
+        so_b,
+        so_h,
+        so_d,
+        G,
+        MAX_LEN,
+        WINDOW,
+        SINKS,
+        M_MAX,
+        SCALE,
+        HG: tl.constexpr,
+        H_TILES: tl.constexpr,
+        D_HEAD: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        IS_FP8: tl.constexpr,
+        HAS_MEM: tl.constexpr,
+    ):
+        """CUDA-Graph-safe exact D-LSA sparse T=1 decode (sinks + window + buckets, native or FP8)."""
+        bgh = tl.program_id(0)
+        h_tile = bgh % H_TILES
+        bg = bgh // H_TILES
+        b_idx = bg // G
+        g_idx = bg % G
+
+        b64 = b_idx.to(tl.int64)
+        g64 = g_idx.to(tl.int64)
+
+        h_start = h_tile * BLOCK_H
+        offs_h = h_start + tl.arange(0, BLOCK_H)
+        h_mask = offs_h < HG
+        h_glob64 = (g_idx * HG + offs_h).to(tl.int64)
+        offs_d64 = tl.arange(0, D_HEAD).to(tl.int64)
+        offs_k = tl.arange(0, BLOCK_K)
+
+        q_tile = tl.load(
+            Q_ptr + b64 * sq_b + h_glob64[:, None] * sq_h + offs_d64[None, :] * sq_d,
+            mask=h_mask[:, None],
+            other=0.0,
+        )
+        k_base = K_ptr + b64 * sk_b + g64 * sk_g
+        v_base = V_ptr + b64 * sv_b + g64 * sv_g
+        if IS_FP8:
+            ks_base = KS_ptr + b64 * sks_b + g64 * sks_g
+            vs_base = VS_ptr + b64 * svs_b + g64 * svs_g
+
+        vlen = tl.load(VLEN_ptr).to(tl.int32)
+        vlen = tl.minimum(tl.maximum(vlen, 0), MAX_LEN)
+        win_start = tl.maximum(0, vlen - WINDOW)
+        sink_end = tl.minimum(SINKS, win_start)
+
+        m_i = tl.full([BLOCK_H], -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros([BLOCK_H], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_H, D_HEAD], dtype=tl.float32)
+
+        # Phase 1: Sinks [0 .. sink_end) — zero iterations whenever vlen <= WINDOW or SINKS == 0
+        for k0 in range(0, sink_end, BLOCK_K):
+            k_offs = k0 + offs_k
+            k_valid = k_offs < sink_end
+            k64 = k_offs.to(tl.int64)
+            if IS_FP8:
+                k_raw = tl.load(
+                    k_base + k64[:, None] * sk_t + offs_d64[None, :] * sk_d,
+                    mask=k_valid[:, None],
+                )
+                k_tile = tl.where(k_valid[:, None], k_raw.to(tl.float32), 0.0).to(q_tile.dtype)
+                k_s = tl.load(ks_base + k64 * sks_t, mask=k_valid, other=0.0).to(tl.float32)
+                v_raw = tl.load(
+                    v_base + k64[:, None] * sv_t + offs_d64[None, :] * sv_d,
+                    mask=k_valid[:, None],
+                )
+                v_tile = tl.where(k_valid[:, None], v_raw.to(tl.float32), 0.0).to(q_tile.dtype)
+                v_s = tl.load(vs_base + k64 * svs_t, mask=k_valid, other=0.0).to(tl.float32)
+                qk = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32) * (k_s[None, :] * SCALE)
+            else:
+                k_tile = tl.load(
+                    k_base + k64[:, None] * sk_t + offs_d64[None, :] * sk_d,
+                    mask=k_valid[:, None],
+                    other=0.0,
+                )
+                v_tile = tl.load(
+                    v_base + k64[:, None] * sv_t + offs_d64[None, :] * sv_d,
+                    mask=k_valid[:, None],
+                    other=0.0,
+                )
+                qk = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32) * SCALE
+
+            qk = tl.where(k_valid[None, :], qk, -float("inf"))
+            m_ij = tl.max(qk, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            safe_m_i = tl.where(m_i > -1e30, m_i, 0.0)
+            safe_m_new = tl.where(m_new > -1e30, m_new, 0.0)
+            alpha = tl.where(m_i > -1e30, tl.exp(safe_m_i - safe_m_new), 0.0)
+            p = tl.where(k_valid[None, :], tl.exp(qk - safe_m_new[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            if IS_FP8:
+                pv = p * v_s[None, :]
+                pv_max = tl.max(tl.abs(pv), axis=1)
+                pv_scale = tl.where(pv_max > 0.0, pv_max, 1.0)
+                pv_norm = (pv / pv_scale[:, None]).to(q_tile.dtype)
+                acc = acc * alpha[:, None] + tl.dot(pv_norm, v_tile, out_dtype=tl.float32) * pv_scale[:, None]
+            else:
+                acc = acc * alpha[:, None] + tl.dot(p.to(v_tile.dtype), v_tile, out_dtype=tl.float32)
+            m_i = m_new
+
+        # Phase 2: Local sliding window [win_start .. vlen) — exact dense [0 .. vlen) when vlen <= WINDOW
+        for k0 in range(win_start, vlen, BLOCK_K):
+            k_offs = k0 + offs_k
+            k_valid = k_offs < vlen
+            k64 = k_offs.to(tl.int64)
+            if IS_FP8:
+                k_raw = tl.load(
+                    k_base + k64[:, None] * sk_t + offs_d64[None, :] * sk_d,
+                    mask=k_valid[:, None],
+                )
+                k_tile = tl.where(k_valid[:, None], k_raw.to(tl.float32), 0.0).to(q_tile.dtype)
+                k_s = tl.load(ks_base + k64 * sks_t, mask=k_valid, other=0.0).to(tl.float32)
+                v_raw = tl.load(
+                    v_base + k64[:, None] * sv_t + offs_d64[None, :] * sv_d,
+                    mask=k_valid[:, None],
+                )
+                v_tile = tl.where(k_valid[:, None], v_raw.to(tl.float32), 0.0).to(q_tile.dtype)
+                v_s = tl.load(vs_base + k64 * svs_t, mask=k_valid, other=0.0).to(tl.float32)
+                qk = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32) * (k_s[None, :] * SCALE)
+            else:
+                k_tile = tl.load(
+                    k_base + k64[:, None] * sk_t + offs_d64[None, :] * sk_d,
+                    mask=k_valid[:, None],
+                    other=0.0,
+                )
+                v_tile = tl.load(
+                    v_base + k64[:, None] * sv_t + offs_d64[None, :] * sv_d,
+                    mask=k_valid[:, None],
+                    other=0.0,
+                )
+                qk = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32) * SCALE
+
+            qk = tl.where(k_valid[None, :], qk, -float("inf"))
+            m_ij = tl.max(qk, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            safe_m_i = tl.where(m_i > -1e30, m_i, 0.0)
+            safe_m_new = tl.where(m_new > -1e30, m_new, 0.0)
+            alpha = tl.where(m_i > -1e30, tl.exp(safe_m_i - safe_m_new), 0.0)
+            p = tl.where(k_valid[None, :], tl.exp(qk - safe_m_new[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            if IS_FP8:
+                pv = p * v_s[None, :]
+                pv_max = tl.max(tl.abs(pv), axis=1)
+                pv_scale = tl.where(pv_max > 0.0, pv_max, 1.0)
+                pv_norm = (pv / pv_scale[:, None]).to(q_tile.dtype)
+                acc = acc * alpha[:, None] + tl.dot(pv_norm, v_tile, out_dtype=tl.float32) * pv_scale[:, None]
+            else:
+                acc = acc * alpha[:, None] + tl.dot(p.to(v_tile.dtype), v_tile, out_dtype=tl.float32)
+            m_i = m_new
+
+        # Phase 3: Selected D-LSA bucket members strictly in [sink_end, win_start)
+        if HAS_MEM:  # noqa: SIM102 - keep Triton constexpr guard separate from runtime predicate
+            if win_start > sink_end:
+                mem_base = MEM_ptr + b64 * sm_b + g64 * sm_g
+                for j0 in range(0, M_MAX, BLOCK_K):
+                    j_offs = j0 + offs_k
+                    j_in = j_offs < M_MAX
+                    k_ids = tl.load(mem_base + j_offs.to(tl.int64) * sm_m, mask=j_in, other=-1).to(tl.int32)
+                    valid_b = j_in & (k_ids >= sink_end) & (k_ids < win_start) & (k_ids >= 0) & (k_ids < vlen)
+                    if tl.sum(valid_b.to(tl.int32), axis=0) > 0:
+                        k_safe = tl.where(valid_b, k_ids, 0).to(tl.int64)
+                        if IS_FP8:
+                            k_raw = tl.load(
+                                k_base + k_safe[:, None] * sk_t + offs_d64[None, :] * sk_d,
+                                mask=valid_b[:, None],
+                            )
+                            k_tile = tl.where(valid_b[:, None], k_raw.to(tl.float32), 0.0).to(q_tile.dtype)
+                            k_s = tl.load(ks_base + k_safe * sks_t, mask=valid_b, other=0.0).to(tl.float32)
+                            v_raw = tl.load(
+                                v_base + k_safe[:, None] * sv_t + offs_d64[None, :] * sv_d,
+                                mask=valid_b[:, None],
+                            )
+                            v_tile = tl.where(valid_b[:, None], v_raw.to(tl.float32), 0.0).to(q_tile.dtype)
+                            v_s = tl.load(vs_base + k_safe * svs_t, mask=valid_b, other=0.0).to(tl.float32)
+                            qk = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32) * (k_s[None, :] * SCALE)
+                        else:
+                            k_tile = tl.load(
+                                k_base + k_safe[:, None] * sk_t + offs_d64[None, :] * sk_d,
+                                mask=valid_b[:, None],
+                                other=0.0,
+                            )
+                            v_tile = tl.load(
+                                v_base + k_safe[:, None] * sv_t + offs_d64[None, :] * sv_d,
+                                mask=valid_b[:, None],
+                                other=0.0,
+                            )
+                            qk = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32) * SCALE
+
+                        qk = tl.where(valid_b[None, :], qk, -float("inf"))
+                        m_ij = tl.max(qk, axis=1)
+                        m_new = tl.maximum(m_i, m_ij)
+                        safe_m_i = tl.where(m_i > -1e30, m_i, 0.0)
+                        safe_m_new = tl.where(m_new > -1e30, m_new, 0.0)
+                        alpha = tl.where(m_i > -1e30, tl.exp(safe_m_i - safe_m_new), 0.0)
+                        p = tl.where(valid_b[None, :], tl.exp(qk - safe_m_new[:, None]), 0.0)
+                        l_i = l_i * alpha + tl.sum(p, axis=1)
+                        if IS_FP8:
+                            pv = p * v_s[None, :]
+                            pv_max = tl.max(tl.abs(pv), axis=1)
+                            pv_scale = tl.where(pv_max > 0.0, pv_max, 1.0)
+                            pv_norm = (pv / pv_scale[:, None]).to(q_tile.dtype)
+                            acc = (
+                                acc * alpha[:, None]
+                                + tl.dot(pv_norm, v_tile, out_dtype=tl.float32) * pv_scale[:, None]
+                            )
+                        else:
+                            acc = acc * alpha[:, None] + tl.dot(p.to(v_tile.dtype), v_tile, out_dtype=tl.float32)
+                        m_i = m_new
+
+        has_val = l_i > 0.0
+        inv_l = tl.where(has_val, 1.0 / tl.where(has_val, l_i, 1.0), 0.0)
+        o_tile = (acc * inv_l[:, None]).to(O_ptr.dtype.element_ty)
+        tl.store(
+            O_ptr + b64 * so_b + h_glob64[:, None] * so_h + offs_d64[None, :] * so_d,
+            o_tile,
+            mask=h_mask[:, None],
+        )
+
+
+def _index_copy_seq_inplace(buf: torch.Tensor, pos_1d: torch.Tensor, src: torch.Tensor) -> None:
+    """CUDA-Graph-safe in-place sequence-dim write supporting `float8_e4m3fn` on CPU and CUDA."""
+    if buf.dtype in _LSA_FP8_DTYPES:
+        buf.view(torch.uint8).index_copy_(2, pos_1d, src.view(torch.uint8))
+    else:
+        buf.index_copy_(2, pos_1d, src)
+
+
+def static_kv_write_inplace(
+    k_new: torch.Tensor,
+    v_new: torch.Tensor,
+    k_buf: torch.Tensor,
+    v_buf: torch.Tensor,
+    cache_pos: torch.Tensor,
+    *,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
+) -> None:
+    """Write a single decode token (`T=1`) IN-PLACE at GPU index `cache_pos[0]` into static KV buffers.
+
+    When `k_scale` and `v_scale` are provided, computes per-token-per-head `scale = max(amax / 448.0, 1e-8)`,
+    quantizes `(x / scale).clamp(-448.0, 448.0)` to `k_buf.dtype` (`float8_e4m3fn`), and stores both
+    quantized payloads and scales in-place. Zero `.item()`, zero host syncs, 100% CUDA-Graph capturable.
+    """
+    if (k_scale is None) != (v_scale is None):
+        raise ValueError("static_kv_write_inplace requires k_scale and v_scale to be both None or both set")
+    if k_new.ndim != 4 or v_new.ndim != 4 or k_buf.ndim != 4 or v_buf.ndim != 4:
+        raise ValueError(
+            f"static_kv_write_inplace expects 4D [B, G, T, D] tensors, got "
+            f"k_new={tuple(k_new.shape)}, v_new={tuple(v_new.shape)}, "
+            f"k_buf={tuple(k_buf.shape)}, v_buf={tuple(v_buf.shape)}"
+        )
+    b, g, t_new, d = k_new.shape
+    if t_new != 1 or v_new.shape != k_new.shape:
+        raise ValueError(
+            f"static_kv_write_inplace expects k_new/v_new shape [B, G, 1, D], got "
+            f"{tuple(k_new.shape)} and {tuple(v_new.shape)}"
+        )
+    max_len = int(k_buf.shape[2])
+    is_fp8 = k_scale is not None
+
+    can_triton = (
+        _TRITON_AVAILABLE
+        and k_new.is_cuda
+        and v_new.is_cuda
+        and k_buf.is_cuda
+        and v_buf.is_cuda
+        and cache_pos.is_cuda
+        and d > 0
+        and d <= 512
+        and (d & (d - 1)) == 0
+        and k_new.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and v_new.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and (
+            (
+                is_fp8
+                and k_scale is not None
+                and v_scale is not None
+                and k_scale.is_cuda
+                and v_scale.is_cuda
+                and _STATIC_FP8_E4M3_DTYPE is not None
+                and k_buf.dtype == _STATIC_FP8_E4M3_DTYPE
+                and v_buf.dtype == _STATIC_FP8_E4M3_DTYPE
+            )
+            or (
+                not is_fp8
+                and k_buf.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                and v_buf.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            )
+        )
+    )
+    if can_triton:
+        block_d = max(16, d)
+        num_warps = 2 if block_d <= 128 else 4
+        ks_ptr = k_scale if is_fp8 else k_buf
+        vs_ptr = v_scale if is_fp8 else v_buf
+        sks_b, sks_g, sks_t = (k_scale.stride(0), k_scale.stride(1), k_scale.stride(2)) if is_fp8 else (0, 0, 0)
+        svs_b, svs_g, svs_t = (v_scale.stride(0), v_scale.stride(1), v_scale.stride(2)) if is_fp8 else (0, 0, 0)
+        _triton_static_kv_write_kernel[(b * g,)](
+            k_new,
+            v_new,
+            k_buf,
+            v_buf,
+            ks_ptr,
+            vs_ptr,
+            cache_pos,
+            k_new.stride(0),
+            k_new.stride(1),
+            k_new.stride(3),
+            v_new.stride(0),
+            v_new.stride(1),
+            v_new.stride(3),
+            k_buf.stride(0),
+            k_buf.stride(1),
+            k_buf.stride(2),
+            k_buf.stride(3),
+            v_buf.stride(0),
+            v_buf.stride(1),
+            v_buf.stride(2),
+            v_buf.stride(3),
+            sks_b,
+            sks_g,
+            sks_t,
+            svs_b,
+            svs_g,
+            svs_t,
+            g,
+            max_len,
+            D=d,
+            BLOCK_D=block_d,
+            IS_FP8=is_fp8,
+            num_warps=num_warps,
+        )
+        return
+
+    # Pure-PyTorch CUDA-Graph-safe fallback (zero .item(), works on CPU/MPS/CUDA)
+    pos_1d = cache_pos.reshape(1).to(device=k_buf.device, dtype=torch.long)
+    kb = k_buf[:b]
+    vb = v_buf[:b]
+    if is_fp8:
+        assert k_scale is not None and v_scale is not None
+        kf = k_new.float()
+        vf = v_new.float()
+        k_sc = (kf.abs().amax(dim=-1, keepdim=True) / _STATIC_FP8_E4M3_MAX).clamp_min(_STATIC_FP8_SCALE_MIN)
+        v_sc = (vf.abs().amax(dim=-1, keepdim=True) / _STATIC_FP8_E4M3_MAX).clamp_min(_STATIC_FP8_SCALE_MIN)
+        k_q = (kf / k_sc).clamp(-_STATIC_FP8_E4M3_MAX, _STATIC_FP8_E4M3_MAX).to(kb.dtype)
+        v_q = (vf / v_sc).clamp(-_STATIC_FP8_E4M3_MAX, _STATIC_FP8_E4M3_MAX).to(vb.dtype)
+        _index_copy_seq_inplace(kb, pos_1d, k_q)
+        _index_copy_seq_inplace(vb, pos_1d, v_q)
+        k_scale[:b].index_copy_(2, pos_1d, k_sc.to(k_scale.dtype))
+        v_scale[:b].index_copy_(2, pos_1d, v_sc.to(v_scale.dtype))
+    else:
+        k_src = k_new if k_new.dtype == kb.dtype else k_new.to(kb.dtype)
+        v_src = v_new if v_new.dtype == vb.dtype else v_new.to(vb.dtype)
+        _index_copy_seq_inplace(kb, pos_1d, k_src)
+        _index_copy_seq_inplace(vb, pos_1d, v_src)
+
+
+def _choose_static_decode_num_splits(b: int, g: int, max_len: int, block_k: int) -> int:
+    """Statically choose Split-KV partition count in `[1, 32]` from `(B, G, max_len)` with zero syncs."""
+    if max_len <= block_k:
+        return 1
+    max_useful = max(1, (max_len + block_k - 1) // block_k)
+    bg = max(1, b * g)
+    target = max(1, min(32, (64 + bg - 1) // bg))
+    if bg <= 16 and max_len >= 4 * block_k:
+        target = max(target, min(32, max(4, (128 + bg - 1) // bg)))
+    return min(32, max_useful, target)
+
+
+def _pytorch_static_kv_decode_attention(
+    query: torch.Tensor,
+    k_buf: torch.Tensor,
+    v_buf: torch.Tensor,
+    valid_len: torch.Tensor,
+    *,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
+    scaling: float,
+    mem_idx: torch.Tensor | None = None,
+    window: int | None = None,
+    sinks: int = 0,
+) -> torch.Tensor:
+    """Exact float32-softmax pure-PyTorch reference/fallback for static-KV T=1 decode (zero host syncs)."""
+    b, h, tq, dh = query.shape
+    if tq != 1:
+        raise ValueError(f"static_kv_decode_attention expects query Tq == 1, got {tq}")
+    g = int(k_buf.shape[1])
+    max_len = int(k_buf.shape[2])
+    if h % g != 0:
+        raise ValueError(f"query heads H={h} must be divisible by KV heads G={g}")
+    hg = h // g
+    dev = query.device
+    if max_len == 0:
+        return torch.zeros((b, 1, h, dh), device=dev, dtype=query.dtype)
+
+    vlen = valid_len.reshape(()).to(device=dev, dtype=torch.long).clamp(min=0, max=max_len)
+    t_ar = torch.arange(max_len, device=dev, dtype=torch.long)
+
+    if mem_idx is not None and window is not None:
+        w_eff = max(0, int(window))
+        ns_eff = max(0, int(sinks))
+        win_start = (vlen - w_eff).clamp_min(0)
+        sink_end = win_start.clamp_max(ns_eff)
+        allow_1d = (t_ar < sink_end) | ((t_ar >= win_start) & (t_ar < vlen))
+        allow = allow_1d.view(1, 1, max_len).expand(b, g, max_len)
+        if mem_idx.shape[-1] > 0:
+            m_l = mem_idx[:b].to(device=dev, dtype=torch.long)
+            m_valid = (m_l >= sink_end) & (m_l < win_start) & (m_l >= 0) & (m_l < vlen)
+            m_safe = torch.where(m_valid, m_l, torch.zeros_like(m_l))
+            # Use scatter_add_ so duplicate invalid mappings to index 0 can never race against a valid 0
+            allow_cnt = allow.to(torch.int32).clone()
+            allow_cnt.scatter_add_(-1, m_safe, m_valid.to(torch.int32))
+            allow = allow_cnt > 0
+    else:
+        allow = (t_ar < vlen).view(1, 1, max_len).expand(b, g, max_len)
+
+    # Sanitize K/V (and scales) with torch.where BEFORE matmul so poisoned NaN/Inf beyond valid_len never leaks!
+    allow_4d = allow.unsqueeze(-1)
+    if k_scale is not None:
+        assert v_scale is not None
+        kf = torch.where(allow_4d, k_buf[:b].float(), 0.0) * torch.where(allow_4d, k_scale[:b].float(), 0.0)
+        vf = torch.where(allow_4d, v_buf[:b].float(), 0.0) * torch.where(allow_4d, v_scale[:b].float(), 0.0)
+    else:
+        kf = torch.where(allow_4d, k_buf[:b].float(), 0.0)
+        vf = torch.where(allow_4d, v_buf[:b].float(), 0.0)
+
+    qg = query.view(b, g, hg, dh).float()
+    scores = torch.einsum("bghd,bgtd->bght", qg, kf) * float(scaling)
+    allow_scores = allow.unsqueeze(2)
+    has_any = allow_scores.any(dim=-1, keepdim=True)
+    neg_inf_fill = torch.where(has_any, scores.new_tensor(float("-inf")), scores.new_tensor(0.0))
+    scores_masked = torch.where(allow_scores, scores, neg_inf_fill)
+    attn = torch.softmax(scores_masked, dim=-1)
+    attn = torch.where(has_any & allow_scores, attn, 0.0)
+    out = torch.einsum("bght,bgtd->bghd", attn, vf)
+    return out.reshape(b, 1, h, dh).to(query.dtype)
+
+
+def static_kv_decode_attention(
+    query: torch.Tensor,
+    k_buf: torch.Tensor,
+    v_buf: torch.Tensor,
+    valid_len: torch.Tensor,
+    *,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
+    scaling: float | None = None,
+    mem_idx: torch.Tensor | None = None,
+    window: int | None = None,
+    sinks: int = 0,
+) -> torch.Tensor:
+    """CUDA-Graph-safe T=1 decode attention over fixed-capacity static KV buffers (native or FP8).
+
+    Supports:
+      - Path A (CUDA Triton): Dense Split-KV with in-register FP8 dequantization + LSE-merge combine.
+      - Path B (CUDA Triton): Exact D-LSA Sparse (sinks + window + `mem_idx`) with in-register FP8 dequantization.
+      - Path C (Pure PyTorch): Exact float32 fallback on CPU/MPS/CUDA for arbitrary dims/dtypes.
+    Returns `[B, 1, H, D]` matching `query.dtype` (same layout as `lsa_attention`).
+    """
+    if (k_scale is None) != (v_scale is None):
+        raise ValueError("static_kv_decode_attention requires k_scale and v_scale to be both None or both set")
+    if query.ndim != 4 or query.shape[2] != 1:
+        raise ValueError(f"static_kv_decode_attention expects query [B, H, 1, D], got {tuple(query.shape)}")
+    b, h, _tq, dh = query.shape
+    g = int(k_buf.shape[1])
+    max_len = int(k_buf.shape[2])
+    if h % g != 0:
+        raise ValueError(f"query heads H={h} must be divisible by KV heads G={g}")
+    hg = h // g
+    sc = dh ** -0.5 if scaling is None else float(scaling)
+    is_fp8 = k_scale is not None
+    is_sparse = mem_idx is not None and window is not None
+
+    can_triton_base = (
+        _TRITON_AVAILABLE
+        and query.is_cuda
+        and k_buf.is_cuda
+        and v_buf.is_cuda
+        and valid_len.is_cuda
+        and max_len > 0
+        and query.dtype in (torch.bfloat16, torch.float16)
+        and dh in (32, 64, 128, 256)
+        and 1 <= hg <= 32
+        and (
+            (
+                is_fp8
+                and k_scale is not None
+                and v_scale is not None
+                and k_scale.is_cuda
+                and v_scale.is_cuda
+                and _STATIC_FP8_E4M3_DTYPE is not None
+                and k_buf.dtype == _STATIC_FP8_E4M3_DTYPE
+                and v_buf.dtype == _STATIC_FP8_E4M3_DTYPE
+            )
+            or (not is_fp8 and k_buf.dtype == query.dtype and v_buf.dtype == query.dtype)
+        )
+    )
+
+    if can_triton_base and not is_sparse:
+        block_h = 16
+        h_tiles = (hg + block_h - 1) // block_h
+        block_k = 32 if dh >= 256 else 64
+        num_splits = _choose_static_decode_num_splits(b, g, max_len, block_k)
+        out = torch.empty((b, 1, h, dh), device=query.device, dtype=query.dtype)
+        ks_ptr = k_scale if is_fp8 else k_buf
+        vs_ptr = v_scale if is_fp8 else v_buf
+        sks_b, sks_g, sks_t = (k_scale.stride(0), k_scale.stride(1), k_scale.stride(2)) if is_fp8 else (0, 0, 0)
+        svs_b, svs_g, svs_t = (v_scale.stride(0), v_scale.stride(1), v_scale.stride(2)) if is_fp8 else (0, 0, 0)
+
+        if num_splits == 1:
+            _triton_static_splitkv_decode_kernel[(1, b * g * h_tiles)](
+                query,
+                k_buf,
+                v_buf,
+                ks_ptr,
+                vs_ptr,
+                valid_len,
+                out,
+                valid_len,
+                query.stride(0),
+                query.stride(1),
+                query.stride(3),
+                k_buf.stride(0),
+                k_buf.stride(1),
+                k_buf.stride(2),
+                k_buf.stride(3),
+                v_buf.stride(0),
+                v_buf.stride(1),
+                v_buf.stride(2),
+                v_buf.stride(3),
+                sks_b,
+                sks_g,
+                sks_t,
+                svs_b,
+                svs_g,
+                svs_t,
+                out.stride(0),
+                out.stride(2),
+                0,
+                out.stride(3),
+                0,
+                0,
+                0,
+                g,
+                max_len,
+                sc,
+                HG=hg,
+                H_TILES=h_tiles,
+                D_HEAD=dh,
+                BLOCK_H=block_h,
+                BLOCK_K=block_k,
+                NUM_SPLITS=1,
+                IS_FP8=is_fp8,
+                SINGLE_SPLIT=True,
+                num_warps=4,
+                num_stages=2,
+            )
+            return out
+
+        part_o = torch.empty((b, h, num_splits, dh), device=query.device, dtype=torch.float32)
+        part_lse = torch.empty((b, h, num_splits), device=query.device, dtype=torch.float32)
+        _triton_static_splitkv_decode_kernel[(num_splits, b * g * h_tiles)](
+            query,
+            k_buf,
+            v_buf,
+            ks_ptr,
+            vs_ptr,
+            valid_len,
+            part_o,
+            part_lse,
+            query.stride(0),
+            query.stride(1),
+            query.stride(3),
+            k_buf.stride(0),
+            k_buf.stride(1),
+            k_buf.stride(2),
+            k_buf.stride(3),
+            v_buf.stride(0),
+            v_buf.stride(1),
+            v_buf.stride(2),
+            v_buf.stride(3),
+            sks_b,
+            sks_g,
+            sks_t,
+            svs_b,
+            svs_g,
+            svs_t,
+            part_o.stride(0),
+            part_o.stride(1),
+            part_o.stride(2),
+            part_o.stride(3),
+            part_lse.stride(0),
+            part_lse.stride(1),
+            part_lse.stride(2),
+            g,
+            max_len,
+            sc,
+            HG=hg,
+            H_TILES=h_tiles,
+            D_HEAD=dh,
+            BLOCK_H=block_h,
+            BLOCK_K=block_k,
+            NUM_SPLITS=num_splits,
+            IS_FP8=is_fp8,
+            SINGLE_SPLIT=False,
+            num_warps=4,
+            num_stages=2,
+        )
+        max_splits = max(2, triton.next_power_of_2(num_splits))
+        _triton_static_splitkv_combine_kernel[(b * h,)](
+            part_o,
+            part_lse,
+            out,
+            part_o.stride(0),
+            part_o.stride(1),
+            part_o.stride(2),
+            part_o.stride(3),
+            part_lse.stride(0),
+            part_lse.stride(1),
+            part_lse.stride(2),
+            out.stride(0),
+            out.stride(2),
+            out.stride(3),
+            h,
+            NUM_SPLITS=num_splits,
+            MAX_SPLITS=max_splits,
+            D_HEAD=dh,
+            num_warps=4,
+        )
+        return out
+
+    if can_triton_base and is_sparse and mem_idx is not None and mem_idx.is_cuda:
+        block_h = 16
+        h_tiles = (hg + block_h - 1) // block_h
+        block_k = 32 if dh >= 256 else 64
+        out = torch.empty((b, 1, h, dh), device=query.device, dtype=query.dtype)
+        ks_ptr = k_scale if is_fp8 else k_buf
+        vs_ptr = v_scale if is_fp8 else v_buf
+        sks_b, sks_g, sks_t = (k_scale.stride(0), k_scale.stride(1), k_scale.stride(2)) if is_fp8 else (0, 0, 0)
+        svs_b, svs_g, svs_t = (v_scale.stride(0), v_scale.stride(1), v_scale.stride(2)) if is_fp8 else (0, 0, 0)
+        m_max = int(mem_idx.shape[-1])
+        has_mem = m_max > 0
+        mem_ptr = mem_idx if has_mem else valid_len
+        sm_b, sm_g, sm_m = (mem_idx.stride(0), mem_idx.stride(1), mem_idx.stride(2)) if has_mem else (0, 0, 0)
+        _triton_static_sparse_kv_decode_kernel[(b * g * h_tiles,)](
+            query,
+            k_buf,
+            v_buf,
+            ks_ptr,
+            vs_ptr,
+            valid_len,
+            mem_ptr,
+            out,
+            query.stride(0),
+            query.stride(1),
+            query.stride(3),
+            k_buf.stride(0),
+            k_buf.stride(1),
+            k_buf.stride(2),
+            k_buf.stride(3),
+            v_buf.stride(0),
+            v_buf.stride(1),
+            v_buf.stride(2),
+            v_buf.stride(3),
+            sks_b,
+            sks_g,
+            sks_t,
+            svs_b,
+            svs_g,
+            svs_t,
+            sm_b,
+            sm_g,
+            sm_m,
+            out.stride(0),
+            out.stride(2),
+            out.stride(3),
+            g,
+            max_len,
+            max(0, int(window)),
+            max(0, int(sinks)),
+            m_max,
+            sc,
+            HG=hg,
+            H_TILES=h_tiles,
+            D_HEAD=dh,
+            BLOCK_H=block_h,
+            BLOCK_K=block_k,
+            IS_FP8=is_fp8,
+            HAS_MEM=has_mem,
+            num_warps=4,
+            num_stages=2,
+        )
+        return out
+
+    return _pytorch_static_kv_decode_attention(
+        query,
+        k_buf,
+        v_buf,
+        valid_len,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        scaling=sc,
+        mem_idx=mem_idx,
+        window=window,
+        sinks=sinks,
+    )
+
+
+class StaticLSABucketBuffer:
+    """Fixed-capacity pre-allocated per-layer D-LSA bucket buffer for CUDA-Graph-safe `T=1` decode.
+
+    All GPU tensor addresses stay fixed across `reset()` and incremental `sync_from_static_kv()`
+    updates, and `select_mem_idx_graph_safe()` performs 100% static-shape, zero-sync bucket selection
+    matching `LSAIndexer.build()` + `LSAIndexer.slot_scores()` exactly.
+    """
+
+    def __init__(
+        self,
+        indexer: LSAIndexer,
+        batch_size: int,
+        max_cache_len: int,
+        device: torch.device | str | None = None,
+    ) -> None:
+        cfg = indexer.cfg
+        dev = torch.device(indexer.wk.device if device is None else device)
+        self.batch_size: int = int(batch_size)
+        self.num_kv_heads: int = int(indexer.g)
+        self.max_cache_len: int = int(max_cache_len)
+        self.block_size: int = int(cfg.block_size)
+        self.spb: int = int(cfg.slots_per_block())
+        self.m_max: int = int((cfg.max_bucket_keys // cfg.pool) * cfg.pool)
+        self.max_blocks: int = max(1, self.max_cache_len // self.block_size)
+        self.max_slots: int = self.max_blocks * self.spb
+        self.index_dim: int = int(cfg.index_dim)
+
+        self.centroids: torch.Tensor = torch.zeros(
+            (self.batch_size, self.num_kv_heads, self.max_slots, self.index_dim),
+            device=dev,
+            dtype=torch.float32,
+        )
+        self.active: torch.Tensor = torch.zeros(
+            (self.batch_size, self.num_kv_heads, self.max_slots),
+            device=dev,
+            dtype=torch.bool,
+        )
+        self.members: torch.Tensor = torch.full(
+            (self.batch_size, self.num_kv_heads, self.max_slots, self.m_max),
+            -1,
+            device=dev,
+            dtype=torch.int32,
+        )
+        self.slot_end: torch.Tensor = torch.full(
+            (self.max_slots,),
+            self.max_cache_len + 1,
+            device=dev,
+            dtype=torch.int32,
+        )
+        self.n_active_blocks: torch.Tensor = torch.zeros((1,), device=dev, dtype=torch.int32)
+        self.synced_blocks: int = 0
+
+        # Pre-allocated static helper tensors to avoid allocations inside CUDA-Graph capture
+        self._ar_slots: torch.Tensor = torch.arange(self.max_slots, device=dev, dtype=torch.int32)
+        self._ar_blocks: torch.Tensor = torch.arange(self.max_blocks, device=dev, dtype=torch.int32)
+        self._neg_one_i32: torch.Tensor = torch.tensor(-1, device=dev, dtype=torch.int32)
+
+    @classmethod
+    def from_indexer(
+        cls,
+        indexer: LSAIndexer,
+        batch_size: int,
+        max_cache_len: int,
+        device: torch.device | str | None = None,
+    ) -> StaticLSABucketBuffer:
+        return cls(indexer, batch_size, max_cache_len, device=device)
+
+    def memory_bytes(self) -> int:
+        tensors = (self.centroids, self.active, self.members, self.slot_end, self.n_active_blocks)
+        return sum(int(t.numel() * t.element_size()) for t in tensors)
+
+    def reset(self) -> None:
+        """Reset all buffer contents IN-PLACE (preserving tensor GPU addresses for CUDA Graphs)."""
+        self.centroids.zero_()
+        self.active.zero_()
+        self.members.fill_(-1)
+        self.slot_end.fill_(self.max_cache_len + 1)
+        self.n_active_blocks.zero_()
+        self.synced_blocks = 0
+
+    @torch.no_grad()
+    def sync_from_static_kv(
+        self,
+        indexer: LSAIndexer,
+        k_buf: torch.Tensor,
+        k_scale: torch.Tensor | None,
+        seq_len_py: int,
+    ) -> None:
+        """Incrementally cluster & write ONLY newly completed blocks `[synced_blocks .. nb)` IN-PLACE."""
+        cfg = indexer.cfg
+        bs = self.block_size
+        nb = min(int(seq_len_py) // bs, self.max_blocks)
+        if nb <= self.synced_blocks or nb <= 0:
+            return
+
+        start_blk = self.synced_blocks
+        nb_new = nb - start_blk
+        lo_t = start_blk * bs
+        hi_t = nb * bs
+        b = self.batch_size
+        g = self.num_kv_heads
+        pool = cfg.pool
+        n_units = bs // pool
+        spb = self.spb
+        dev = self.centroids.device
+
+        k_slice = k_buf[:b, :g, lo_t:hi_t, :]
+        if k_scale is not None:
+            s_slice = k_scale[:b, :g, lo_t:hi_t, :]
+            k_slice = k_slice.float() * s_slice.float()
+
+        # Match LSAIndexer.build() + LSAIndexer._assemble() identically on the new blocks
+        z_flat = indexer.key_latent(k_slice)
+        znew = z_flat.view(b, g, nb_new, bs, -1)
+        _lab_new, slab_new, scnt_new, umem_new = indexer._cluster_blocks(znew)
+        zn = znew.view(b, g, nb_new, n_units, pool, -1).sum(4)
+        cent_new = indexer._centroids(zn, slab_new, scnt_new, spb)
+
+        s_lo = start_blk * spb
+        s_hi = nb * spb
+        s_new = nb_new * spb
+        blk = torch.arange(start_blk, nb, device=dev, dtype=torch.int64)
+        umem_dev = umem_new.to(device=dev, dtype=torch.int64)
+        upos = blk.view(1, 1, nb_new, 1, 1) * bs + umem_dev * pool
+        keys = upos.unsqueeze(-1) + torch.arange(pool, device=dev, dtype=torch.int64)
+        keys = torch.where(umem_dev.unsqueeze(-1) >= 0, keys, torch.full_like(keys, -1))
+        members_new = keys.reshape(b, g, s_new, self.m_max).to(torch.int32)
+        active_new = (scnt_new > 0).reshape(b, g, s_new).to(dev)
+        slot_end_new = ((torch.arange(s_lo, s_hi, device=dev, dtype=torch.int32) // spb) + 1) * bs
+
+        self.centroids[:, :, s_lo:s_hi, :].copy_(
+            cent_new.reshape(b, g, s_new, self.index_dim).to(device=dev, dtype=self.centroids.dtype)
+        )
+        self.active[:, :, s_lo:s_hi].copy_(active_new)
+        self.members[:, :, s_lo:s_hi, :].copy_(members_new)
+        self.slot_end[s_lo:s_hi].copy_(slot_end_new)
+        self.n_active_blocks.fill_(nb)
+        self.synced_blocks = nb
+
+    def _tree_mask_static(
+        self,
+        qz: torch.Tensor,
+        qpos_i32: torch.Tensor,
+        cfg: LSAConfig,
+    ) -> torch.Tensor:
+        """CUDA-Graph-safe static-shape two-level causal super-node beam mask (`[B, G, max_slots]`)."""
+        b, g = int(qz.shape[0]), int(qz.shape[1])
+        dev = qz.device
+        tg = int(cfg.tree_group)
+        max_ng = -(-self.max_blocks // tg)
+        if max_ng <= cfg.tree_beam:
+            return torch.ones((b, g, self.max_slots), dtype=torch.bool, device=dev)
+
+        cent_blk = (
+            self.centroids[:b].view(b, g, self.max_blocks, self.spb, self.index_dim)
+            * self.active[:b].view(b, g, self.max_blocks, self.spb, 1).to(self.centroids.dtype)
+        )
+        bsum = cent_blk.sum(3)
+        blk_ok = self._ar_blocks < self.n_active_blocks.reshape(())
+        bsum = bsum * blk_ok.view(1, 1, self.max_blocks, 1).to(bsum.dtype)
+        pad = max_ng * tg - self.max_blocks
+        if pad:
+            bsum = F.pad(bsum, (0, 0, 0, pad))
+        cs = bsum.view(b, g, max_ng, tg, self.index_dim).cumsum(3)
+        full = F.normalize(cs[:, :, :, -1], dim=-1)
+
+        fb = torch.div(qpos_i32, self.block_size, rounding_mode="floor")
+        jq = torch.div(fb, tg, rounding_mode="floor")
+        rem = fb - jq * tg
+        ss = torch.matmul(qz, full.to(qz.dtype).transpose(-1, -2)).squeeze(2)
+
+        jq_clamped = jq.clamp(min=0, max=max_ng - 1).to(torch.long)
+        rem_clamped = (rem - 1).clamp(min=0, max=tg - 1).to(torch.long)
+        jq_idx = jq_clamped.view(1, 1, 1, 1, 1).expand(b, g, 1, tg, self.index_dim)
+        cs_jq = cs.gather(2, jq_idx)
+        rem_idx = rem_clamped.view(1, 1, 1, 1, 1).expand(b, g, 1, 1, self.index_dim)
+        part = F.normalize(cs_jq.gather(3, rem_idx).squeeze(3).squeeze(2), dim=-1)
+        sp = (qz.squeeze(2) * part.to(qz.dtype)).sum(-1)
+
+        jn = torch.arange(max_ng, device=dev, dtype=torch.int32)
+        is_part = jn == jq
+        ss = torch.where(is_part[None, None, :], sp.unsqueeze(-1), ss)
+        valid_sup = (jn < jq) | (is_part & (rem > 0))
+        ss = ss.masked_fill(~valid_sup[None, None, :], float("-inf"))
+        top_s = ss.topk(min(cfg.tree_beam, max_ng), dim=-1)
+        keep_sup = torch.zeros((b, g, max_ng), dtype=torch.bool, device=dev)
+        keep_sup.scatter_(-1, top_s.indices, torch.isfinite(top_s.values))
+        return keep_sup.repeat_interleave(tg * self.spb, dim=-1)[..., : self.max_slots]
+
+    @torch.no_grad()
+    def select_mem_idx_graph_safe(
+        self,
+        indexer: LSAIndexer,
+        query: torch.Tensor,
+        valid_len: torch.Tensor,
+        *,
+        cur_pass: int = 1,
+    ) -> torch.Tensor:
+        """Select `[B, G, k_sel * m_max]` int32 bucket member indices with ZERO host syncs / dynamic shapes."""
+        cfg = indexer.cfg
+        b = int(query.shape[0])
+        g = self.num_kv_heads
+        dev = self.centroids.device
+
+        qz = indexer.query_latent(query.detach(), pass_idx=cur_pass)
+        if qz.shape[1] != g:
+            raise ValueError(
+                f"StaticLSABucketBuffer.select_mem_idx_graph_safe requires shared KV-group selection "
+                f"(per_head_select=False), got qz heads={qz.shape[1]} vs G={g}"
+            )
+
+        vlen_i32 = valid_len.reshape(()).to(device=dev, dtype=torch.int32)
+        qpos_i32 = (vlen_i32 - 1).clamp_min(0)
+        frontier = torch.div(qpos_i32, self.block_size, rounding_mode="floor") * self.block_size
+        active_slots = self.n_active_blocks.reshape(()) * self.spb
+        has_sparse = vlen_i32 > cfg.resolved_window()
+
+        elig = (
+            self.active[:b]
+            & (self._ar_slots < active_slots)[None, None, :]
+            & (self.slot_end <= frontier)[None, None, :]
+            & has_sparse
+        )
+
+        cent = self.centroids[:b].to(qz.dtype)
+        scores = torch.matmul(qz, cent.transpose(-1, -2)).squeeze(2) / cfg.temperature
+        if cfg.search == "tree":
+            scores = scores.masked_fill(~self._tree_mask_static(qz, qpos_i32, cfg), float("-inf"))
+        scores = scores.masked_fill(~elig, float("-inf"))
+
+        k_sel = min(cfg.num_select, self.max_slots)
+        top_vals, top_idx = scores.topk(k_sel, dim=-1)
+        finite = torch.isfinite(top_vals)
+        gather_idx = top_idx.unsqueeze(-1).expand(b, g, k_sel, self.m_max)
+        gathered = self.members[:b].gather(2, gather_idx)
+        mem_idx = torch.where(finite.unsqueeze(-1), gathered, self._neg_one_i32)
+        return mem_idx.reshape(b, g, k_sel * self.m_max)
+
+
+def _resolve_active_static_pkv(
+    module: nn.Module,
+    idx: LSAIndexer | None,
+    kwargs: dict[str, Any],
+) -> Any | None:
+    """Resolve unwrapped active `StaticQuantizedHybridCache` (if any) with zero host syncs."""
+    pkv_kw = extract_cache_from_kwargs(kwargs)
+    if pkv_kw is not None:
+        root_pkv, ok = _unwrap_pkv_for_cache(pkv_kw)
+        if ok and root_pkv is not None and bool(getattr(root_pkv, "is_static_hybrid_cache", False)):
+            return root_pkv
+        return None
+    if idx is not None:
+        # When an LSAIndexer is attached, idx._active_pkv is authoritative so LSAManager.clear_cache()
+        # immediately invalidates any previously recorded static cache without stale module fallback.
+        pkv_ref, _pkv_id, pkv_ok = idx._active_pkv
+        if pkv_ok and pkv_ref is not None:
+            root_pkv = pkv_ref()
+            if root_pkv is not None and bool(getattr(root_pkv, "is_static_hybrid_cache", False)):
+                return root_pkv
+        return None
+    mod_ref = getattr(module, "_active_pkv_ref", None)
+    if callable(mod_ref):
+        root_pkv = mod_ref()
+        if root_pkv is not None and bool(getattr(root_pkv, "is_static_hybrid_cache", False)):
+            return root_pkv
+    return None
+
+
+def _prepare_static_kv_fallthrough(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    target_dtype: torch.dtype,
+    bufs: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor],
+    attention_mask: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Safely dequantize FP8 scales and mask/slice poisoned tail when static-KV falls through to eager."""
+    k_buf, v_buf, k_scale, v_scale, valid_len_t = bufs
+    tk_k = int(key.shape[2])
+    tk_v = int(value.shape[2])
+    max_len_buf = int(k_buf.shape[2])
+    b_k = int(key.shape[0])
+
+    if attention_mask is None and tk_k == max_len_buf and tk_v == int(v_buf.shape[2]):
+        capturing = (
+            key.is_cuda
+            and hasattr(torch.cuda, "is_current_stream_capturing")
+            and bool(torch.cuda.is_current_stream_capturing())
+        )
+        if capturing:
+            raise RuntimeError(
+                "StaticQuantizedHybridCache fell through to eager lsa_attention() with unsliced "
+                "static KV buffers during CUDA Graph capture; attach StaticLSABucketBuffer for "
+                "sparse decode or run outside CUDA Graph capture."
+            )
+        vlen_py = max(0, min(int(valid_len_t.reshape(()).item()), tk_k))
+        key = key[:, :, :vlen_py, :]
+        value = value[:, :, :vlen_py, :]
+        if key.dtype in _LSA_FP8_DTYPES and k_scale is not None and int(k_scale.shape[2]) >= vlen_py:
+            ks = k_scale[:b_k, :, :vlen_py, :].to(device=key.device, dtype=torch.float32)
+            key = (key.float() * ks).to(target_dtype)
+        if value.dtype in _LSA_FP8_DTYPES and v_scale is not None and int(v_scale.shape[2]) >= vlen_py:
+            vs = v_scale[:b_k, :, :vlen_py, :].to(device=value.device, dtype=torch.float32)
+            value = (value.float() * vs).to(target_dtype)
+        return key, value
+
+    if tk_k == max_len_buf and tk_v == int(v_buf.shape[2]):
+        vlen_s = valid_len_t.reshape(()).to(device=key.device, dtype=torch.long).clamp(min=0, max=tk_k)
+        valid_pos = (torch.arange(tk_k, device=key.device, dtype=torch.long) < vlen_s).view(1, 1, tk_k, 1)
+        if key.dtype in _LSA_FP8_DTYPES and k_scale is not None and int(k_scale.shape[2]) == tk_k:
+            kf = torch.where(valid_pos, key.float(), 0.0)
+            ks = torch.where(valid_pos, k_scale[:b_k].to(device=key.device, dtype=torch.float32), 0.0)
+            key = (kf * ks).to(target_dtype)
+        else:
+            key = torch.where(valid_pos, key, 0.0)
+        if value.dtype in _LSA_FP8_DTYPES and v_scale is not None and int(v_scale.shape[2]) == tk_v:
+            vf = torch.where(valid_pos, value.float(), 0.0)
+            vs = torch.where(valid_pos, v_scale[:b_k].to(device=value.device, dtype=torch.float32), 0.0)
+            value = (vf * vs).to(target_dtype)
+        else:
+            value = torch.where(valid_pos, value, 0.0)
+        return key, value
+
+    if key.dtype in _LSA_FP8_DTYPES and k_scale is not None and int(k_scale.shape[2]) >= tk_k:
+        ks = k_scale[:b_k, :, :tk_k, :].to(device=key.device, dtype=torch.float32)
+        key = (key.float() * ks).to(target_dtype)
+    if value.dtype in _LSA_FP8_DTYPES and v_scale is not None and int(v_scale.shape[2]) >= tk_v:
+        vs = v_scale[:b_k, :, :tk_v, :].to(device=value.device, dtype=torch.float32)
+        value = (value.float() * vs).to(target_dtype)
+    return key, value
+
+
 def lsa_attention(
     module: nn.Module,
     query: torch.Tensor,
@@ -4969,9 +6363,75 @@ def lsa_attention(
 ) -> tuple[torch.Tensor, None]:
     """HF attention-interface function. `q [B,H,Tq,D]`, `k/v [B,G,Tk,D]` -> `([B,Tq,H,D], None)`."""
     idx: LSAIndexer | None = getattr(module, "lsa_indexer", None)
+    # Wave 3.3 static-KV resolution BEFORE _ensure_attn_kv_dtype: serves the zero-sync T=1 decode fast path
+    # AND safely dequantizes FP8 scales / masks poisoned tail on any guardrail fallthrough!
+    pkv_static = _resolve_active_static_pkv(module, idx, kwargs)
+    static_bufs: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor] | None = None
+    if pkv_static is not None:
+        get_bufs = getattr(pkv_static, "get_static_kv_buffers", None)
+        if callable(get_bufs):
+            layer_idx = int(getattr(module, "layer_idx", idx.layer_id if idx is not None else 0))
+            bufs = get_bufs(layer_idx)
+            if bufs is not None and len(bufs) == 5 and bufs[0] is not None and bufs[1] is not None:
+                static_bufs = bufs
+                if (
+                    query.shape[2] == 1
+                    and not torch.is_grad_enabled()
+                    and dropout == 0.0
+                    and (attention_mask is None or bool(getattr(pkv_static, "unpadded_decode", False)))
+                ):
+                    k_buf, v_buf, k_scale, v_scale, valid_len_t = bufs
+                    sc = query.shape[-1] ** -0.5 if scaling is None else float(scaling)
+                    if idx is not None and idx.cfg.mode == "sparse":
+                        get_lsa = getattr(pkv_static, "get_static_lsa_slot", None)
+                        lsa_slot = get_lsa(layer_idx) if callable(get_lsa) else None
+                        if lsa_slot is not None and not idx.cfg.per_head_select:
+                            cur_pass = idx._resolve_pass(module=module)
+                            mem_idx = lsa_slot.select_mem_idx_graph_safe(
+                                idx, query, valid_len_t, cur_pass=cur_pass
+                            )
+                            out = static_kv_decode_attention(
+                                query,
+                                k_buf,
+                                v_buf,
+                                valid_len_t,
+                                k_scale=k_scale,
+                                v_scale=v_scale,
+                                scaling=sc,
+                                mem_idx=mem_idx,
+                                window=idx.cfg.resolved_window(),
+                                sinks=idx.cfg.sinks,
+                            )
+                            return out, None
+                        max_len_py = int(getattr(pkv_static, "max_cache_len", 0))
+                        if 0 < max_len_py <= idx.cfg.resolved_window():
+                            out = static_kv_decode_attention(
+                                query,
+                                k_buf,
+                                v_buf,
+                                valid_len_t,
+                                k_scale=k_scale,
+                                v_scale=v_scale,
+                                scaling=sc,
+                            )
+                            return out, None
+                    elif idx is None or idx.cfg.mode in ("off", "dense", "distill"):
+                        out = static_kv_decode_attention(
+                            query,
+                            k_buf,
+                            v_buf,
+                            valid_len_t,
+                            k_scale=k_scale,
+                            v_scale=v_scale,
+                            scaling=sc,
+                        )
+                        return out, None
+
     dense = _DENSE_FN[0]
     if dense is None:
         raise RuntimeError("lsa_attention called before install_lsa() registered a dense fallback")
+    if static_bufs is not None:
+        key, value = _prepare_static_kv_fallthrough(key, value, query.dtype, static_bufs, attention_mask)
     key = _ensure_attn_kv_dtype(module, key, query.dtype, is_key=True)
     value = _ensure_attn_kv_dtype(module, value, query.dtype, is_key=False)
     if idx is None or idx.cfg.mode in ("off", "dense"):
@@ -5308,10 +6768,12 @@ class LSAManager:
         prev_impl: str,
         set_impl: Callable[[str], None],
         hooks: list[Any] | None = None,
+        hooked_modules: list[nn.Module] | None = None,
     ):
         self.model, self.cfg, self.indexers = model, cfg, indexers
         self._prev_impl, self._set_impl = prev_impl, set_impl
         self._hooks: list[Any] = list(hooks or [])
+        self._hooked_modules: list[nn.Module] = list(hooked_modules or [])
         self._step: int = 0
         self.last_recall: float = 0.0
         self.recall_ready: bool = bool(cfg.recall_threshold <= 0.0)
@@ -5421,6 +6883,12 @@ class LSAManager:
             ix._cache.clear()
             ix._active_pkv = (None, None, False)
             ix.last_selected_buckets.clear()
+            for attn in getattr(ix, "_owners", []):
+                if hasattr(attn, "_active_pkv_ref"):
+                    attn._active_pkv_ref = None
+        for attn in self._hooked_modules:
+            if hasattr(attn, "_active_pkv_ref"):
+                attn._active_pkv_ref = None
 
     def stats(self) -> dict[str, float]:
         out: dict[str, float] = {
@@ -5450,6 +6918,12 @@ class LSAManager:
             for attn in getattr(ix, "_owners", []):
                 if getattr(attn, "lsa_indexer", None) is ix:
                     del attn.lsa_indexer
+                if hasattr(attn, "_active_pkv_ref"):
+                    del attn._active_pkv_ref
+        for attn in self._hooked_modules:
+            if hasattr(attn, "_active_pkv_ref"):
+                del attn._active_pkv_ref
+        self._hooked_modules.clear()
         self._set_impl(self._prev_impl)
         log.info("D-LSA removed; attention implementation restored to %s", self._prev_impl)
 
@@ -5525,21 +6999,28 @@ def _resolve_dense_and_register(model: nn.Module, text_config: Any) -> tuple[str
     return prev, set_impl
 
 
-def _make_attn_pkv_pre_hook(ix: LSAIndexer) -> Callable[..., None]:
+def _make_attn_pkv_pre_hook(ix: LSAIndexer | None) -> Callable[..., None]:
     """Overwrite-only pre-hook recording the active `past_key_values` object id with zero host syncs."""
 
-    def _pre(_mod: nn.Module, args: tuple[Any, ...], kw: dict[str, Any]) -> None:
+    def _pre(mod: nn.Module, args: tuple[Any, ...], kw: dict[str, Any]) -> None:
         pkv = extract_cache_from_kwargs(kw)
         if pkv is None and len(args) >= 4:
             pkv = args[3]
         if pkv is None:
-            ix._active_pkv = (None, None, False)
+            if ix is not None:
+                ix._active_pkv = (None, None, False)
+            mod._active_pkv_ref = None
             return
         root_pkv, ok = _unwrap_pkv_for_cache(pkv)
         if ok and root_pkv is not None:
-            ix._active_pkv = (_weakref_or_none(root_pkv), id(root_pkv), True)
+            ref = _weakref_or_none(root_pkv)
+            if ix is not None:
+                ix._active_pkv = (ref, id(root_pkv), True)
+            mod._active_pkv_ref = ref
         else:
-            ix._active_pkv = (None, None, False)
+            if ix is not None:
+                ix._active_pkv = (None, None, False)
+            mod._active_pkv_ref = None
 
     return _pre
 
@@ -5574,6 +7055,7 @@ def install_lsa(model: nn.Module, cfg: LSAConfig | dict[str, Any]) -> LSAManager
     head_dim = getattr(tc, "head_dim", None) or tc.hidden_size // tc.num_attention_heads
     indexers: dict[int, LSAIndexer] = {}
     hooks: list[Any] = []
+    hooked_modules: list[nn.Module] = []
     ref = parts.text_model.embed_tokens.weight
     for i in layers:
         attn = attention_module(parts.layers[i], FULL)
@@ -5583,7 +7065,13 @@ def install_lsa(model: nn.Module, cfg: LSAConfig | dict[str, Any]) -> LSAManager
         object.__setattr__(ix, "_owners", [attn])
         object.__setattr__(ix, "_tm_ref", weakref.ref(parts.text_model))
         hooks.append(attn.register_forward_pre_hook(_make_attn_pkv_pre_hook(ix), with_kwargs=True))
+        hooked_modules.append(attn)
         indexers[i] = ix
+    for i in full:
+        if i not in indexers:
+            attn = attention_module(parts.layers[i], FULL)
+            hooks.append(attn.register_forward_pre_hook(_make_attn_pkv_pre_hook(None), with_kwargs=True))
+            hooked_modules.append(attn)
     set_impl(LSA_IMPL_NAME)
     log.info(
         "D-LSA installed on layers %s (mode=%s, index_dim=%d on %s dims, block=%d, pool=%d, buckets~%d keys, "
@@ -5602,4 +7090,4 @@ def install_lsa(model: nn.Module, cfg: LSAConfig | dict[str, Any]) -> LSAManager
         cfg.per_head_select,
         cfg.compact_active_slots,
     )
-    return LSAManager(model, cfg, indexers, prev, set_impl, hooks=hooks)
+    return LSAManager(model, cfg, indexers, prev, set_impl, hooks=hooks, hooked_modules=hooked_modules)

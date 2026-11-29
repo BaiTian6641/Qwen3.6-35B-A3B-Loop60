@@ -40,6 +40,19 @@ def _module_device(mod: nn.Module, default: torch.device) -> torch.device:
     return default
 
 
+_PIPELINE_ONLY_ENGRAM_KEYS: frozenset[str] = frozenset(
+    {
+        "wise_num_clusters",
+        "wise_max_iters",
+        "wise_seed",
+        "wise_target_recall",
+        "wise_min_threshold",
+        "wise_max_threshold",
+        "wise_replace_prototypes",
+    }
+)
+
+
 @dataclass
 class EngramMountConfig:
     """Configuration wrapper for mounting `AnchoredMoEEngramBank` via `install_engram()`."""
@@ -55,6 +68,8 @@ class EngramMountConfig:
         raw = dict(d or {})
         enabled = bool(raw.pop("enabled", False))
         use_conv_cache = bool(raw.pop("use_conv_cache", False))
+        for key in _PIPELINE_ONLY_ENGRAM_KEYS:
+            raw.pop(key, None)
         preset_val = raw.get("preset")
         preset = None if preset_val is None else str(preset_val)
         explicit = frozenset(k for k in raw if k != "preset")

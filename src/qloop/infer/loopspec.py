@@ -575,6 +575,7 @@ class LoopSpecEngine:
                 getattr(engine, "engram_bank", None)
                 or getattr(engine.backbone, "engram_bank", None)
                 or getattr(engine.text_model, "engram_bank", None)
+                or getattr(engine.text_model, "engram", None)
                 or getattr(engine.outer_model, "engram_bank", None)
             )
         )

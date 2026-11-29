@@ -828,3 +828,33 @@ def test_s5_fuse_a_engram_guard_g4_stage_config() -> None:
     assert sum(float(s["weight"]) for s in cfg.data.sources) == pytest.approx(1.0)
     assert math.isclose(sum(float(s["weight"]) for s in cfg.data.sources), 1.0, abs_tol=1e-9)
     assert list(cfg.eval_quick.depths) == [1, 2]
+
+    # Direct `EngramMountConfig.from_dict(cfg["engram"])` ignores pipeline-only `wise_*` metadata
+    # while still rejecting genuinely unknown typos.
+    direct_mcfg = EngramMountConfig.from_dict(cfg["engram"])
+    direct_mcfg.validate(num_layers=40, loop_spec=spec_64l, hidden_size=2048)
+    assert direct_mcfg.enabled is True
+    assert direct_mcfg.engram.anchor_layers == (2, 15, 19, 23, 27, 31, 35)
+    assert direct_mcfg.engram.scope_threshold == pytest.approx(0.55)
+    with pytest.raises(ValueError, match="unknown engram"):
+        EngramMountConfig.from_dict({**dict(cfg["engram"]), "unknown_typo_key": 123})
+    with pytest.raises(ValueError, match="unknown engram"):
+        EngramMountConfig.from_dict({**dict(cfg["engram"]), "wise_typo_key": 123})
+
+
+def test_memory_package_exports_engram_pipeline_symbols() -> None:
+    """`qloop.memory` cleanly exports Stage U5 Engram pipeline symbols without circular imports."""
+    import qloop.memory as qmem
+
+    expected = (
+        "EngramGuardPipeline",
+        "EngramGuardPipelineConfig",
+        "ContinualTaskSpec",
+        "ContinualTaskReport",
+        "ContinualSessionReport",
+        "GuardedGraduationStepResult",
+        "collect_anchor_hiddens",
+    )
+    for name in expected:
+        assert name in qmem.__all__
+        assert getattr(qmem, name) is not None

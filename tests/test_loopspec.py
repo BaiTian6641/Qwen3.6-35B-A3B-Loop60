@@ -759,3 +759,26 @@ def test_edge_cases_short_generation_string_prompt_and_three_passes() -> None:
     assert r_full["token_ids"] == r_full.token_ids
     assert r_full["generated_tokens"] == 14
 
+
+def test_loopspec_autodetects_text_model_engram_mount() -> None:
+    """LoopSpecEngine.__init__ auto-detects `text_model.engram` mounted by `install_engram()`."""
+    model, tok, loop, _ = _build_toy_loop_model(seed=707, num_passes=2, perturb_d2=False)
+    ecfg = EngramConfig(
+        d_model=32,
+        anchor_layers=(4,),
+        num_passes=2,
+        num_experts=4,
+        top_k=2,
+        moe_intermediate_size=16,
+        shared_intermediate_size=16,
+        tier1a_buckets=64,
+        tier1b_buckets=64,
+        tier1_dim=16,
+        coda_start=8,
+    )
+    bank = AnchoredMoEEngramBank(ecfg, loop_spec=loop.spec)
+    eng = OptimizedLoopInferenceEngine(model, tokenizer=tok, loop_controller=loop)
+    eng.text_model.engram = bank
+
+    spec_eng = LoopSpecEngine(eng)
+    assert spec_eng.engram_bank is bank

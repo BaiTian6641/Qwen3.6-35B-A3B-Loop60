@@ -782,11 +782,15 @@ def test_cuda_triton_fp8_nvfp4_swiglu_exact_parity(dtype: torch.dtype) -> None:
         tri_nv = _maybe_triton_dequant_nvfp4(packed.cuda(), ws.cuda(), gs.cuda(), dtype, 16, mode)
         assert tri_nv is not None
         ref_nv = dequantize_nvfp4_tensor(packed, ws, gs, dtype=dtype, group_size=16, global_scale_mode=mode).cuda()
-        assert float((tri_nv - ref_nv).abs().max().item()) == 0.0
+        if dtype == torch.bfloat16:
+            assert float((tri_nv - ref_nv).abs().max().item()) == 0.0
+        else:
+            # FP32 allows 1-ULP (~9.5e-7) rounding difference between hoisted `*(1/gs)` and `/gs`.
+            assert float((tri_nv - ref_nv).abs().max().item()) <= 1e-5
 
     # 3) Fused Triton SwiGLU backward
-    gu = torch.randn(128, 256, generator=g, dtype=dtype, device="cuda") * 2.0
-    gm = torch.randn(128, 128, generator=g, dtype=dtype, device="cuda")
+    gu = (torch.randn(128, 256, generator=g) * 2.0).to(device="cuda", dtype=dtype)
+    gm = torch.randn(128, 128, generator=g).to(device="cuda", dtype=dtype)
     tri_sw = _maybe_triton_swiglu_backward(gu, gm)
     assert tri_sw is not None
     g_ref, u_ref = gu.float().chunk(2, dim=-1)

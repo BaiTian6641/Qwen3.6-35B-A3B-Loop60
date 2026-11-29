@@ -68,6 +68,7 @@ class InferenceConfig:
     compile_mode: str = "default"
     mor_early_exit: bool = False
     mor_confidence_threshold: float = 0.95
+    collect_expert_stats: bool = False        # per-token routing stats (False = sync-free decode, sample once at end)
     temperature: float = 0.0
     top_k: int = 0
     top_p: float = 1.0
@@ -1469,15 +1470,17 @@ class OptimizedLoopInferenceEngine:
         if not by_phys:
             return default_k
 
-        layer_means: list[float] = []
+        layer_means: list[torch.Tensor] = []
         for idx_list in by_phys.values():
             base_n = idx_list[0].shape[0]
             aligned = [t for t in idx_list if t.shape[0] == base_n]
             cat = torch.cat(aligned, dim=-1)  # [N_tok, R_act * top_k]
             sorted_cat, _ = torch.sort(cat, dim=-1)
             uniq_per_tok = 1 + (sorted_cat[:, 1:] != sorted_cat[:, :-1]).sum(dim=-1).float()
-            layer_means.append(float(uniq_per_tok.mean().item()))
-        return sum(layer_means) / len(layer_means)
+            layer_means.append(uniq_per_tok.mean())
+        dev0 = layer_means[0].device
+        aligned_means = [m if m.device == dev0 else m.to(dev0) for m in layer_means]
+        return float(torch.stack(aligned_means).mean().item())
 
     # ------------------------------------------------------------------ chunked prefill & causal MoR decode
 
@@ -1659,6 +1662,7 @@ class OptimizedLoopInferenceEngine:
         prefill_chunk_size: int | None = None,
         seed: int | None = None,
         ignore_eos: bool = False,
+        collect_expert_stats: bool | None = None,
     ) -> GenerationResult:
         """Run chunked prefill + optimized autoregressive decode with live telemetry."""
         prev_depth = self.active_passes
@@ -1695,7 +1699,10 @@ class OptimizedLoopInferenceEngine:
             t_prefill_end = time.perf_counter()
             prefill_ms = (t_prefill_end - t0) * 1000.0
 
-            expert_counts: list[float] = [self._unique_experts_last_step()]
+            track_experts = bool(
+                self.cfg.collect_expert_stats if collect_expert_stats is None else collect_expert_stats
+            )
+            expert_counts: list[float] = [self._unique_experts_last_step()] if track_experts else []
             pass_counts: list[int] = []
             generated: list[int] = []
             finish_reason = "length"
@@ -1727,7 +1734,8 @@ class OptimizedLoopInferenceEngine:
                     del tm_out
 
                     pass_counts.append(exec_r)
-                    expert_counts.append(self._unique_experts_last_step())
+                    if track_experts:
+                        expert_counts.append(self._unique_experts_last_step())
 
                     nxt_tok = _sample_next_token(
                         logits_last,
@@ -1746,6 +1754,13 @@ class OptimizedLoopInferenceEngine:
             t_end = time.perf_counter()
             decode_ms = (t_end - t_prefill_end) * 1000.0
             total_ms = (t_end - t0) * 1000.0
+
+            # Sample routing stats once outside the timed decode loop when per-token collection is off
+            mean_unique_experts = (
+                (sum(expert_counts) / len(expert_counts))
+                if expert_counts
+                else self._unique_experts_last_step()
+            )
 
             kv_b, rec_b = _measure_any_cache_bytes(cache)
             mib = float(1024 * 1024)
@@ -1774,7 +1789,7 @@ class OptimizedLoopInferenceEngine:
                     sum(pass_counts) / len(pass_counts), 3
                 ) if pass_counts else float(self.active_passes),
                 effective_layers=self.effective_layers,
-                unique_experts_per_tok=round(sum(expert_counts) / len(expert_counts), 3),
+                unique_experts_per_tok=round(mean_unique_experts, 3),
                 prefill_chunks=n_chunks,
                 kv_cache_quant=self.cfg.kv_cache_quant,
                 compiled_decode=bool(self.cfg.compile_decode),
@@ -1835,6 +1850,7 @@ class OptimizedLoopInferenceEngine:
                     depth=r_int,
                     temperature=0.0,
                     ignore_eos=True,
+                    collect_expert_stats=True,
                 )
                 per_depth[r_int] = res.metrics.to_dict()
         finally:

@@ -29,6 +29,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from ..model.introspect import FULL, attention_module, find_children
 from .engine import OptimizedLoopInferenceEngine, QuantizedHybridCache, _sample_next_token
 
 _VALID_MODES: tuple[str, ...] = ("exact_loopspec", "selective_depth")
@@ -49,6 +50,7 @@ class LoopSpecConfig:
     mode: str = "exact_loopspec"            # "exact_loopspec" | "selective_depth"
     entropy_threshold: float = 0.65
     confidence_threshold: float = 0.85
+    reuse_d1_prefix: bool = True            # selective_depth: reuse d=1 prelude+core hidden state on escalation
     temperature: float = 0.0
     top_k: int = 0
     top_p: float = 1.0
@@ -112,6 +114,7 @@ class LoopSpecMetrics:
     mean_accepted_per_verify: float = 0.0
     d1_only_tokens: int = 0
     d2_escalated_tokens: int = 0
+    d1_prefix_reused_steps: int = 0
     effective_passes_per_token: float = 0.0
     prefill_ms: float = 0.0
     decode_ms: float = 0.0
@@ -269,17 +272,132 @@ def cache_seq_len(cache: Any) -> int:
     return 0
 
 
+def _truncate_lsa_cache(
+    lsa_manager: Any,
+    target_len: int,
+    *,
+    cache: Any = None,
+    layer_ids: set[int] | None = None,
+) -> None:
+    """Smart O(1) D-LSA `BucketIndex` rollback preservation.
+
+    Completed blocks `[0 .. (target_len // block_size) * block_size)` are immutable under causal
+    attention and NEVER depend on rolled-back suffix tokens `>= target_len`. Instead of wiping the
+    entire `128K-1M` `BucketIndex` on every draft-verify rollback:
+      * Entries with `last_tk <= target_len` and `n_blocks <= valid_blocks` stay untouched.
+      * Entries with `n_blocks <= valid_blocks` and `last_tk > target_len` keep their full
+        assembled `BucketIndex` intact and only reset `last_tk = target_len` so the next decode
+        step (`tk > target_len`) hits in O(1).
+      * Entries where `target_len` crossed below a `block_size` boundary (`n_blocks > valid_blocks`)
+        slice cached block tensors to `valid_blocks` in O(1) (or evict if `valid_blocks == 0`),
+        ensuring zero stale keys beyond `target_len` can ever be returned.
+    """
+    target = max(0, int(target_len))
+    indexers = getattr(lsa_manager, "indexers", None)
+    if not isinstance(indexers, dict):
+        clear_fn = getattr(lsa_manager, "clear_cache", None)
+        if callable(clear_fn):
+            clear_fn()
+        return
+
+    cache_id = id(cache) if cache is not None else None
+    for lid, ix in indexers.items():
+        if layer_ids is not None and int(lid) not in layer_ids:
+            continue
+        ix_cache = getattr(ix, "_cache", None)
+        bs = int(getattr(getattr(ix, "cfg", None), "block_size", 0) or 0)
+        if not isinstance(ix_cache, dict) or bs <= 0:
+            if isinstance(ix_cache, dict):
+                ix_cache.clear()
+            last_sel = getattr(ix, "last_selected_buckets", None)
+            if isinstance(last_sel, dict):
+                last_sel.clear()
+            continue
+
+        valid_blocks = target // bs
+        for lkey, ent in list(ix_cache.items()):
+            # Leave cached indices belonging to other live cache objects untouched
+            if (
+                cache_id is not None
+                and isinstance(lkey, tuple)
+                and len(lkey) >= 2
+                and lkey[0] == "pkv"
+                and lkey[1] != cache_id
+            ):
+                owner_ref = getattr(ent, "owner_ref", None)
+                owner = owner_ref() if callable(owner_ref) else None
+                if owner is not None and owner is not cache:
+                    continue
+
+            ent_last_tk = int(getattr(ent, "last_tk", 0))
+            ent_n_blocks = int(getattr(ent, "n_blocks", 0))
+            if ent_last_tk <= target and ent_n_blocks <= valid_blocks:
+                continue
+
+            if isinstance(lkey, tuple) and lkey and lkey[0] in ("loop", "tensor"):
+                del ix_cache[lkey]
+                continue
+
+            if valid_blocks == 0:
+                del ix_cache[lkey]
+                continue
+
+            if ent_n_blocks <= valid_blocks:
+                # Rollback stayed strictly within the unclustered tail: all cached blocks are immutable!
+                ent.last_tk = target
+                ent.k_ident = (-1, -1)
+                ent.loop_ctx_ref = None
+                continue
+
+            # Target crossed below a `block_size` boundary: slice cached blocks in O(1) to `valid_blocks`
+            labels = getattr(ent, "labels", None)
+            slot_labels = getattr(ent, "slot_labels", None)
+            slot_counts = getattr(ent, "slot_counts", None)
+            unit_members = getattr(ent, "unit_members", None)
+            if (
+                isinstance(labels, torch.Tensor)
+                and labels.ndim == 4
+                and labels.shape[2] >= valid_blocks
+                and isinstance(slot_labels, torch.Tensor)
+                and isinstance(slot_counts, torch.Tensor)
+                and isinstance(unit_members, torch.Tensor)
+            ):
+                ent.n_blocks = valid_blocks
+                ent.last_tk = target
+                ent.k_ident = (-1, -1)
+                ent.loop_ctx_ref = None
+                ent.labels = labels[:, :, :valid_blocks]
+                ent.slot_labels = slot_labels[:, :, :valid_blocks]
+                ent.slot_counts = slot_counts[:, :, :valid_blocks]
+                ent.unit_members = unit_members[:, :, :valid_blocks]
+                cent = getattr(ent, "centroids", None)
+                if isinstance(cent, torch.Tensor) and cent.ndim == 5 and cent.shape[2] >= valid_blocks:
+                    ent.centroids = cent[:, :, :valid_blocks]
+                else:
+                    ent.centroids = None
+                ent.assembled = None
+            else:
+                del ix_cache[lkey]
+
+        last_sel = getattr(ix, "last_selected_buckets", None)
+        if isinstance(last_sel, dict):
+            last_sel.clear()
+
+
 def crop_hybrid_cache(
     cache: Any,
     target_len: int,
     *,
     lsa_manager: Any = None,
+    preserve_lsa_cache: bool = True,
 ) -> None:
-    """Crop full-attention KV caches back to `target_len` tokens and clear `lsa_manager` cache if present.
+    """Crop full-attention KV caches back to `target_len` tokens and reconcile `lsa_manager` cache if present.
 
     Safely supports `QuantizedHybridCache` (including FP8 / Block-64 Hadamard INT4 O(1) slot cropping),
     `ToyHybridCache` (safe truncation of `key_cache`/`value_cache`), `HSSDHybridCache`, and HF `Cache`.
     Does NOT clobber recurrent/conv states on `QuantizedHybridCache` when `target_len == 0`.
+    When `preserve_lsa_cache=True` (default), completed D-LSA `BucketIndex` blocks within
+    `[0 .. (target_len // block_size) * block_size)` are preserved in O(1) instead of being wiped.
     """
     target = max(0, int(target_len))
 
@@ -330,9 +448,12 @@ def crop_hybrid_cache(
                 cache._seen_tokens = min(int(cache._seen_tokens), target)
 
     if lsa_manager is not None:
-        clear_fn = getattr(lsa_manager, "clear_cache", None)
-        if callable(clear_fn):
-            clear_fn()
+        if preserve_lsa_cache:
+            _truncate_lsa_cache(lsa_manager, target, cache=cache)
+        else:
+            clear_fn = getattr(lsa_manager, "clear_cache", None)
+            if callable(clear_fn):
+                clear_fn()
 
 
 def snapshot_hybrid_state(
@@ -412,14 +533,20 @@ def restore_hybrid_state(
     target_len: int | None = None,
     engram_bank: Any = None,
     lsa_manager: Any = None,
+    preserve_lsa_cache: bool = False,
 ) -> None:
     """Crop full-attention KV caches to `target_len` (default `snapshot.seq_len`), restore compact
     recurrent/conv/Engram states from `snapshot` (preserving `snapshot` immutably for reuse),
-    and clear `lsa_manager` index caches if present.
+    and reconcile `lsa_manager` index caches (preserving unaffected blocks when `preserve_lsa_cache=True`).
     """
     crop_len = snapshot.seq_len if target_len is None else int(target_len)
     # Crop KV FIRST so `crop(0)` on any cache cannot wipe restored recurrent/conv states.
-    crop_hybrid_cache(cache, crop_len, lsa_manager=lsa_manager)
+    crop_hybrid_cache(
+        cache,
+        crop_len,
+        lsa_manager=lsa_manager,
+        preserve_lsa_cache=preserve_lsa_cache,
+    )
 
     if cache is not None:
         if snapshot.conv_states is not None:
@@ -474,6 +601,119 @@ def restore_hybrid_state(
                 int(p): _clone_compact_state(st)
                 for p, st in snapshot.engram_bank_conv_states["__self__"].items()
             }
+
+
+def _can_restore_coda_slots(cache: Any, coda_vidxs: Sequence[int]) -> bool:
+    """Return True iff `cache` supports per-slot KV + recurrent/conv rollback on `coda_vidxs`."""
+    if not coda_vidxs:
+        return True
+    if cache is None:
+        return False
+    if isinstance(cache, QuantizedHybridCache):
+        return all(0 <= idx < cache.num_layers for idx in coda_vidxs)
+    kc = getattr(cache, "key_cache", None)
+    vc = getattr(cache, "value_cache", None)
+    if (
+        not isinstance(getattr(type(cache), "key_cache", None), property)
+        and isinstance(kc, list)
+        and isinstance(vc, list)
+    ):
+        return all(0 <= idx < len(kc) and 0 <= idx < len(vc) for idx in coda_vidxs)
+    layers = getattr(cache, "layers", None)
+    if isinstance(layers, (list, tuple, nn.ModuleList)):
+        return all(0 <= idx < len(layers) for idx in coda_vidxs)
+    return False
+
+
+def _restore_coda_slots(
+    cache: Any,
+    snapshot: HybridStateSnapshot,
+    target_len: int,
+    coda_vidxs: Sequence[int],
+    *,
+    lsa_manager: Any = None,
+    coda_phys_layers: set[int] | None = None,
+) -> bool:
+    """Roll back ONLY coda cache slots (`vidx in coda_vidxs`) to `(target_len, snapshot[vidx])`.
+
+    Prelude and Pass-1..draft_p KV & recurrent/conv states remain untouched so `selective_depth`
+    escalation can resume directly from the cached Pass-1 exit hidden state (`h_draft_exit`).
+    """
+    if not _can_restore_coda_slots(cache, coda_vidxs):
+        return False
+    target = max(0, int(target_len))
+
+    if cache is not None and coda_vidxs:
+        if isinstance(cache, QuantizedHybridCache):
+            for idx in coda_vidxs:
+                if target == 0:
+                    cache._k_slots[idx] = None
+                    cache._v_slots[idx] = None
+                    cache.key_cache[idx] = None
+                    cache.value_cache[idx] = None
+                elif cache._kv_seq_len(idx) > target:
+                    cache._crop_layer(idx, target)
+        else:
+            kc = getattr(cache, "key_cache", None)
+            vc = getattr(cache, "value_cache", None)
+            if (
+                not isinstance(getattr(type(cache), "key_cache", None), property)
+                and isinstance(kc, list)
+                and isinstance(vc, list)
+            ):
+                for idx in coda_vidxs:
+                    for seq in (kc, vc):
+                        t = seq[idx]
+                        if isinstance(t, torch.Tensor):
+                            if target == 0:
+                                seq[idx] = None
+                            elif t.shape[-2] > target:
+                                seq[idx] = t[..., :target, :]
+            else:
+                layers = getattr(cache, "layers", None)
+                if isinstance(layers, (list, tuple, nn.ModuleList)):
+                    for idx in coda_vidxs:
+                        lyr = layers[idx]
+                        lyr_crop = getattr(lyr, "crop", None)
+                        if callable(lyr_crop):
+                            lyr_crop(target)
+                            continue
+                        for attr in ("keys", "values"):
+                            t = getattr(lyr, attr, None)
+                            if isinstance(t, torch.Tensor):
+                                if target == 0:
+                                    setattr(lyr, attr, None)
+                                elif t.shape[-2] > target:
+                                    setattr(lyr, attr, t[..., :target, :])
+
+        # Restore compact conv/recurrent states ONLY on `coda_vidxs`
+        if snapshot.conv_states is not None:
+            target_conv = getattr(cache, "conv_states", None)
+            if isinstance(target_conv, list):
+                for idx in coda_vidxs:
+                    if 0 <= idx < len(target_conv) and idx < len(snapshot.conv_states):
+                        target_conv[idx] = _clone_compact_state(snapshot.conv_states[idx])
+        if snapshot.recurrent_states is not None:
+            target_rec = getattr(cache, "recurrent_states", None)
+            if isinstance(target_rec, list):
+                for idx in coda_vidxs:
+                    if 0 <= idx < len(target_rec) and idx < len(snapshot.recurrent_states):
+                        target_rec[idx] = _clone_compact_state(snapshot.recurrent_states[idx])
+        if snapshot.layer_conv_states or snapshot.layer_recurrent_states:
+            layers = getattr(cache, "layers", None)
+            if isinstance(layers, (list, tuple, nn.ModuleList)):
+                for idx in coda_vidxs:
+                    if idx in snapshot.layer_conv_states and 0 <= idx < len(layers):
+                        _restore_layer_state_attr(layers[idx], ("conv_states", "conv_state"),
+                                                  snapshot.layer_conv_states[idx])
+                    if idx in snapshot.layer_recurrent_states and 0 <= idx < len(layers):
+                        _restore_layer_state_attr(layers[idx], ("recurrent_states", "recurrent_state"),
+                                                  snapshot.layer_recurrent_states[idx])
+
+    if lsa_manager is not None and coda_phys_layers:
+        _truncate_lsa_cache(lsa_manager, target, cache=cache, layer_ids=coda_phys_layers)
+
+    return True
 
 
 # ============================================================================ sampling & uncertainty helpers
@@ -613,6 +853,7 @@ class LoopSpecEngine:
         top_p: float | None = None,
         entropy_threshold: float | None = None,
         confidence_threshold: float | None = None,
+        reuse_d1_prefix: bool | None = None,
         stop_token_ids: Sequence[int] | None = None,
         prefill_chunk_size: int | None = None,
         seed: int | None = None,
@@ -699,6 +940,8 @@ class LoopSpecEngine:
             bonus_tokens = 0
             d1_only_tokens = 0
             d2_escalated_tokens = 0
+            d1_prefix_reused_steps = 0
+            use_reuse_prefix = bool(cfg.reuse_d1_prefix if reuse_d1_prefix is None else reuse_d1_prefix)
 
             if n_new > 0:
                 if temp <= 0.0:
@@ -766,12 +1009,14 @@ class LoopSpecEngine:
                         k = len(draft_tokens)
 
                         # 2) Restore (pos, S_pos): crop KV to pos + restore compact recurrent/conv states
+                        # Preserve immutable completed D-LSA blocks within [0 .. (pos // block_size) * block_size).
                         restore_hybrid_state(
                             cache,
                             snap,
                             target_len=pos,
                             engram_bank=bank,
                             lsa_manager=eng.lsa_manager,
+                            preserve_lsa_cache=True,
                         )
 
                         # 3) Parallel verify at verify_passes (d=2) on [pending_tok, x_1, ..., x_k]
@@ -868,6 +1113,7 @@ class LoopSpecEngine:
                                 target_len=pos,
                                 engram_bank=bank,
                                 lsa_manager=eng.lsa_manager,
+                                preserve_lsa_cache=True,
                             )
                             if len(generated) < n_new and finish_reason != "stop":
                                 commit_seq = [pending_tok, *draft_tokens[:accepted_now]]
@@ -891,59 +1137,195 @@ class LoopSpecEngine:
 
                 else:
                     # mode == "selective_depth" (Floodgates / entropy-gated selective depth escalation)
-                    while len(generated) < n_new and finish_reason != "stop":
-                        pos = cache_seq_len(cache)
-                        snap = snapshot_hybrid_state(cache, engram_bank=bank)
+                    ctl = eng.loop_controller
+                    vlayers = getattr(eng.text_model, "layers", None)
+                    prefix_handles: list[Any] = []
+                    cap_state: dict[str, Any] = {"active": False, "h_exit": None, "layer_args": {}}
+                    draft_exit_vidx: int | None = None
+                    escalate_vidxs: list[int] = []
+                    coda_vidxs: list[int] = []
+                    coda_phys: set[int] = set()
+                    can_reuse_prefix = False
 
-                        # Run d=1 probe on pending_tok
-                        eng.set_active_passes(draft_p)
-                        step_ids = torch.tensor([[pending_tok]], dtype=torch.long, device=device)
-                        tm_out, cache, _ = eng._run_text_model_step(
-                            step_ids,
-                            cache,
-                            allow_mor_early_exit=False,
-                        )
-                        logits_d1 = eng._project_last_logits(tm_out.last_hidden_state[:, -1:, :], is_decode=True)
-                        del tm_out
-                        draft_steps += 1
+                    if (
+                        use_reuse_prefix
+                        and bank is None
+                        and ctl is not None
+                        and isinstance(vlayers, nn.ModuleList)
+                        and len(vlayers) == len(ctl.schedule)
+                        and all(getattr(vl, "slot", None) is not None for vl in vlayers)
+                        and not hasattr(cache, "engram_conv_states")
+                    ):
+                        exits = [s.vidx for s in ctl.schedule if s.r == draft_p and s.exit]
+                        coda_vidxs = [s.vidx for s in ctl.schedule if s.r == 0 and s.phys >= ctl.spec.core_end]
+                        coda_phys = {s.phys for s in ctl.schedule if s.r == 0 and s.phys >= ctl.spec.core_end}
+                        escalate_vidxs = [
+                            s.vidx
+                            for s in ctl.schedule
+                            if (draft_p < s.r <= verify_p) or (s.r == 0 and s.phys >= ctl.spec.core_end)
+                        ]
+                        if (
+                            len(exits) == 1
+                            and escalate_vidxs
+                            and _can_restore_coda_slots(cache, coda_vidxs)
+                        ):
+                            draft_exit_vidx = exits[0]
+                            can_reuse_prefix = True
 
-                        ent, max_p = _entropy_and_confidence(logits_d1[0, -1, :], temperature=temp)
-                        if ent <= ent_thresh and max_p >= conf_thresh:
-                            # Confident: commit d=1 directly
-                            d1_only_tokens += 1
-                            chosen_logits = logits_d1[0, -1, :]
-                        else:
-                            # Uncertain: restore (pos, S_pos) and escalate to d=2
-                            restore_hybrid_state(
-                                cache,
-                                snap,
-                                target_len=pos,
-                                engram_bank=bank,
-                                lsa_manager=eng.lsa_manager,
+                    if can_reuse_prefix:
+                        assert ctl is not None and isinstance(vlayers, nn.ModuleList) and draft_exit_vidx is not None
+
+                        def _cap_exit(_m: nn.Module, _i: Any, out: Any) -> None:
+                            if cap_state["active"]:
+                                cap_state["h_exit"] = out[0] if isinstance(out, tuple) else out
+
+                        prefix_handles.append(vlayers[draft_exit_vidx].register_forward_hook(_cap_exit))
+
+                        for ev_idx in escalate_vidxs:
+
+                            def _cap_layer_args(
+                                _m: nn.Module,
+                                args: tuple[Any, ...],
+                                kwargs: dict[str, Any],
+                                _v: int = ev_idx,
+                            ) -> None:
+                                if cap_state["active"]:
+                                    cap_state["layer_args"][_v] = (args[1:], dict(kwargs))
+
+                            prefix_handles.append(
+                                vlayers[ev_idx].register_forward_pre_hook(_cap_layer_args, with_kwargs=True)
                             )
-                            eng.set_active_passes(verify_p)
-                            tm_out2, cache, _ = eng._run_text_model_step(
-                                step_ids,
-                                cache,
-                                allow_mor_early_exit=False,
-                            )
-                            logits_d2 = eng._project_last_logits(tm_out2.last_hidden_state[:, -1:, :], is_decode=True)
-                            del tm_out2
-                            verify_steps += 1
-                            d2_escalated_tokens += 1
-                            chosen_logits = logits_d2[0, -1, :]
 
-                        if temp <= 0.0:
-                            nxt_tok = int(chosen_logits.float().argmax(dim=-1).item())
-                        else:
-                            p_next = _logits_to_probs(chosen_logits, temperature=temp, top_k=tk, top_p=tp)
-                            nxt_tok = _sample_from_probs(p_next, generator=gen_rng, rng_device=rng_device)
+                        if ctl.spec.kv_share and ctl.spec.num_passes > 1:
+                            orig_layers = ctl._orig.get("layers", ())
+                            layer_types = ctl.parts.layer_types
+                            for phys in range(ctl.spec.prelude_end, ctl.spec.core_end):
+                                if phys < len(layer_types) and layer_types[phys] == FULL and phys < len(orig_layers):
+                                    attn_m = attention_module(orig_layers[phys], FULL)
+                                    found = find_children(attn_m, list(ctl.spec.kv_proj_names))
+                                    for kv_name, kv_mod in found.items():
 
-                        generated.append(nxt_tok)
-                        pending_tok = nxt_tok
-                        if nxt_tok in stops:
-                            finish_reason = "stop"
-                            hit_stop_id = nxt_tok
+                                        def _cap_kv(
+                                            _m: nn.Module,
+                                            _i: Any,
+                                            out: torch.Tensor,
+                                            _p: int = phys,
+                                            _n: str = kv_name,
+                                        ) -> None:
+                                            if cap_state["active"] and ctl._cur is not None and ctl._cur[1] == 1:
+                                                ctl.ctx.kv_stash[(_p, _n)] = out
+
+                                        prefix_handles.append(kv_mod.register_forward_hook(_cap_kv))
+
+                    try:
+                        while len(generated) < n_new and finish_reason != "stop":
+                            pos = cache_seq_len(cache)
+                            snap = snapshot_hybrid_state(cache, engram_bank=bank)
+
+                            # Run d=draft_p probe on pending_tok
+                            eng.set_active_passes(draft_p)
+                            step_ids = torch.tensor([[pending_tok]], dtype=torch.long, device=device)
+                            cap_state["h_exit"] = None
+                            cap_state["layer_args"].clear()
+                            cap_state["active"] = can_reuse_prefix
+                            try:
+                                tm_out, cache, _ = eng._run_text_model_step(
+                                    step_ids,
+                                    cache,
+                                    allow_mor_early_exit=False,
+                                )
+                            finally:
+                                cap_state["active"] = False
+                            logits_d1 = eng._project_last_logits(tm_out.last_hidden_state[:, -1:, :], is_decode=True)
+                            del tm_out
+                            draft_steps += 1
+
+                            ent, max_p = _entropy_and_confidence(logits_d1[0, -1, :], temperature=temp)
+                            if ent <= ent_thresh and max_p >= conf_thresh:
+                                # Confident: commit draft_p directly
+                                d1_only_tokens += 1
+                                chosen_logits = logits_d1[0, -1, :]
+                            else:
+                                # Uncertain: escalate to verify_p (reusing prelude+core pass-1 when supported!)
+                                h_prefix = (
+                                    ctl.ctx.pass_exit_h.get(draft_p)
+                                    if (ctl is not None and draft_p in ctl.ctx.pass_exit_h)
+                                    else cap_state["h_exit"]
+                                )
+                                fast_ok = (
+                                    can_reuse_prefix
+                                    and ctl is not None
+                                    and isinstance(vlayers, nn.ModuleList)
+                                    and isinstance(h_prefix, torch.Tensor)
+                                    and all(ev_idx in cap_state["layer_args"] for ev_idx in escalate_vidxs)
+                                    and _restore_coda_slots(
+                                        cache,
+                                        snap,
+                                        pos,
+                                        coda_vidxs,
+                                        lsa_manager=eng.lsa_manager,
+                                        coda_phys_layers=coda_phys,
+                                    )
+                                )
+                                if fast_ok:
+                                    assert ctl is not None and isinstance(vlayers, nn.ModuleList)
+                                    assert isinstance(h_prefix, torch.Tensor)
+                                    eng.set_active_passes(verify_p)
+                                    ctl._sync_cache_last_linear(cache)
+                                    h_cur: torch.Tensor = h_prefix
+                                    for ev_idx in escalate_vidxs:
+                                        l_args, l_kw = cap_state["layer_args"][ev_idx]
+                                        l_out = vlayers[ev_idx](h_cur, *l_args, **l_kw)
+                                        h_cur = l_out[0] if isinstance(l_out, tuple) else l_out
+                                    norm_mod = getattr(eng.text_model, "norm", None)
+                                    if callable(norm_mod):
+                                        h_cur = norm_mod(h_cur)
+                                    logits_d2 = eng._project_last_logits(h_cur[:, -1:, :], is_decode=True)
+                                    verify_steps += 1
+                                    d2_escalated_tokens += 1
+                                    d1_prefix_reused_steps += 1
+                                    chosen_logits = logits_d2[0, -1, :]
+                                else:
+                                    restore_hybrid_state(
+                                        cache,
+                                        snap,
+                                        target_len=pos,
+                                        engram_bank=bank,
+                                        lsa_manager=eng.lsa_manager,
+                                        preserve_lsa_cache=True,
+                                    )
+                                    eng.set_active_passes(verify_p)
+                                    tm_out2, cache, _ = eng._run_text_model_step(
+                                        step_ids,
+                                        cache,
+                                        allow_mor_early_exit=False,
+                                    )
+                                    logits_d2 = eng._project_last_logits(
+                                        tm_out2.last_hidden_state[:, -1:, :],
+                                        is_decode=True,
+                                    )
+                                    del tm_out2
+                                    verify_steps += 1
+                                    d2_escalated_tokens += 1
+                                    chosen_logits = logits_d2[0, -1, :]
+
+                            cap_state["h_exit"] = None
+                            cap_state["layer_args"].clear()
+
+                            if temp <= 0.0:
+                                nxt_tok = int(chosen_logits.float().argmax(dim=-1).item())
+                            else:
+                                p_next = _logits_to_probs(chosen_logits, temperature=temp, top_k=tk, top_p=tp)
+                                nxt_tok = _sample_from_probs(p_next, generator=gen_rng, rng_device=rng_device)
+
+                            generated.append(nxt_tok)
+                            pending_tok = nxt_tok
+                            if nxt_tok in stops:
+                                finish_reason = "stop"
+                                hit_stop_id = nxt_tok
+                    finally:
+                        for hdl in prefix_handles:
+                            hdl.remove()
 
             eng._sync_device()
             t_end = time.perf_counter()
@@ -992,6 +1374,7 @@ class LoopSpecEngine:
                 mean_accepted_per_verify=round(mean_acc_per_verify, 4),
                 d1_only_tokens=d1_only_tokens,
                 d2_escalated_tokens=d2_escalated_tokens,
+                d1_prefix_reused_steps=d1_prefix_reused_steps,
                 effective_passes_per_token=round(eff_passes, 4),
                 prefill_ms=round(prefill_ms, 3),
                 decode_ms=round(decode_ms, 3),

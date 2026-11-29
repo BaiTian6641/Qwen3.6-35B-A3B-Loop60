@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import logging
+import os
 import time
 from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass
@@ -575,6 +576,8 @@ class Generator:
     def __init__(self, model: Any, tokenizer: Any, device: Any = None, loop_controller: Any = None, *,
                  batch_size: int = 1, padded_batching: bool = False,
                  unpadded_batched_decode: bool | None = None,
+                 use_cuda_graphs: bool | None = None,
+                 static_cache_max_len: int | None = None,
                  eos_token_ids: Sequence[int] | None = None,
                  max_context: int | None = None, chat_template_kwargs: dict[str, Any] | None = None):
         self.model = model
@@ -591,21 +594,71 @@ class Generator:
             if unpadded_batched_decode is not None
             else (not self.padded_batching and self.batch_size > 1)
         )
+        if use_cuda_graphs is None:
+            raw_cg = os.environ.get("QLOOP_W3_CUDA_GRAPHS", "").strip().lower()
+            self.use_cuda_graphs: bool = raw_cg in ("1", "true", "yes", "on")
+        else:
+            self.use_cuda_graphs = bool(use_cuda_graphs)
+        self.static_cache_max_len: int | None = (
+            None if static_cache_max_len is None else max(1, int(static_cache_max_len))
+        )
+        self._cuda_graph_runner: Any = None
+        self._last_cuda_graph_used: bool = False
         self.max_context = max_context
         self.chat_template_kwargs = dict(chat_template_kwargs or {})
         self.eos_token_ids = self._resolve_eos(eos_token_ids)
         params = _forward_params(model)
         self._accepts_mask = "attention_mask" in params
         self._accepts_position_ids = "position_ids" in params
+        self._accepts_cache_position = "cache_position" in params
         self._logits_kw = next((k for k in ("logits_to_keep", "num_logits_to_keep") if k in params), None)
         self._cache_kw = "cache" if ("cache" in params and "past_key_values" not in params) else "past_key_values"
         self._toy_tm = _find_toy_text_model(model)
         if self.padded_batching and not self._accepts_mask:
             raise ValueError(f"padded_batching=True but {type(model).__name__}.forward has no attention_mask "
                              "argument; left padding would silently corrupt outputs")
-        log.debug("Generator: device=%s eos=%s batch_size=%d padded=%s unpadded_batched=%s logits_kw=%s loop=%s",
+        log.debug("Generator: device=%s eos=%s batch_size=%d padded=%s unpadded_batched=%s cuda_graphs=%s "
+                  "logits_kw=%s loop=%s",
                   self.device, self.eos_token_ids, self.batch_size, self.padded_batching,
-                  self.unpadded_batched_decode, self._logits_kw, loop_controller is not None)
+                  self.unpadded_batched_decode, self.use_cuda_graphs, self._logits_kw, loop_controller is not None)
+
+    def _get_cuda_graph_runner(self) -> Any:
+        if self._cuda_graph_runner is None:
+            from qloop.infer.engine import CUDAGraphDecodeRunner
+
+            def _step_fn(
+                input_ids: torch.Tensor,
+                position_ids: torch.Tensor,
+                cache_position: torch.Tensor,
+                static_cache: Any,
+            ) -> torch.Tensor:
+                kwargs: dict[str, Any] = {
+                    self._cache_kw: static_cache,
+                    "use_cache": True,
+                }
+                if self._accepts_mask:
+                    kwargs["attention_mask"] = None
+                if self._accepts_position_ids:
+                    kwargs["position_ids"] = position_ids
+                if self._accepts_cache_position:
+                    kwargs["cache_position"] = cache_position
+                out = self.model(input_ids=input_ids, **kwargs)
+                lg = getattr(out, "logits", None)
+                if lg is None and isinstance(out, (tuple, list)):
+                    lg = out[0]
+                require(lg is not None and lg.dim() == 3, "model output has no [B,T,V] .logits", out=out)
+                return lg[:, -1, :].float()
+
+            self._cuda_graph_runner = CUDAGraphDecodeRunner(
+                text_model=self._toy_tm,
+                lm_head=None,
+                step_fn=_step_fn,
+            )
+        return self._cuda_graph_runner
+
+    def clear_cuda_graphs(self) -> None:
+        if self._cuda_graph_runner is not None:
+            self._cuda_graph_runner.clear()
 
     # ------------------------------------------------------------------ tokenizer helpers
     def _resolve_eos(self, explicit: Sequence[int] | None) -> set[int]:
@@ -850,6 +903,23 @@ class Generator:
         done = [False] * b
         toy_state: dict[str, torch.Tensor | None] = {"attention_mask": None, "position_ids": None}
         ctx = _unpadded_toy_decode_context(self._toy_tm if use_toy_bridge else None, toy_state)
+        can_cuda_graph = (
+            self.use_cuda_graphs
+            and self.device.type == "cuda"
+            and attn is None
+            and row_pos is None
+            and not use_toy_bridge
+            and max_new_tokens > 1
+            and cache is not None
+            and not isinstance(cache, (dict, list, tuple, set, str, bytes, int, float, bool))
+            and getattr(cache, "mode", None) != "hadamard_int4"
+            and getattr(cache, "_pending_replay", None) is None
+            and all(lens[0] == seq_l for seq_l in lens)
+        )
+        cg_slot: Any = None
+        cg_runner: Any = None
+        cg_prepared = False
+        self._last_cuda_graph_used = False
         with ctx:
             for step in range(max_new_tokens):
                 on_gen_dev = gens is None or gens[0].device == logits.device
@@ -883,16 +953,47 @@ class Generator:
                     break
                 feed = torch.tensor([[tk[-1] if not d else pad] for tk, d in zip(toks, done)], dtype=torch.long,
                                     device=self.device)
-                if attn is not None:
-                    attn = torch.cat([attn, torch.ones((b, 1), dtype=attn.dtype, device=attn.device)], dim=1)
-                pos_ids = row_pos[:, None] if row_pos is not None else None
-                if use_toy_bridge:
-                    toy_state["attention_mask"] = attn
-                    toy_state["position_ids"] = pos_ids
-                logits, cache = self._forward(feed, cache, attn, prefill=False, position_ids=pos_ids)
-                if row_pos is not None:
-                    step_inc = torch.tensor([0 if d else 1 for d in done], dtype=row_pos.dtype, device=row_pos.device)
-                    row_pos = row_pos + step_inc
+                if can_cuda_graph and not cg_prepared:
+                    cg_prepared = True
+                    from qloop.infer.engine import OptimizedLoopInferenceEngine, choose_static_cache_bucket
+
+                    ctl = self.loop_controller
+                    if ctl is None:
+                        ctl = OptimizedLoopInferenceEngine._detect_loop(self.model)
+                    cur_depth = 1 if ctl is None else int(ctl.active_passes)
+                    kv_mode = str(getattr(cache, "mode", "native") or "native")
+                    bucket_len = choose_static_cache_bucket(
+                        int(lens[0]) + int(max_new_tokens), self.static_cache_max_len
+                    )
+                    cg_runner = self._get_cuda_graph_runner()
+                    cg_slot = cg_runner.prepare_prefill(
+                        cache,
+                        int(lens[0]),
+                        depth=cur_depth,
+                        batch_size=b,
+                        max_cache_len=bucket_len,
+                        kv_mode=kv_mode,
+                        model=self.model,
+                    )
+                    if cg_slot is not None:
+                        cache = cg_slot.static_cache
+                        self._last_cuda_graph_used = True
+                if cg_slot is not None:
+                    pos = int(lens[0]) + step
+                    logits = cg_runner.replay_step(cg_slot, feed, pos, model=self.model)
+                else:
+                    if attn is not None:
+                        attn = torch.cat([attn, torch.ones((b, 1), dtype=attn.dtype, device=attn.device)], dim=1)
+                    pos_ids = row_pos[:, None] if row_pos is not None else None
+                    if use_toy_bridge:
+                        toy_state["attention_mask"] = attn
+                        toy_state["position_ids"] = pos_ids
+                    logits, cache = self._forward(feed, cache, attn, prefill=False, position_ids=pos_ids)
+                    if row_pos is not None:
+                        step_inc = torch.tensor(
+                            [0 if d else 1 for d in done], dtype=row_pos.dtype, device=row_pos.device
+                        )
+                        row_pos = row_pos + step_inc
 
         outs = []
         for i in range(b):

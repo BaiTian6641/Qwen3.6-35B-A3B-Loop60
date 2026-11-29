@@ -55,7 +55,12 @@ from qloop.data.formats import Example
 from qloop.data.mixture import build_train_stream, doc_holdout_key
 from qloop.data.packing import IGNORE, Packer, separator_id, tokenize_example
 from qloop.data.tokenizer import ToyTokenizer
-from qloop.eval.runners import _RUN_IDENTITY_KEYS, _checkpoint_path_digest, _model_weights_digest
+from qloop.eval.runners import (
+    _RUN_IDENTITY_KEYS,
+    _checkpoint_path_digest,
+    _model_weights_digest,
+    checkpoint_sha_equivalent,
+)
 from qloop.model._cache_compat import cache_kwarg_name, extract_output_cache
 from qloop.model.gdn2 import GDN2Adapter, GDN2Config, GDN2Manager, install_gdn2
 from qloop.model.introspect import find_lm_head, find_text_model
@@ -1063,11 +1068,22 @@ def verify_or_load_cached_json(
         log.warning("[sprint2] allow_mixed_cache=True: ignoring legacy cache without run_identity at %s", p)
         return None
 
-    diffs = {
-        k: (old_id.get(k), expected_identity.get(k))
-        for k in _RUN_IDENTITY_KEYS
-        if old_id.get(k) != expected_identity.get(k)
-    }
+    diffs: dict[str, tuple[Any, Any]] = {}
+    for k in _RUN_IDENTITY_KEYS:
+        old_val = old_id.get(k)
+        new_val = expected_identity.get(k)
+        if old_val == new_val:
+            continue
+        if k == "checkpoint_sha" and checkpoint_sha_equivalent(old_val, new_val):
+            log.info(
+                "[sprint2] checkpoint path moved with matching weights digest at %s "
+                "(old=%s, new=%s) -> reusing cached artifact",
+                p,
+                old_val,
+                new_val,
+            )
+            continue
+        diffs[k] = (old_val, new_val)
     if diffs:
         if not allow_mixed_cache:
             raise ValueError(

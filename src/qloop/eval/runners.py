@@ -14,11 +14,12 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import time
 import traceback
 import zlib
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from qloop.debug import require, stage
@@ -222,6 +223,42 @@ def _extract_checkpoint_sha(
     return _model_weights_digest(model, generator, core)
 
 
+def _extract_weights_digest_token(sha: str) -> str | None:
+    """Extract the single canonical `weights:<digest>` suffix from a `|`-delimited checkpoint SHA, or None."""
+    found: set[str] = set()
+    for raw_tok in sha.split("|"):
+        tok = raw_tok.strip()
+        if not tok.startswith("weights:"):
+            continue
+        digest = tok[len("weights:"):].strip()
+        if not digest:
+            return None
+        found.add(digest)
+    if len(found) != 1:
+        return None
+    return next(iter(found))
+
+
+def checkpoint_sha_equivalent(old_sha: Any, new_sha: Any) -> bool:
+    """Return True if two checkpoint SHAs identify the same model weights.
+
+    Exact equality always succeeds. When raw strings differ (for example, after a
+    cross-VM checkpoint relocation yielding `path:<A>|weights:<W>` vs
+    `path:<B>|weights:<W>`), equivalence holds iff both strings carry a single valid,
+    non-empty `weights:<digest>` token with identical digest. `path:`-only, `stub:`, and
+    explicit opaque SHAs require exact equality.
+    """
+    if old_sha == new_sha:
+        return True
+    if not isinstance(old_sha, str) or not isinstance(new_sha, str):
+        return False
+    old_weights = _extract_weights_digest_token(old_sha)
+    new_weights = _extract_weights_digest_token(new_sha)
+    if old_weights is not None and new_weights is not None:
+        return old_weights == new_weights
+    return False
+
+
 def _compute_config_hash(cfg: dict[str, Any], core: Any, model: Any, lc: Any) -> str:
     payload: dict[str, Any] = {
         k: v for k, v in cfg.items() if k not in ("depths", "run_identity")
@@ -333,6 +370,98 @@ def _ks(n: int) -> list[int]:
     return ks
 
 
+_WILSON_Z95 = 1.959963984540054
+
+
+def wilson_ci95(successes: float, n: int) -> tuple[float, float]:
+    """Wilson score 95% confidence interval `(lo, hi)` for `successes` out of `n` items."""
+    n_int = int(n)
+    if n_int <= 0:
+        return (0.0, 1.0)
+    p = min(1.0, max(0.0, float(successes) / float(n_int)))
+    z = _WILSON_Z95
+    z2 = z * z
+    denom = 1.0 + z2 / n_int
+    center = (p + z2 / (2.0 * n_int)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * n_int)) / n_int)) / denom
+    return (max(0.0, center - half), min(1.0, center + half))
+
+
+def paired_mcnemar_summary(
+    scores_a: Mapping[str, float],
+    scores_b: Mapping[str, float],
+    *,
+    pass_threshold: float = 0.5,
+) -> dict[str, Any]:
+    """Paired exact two-sided McNemar comparison over shared item IDs (`a` vs `b`)."""
+    shared_ids = sorted(set(scores_a.keys()) & set(scores_b.keys()), key=str)
+    n_paired = len(shared_ids)
+    if n_paired == 0:
+        return {
+            "n_paired": 0,
+            "mean_a": None,
+            "mean_b": None,
+            "delta_b_minus_a": None,
+            "both_pass": 0,
+            "a_only": 0,
+            "b_only": 0,
+            "both_fail": 0,
+            "oracle_union_rate": None,
+            "mcnemar_exact_p": 1.0,
+        }
+
+    sum_a = 0.0
+    sum_b = 0.0
+    both_pass = 0
+    a_only = 0
+    b_only = 0
+    both_fail = 0
+    thr = float(pass_threshold)
+    for item_id in shared_ids:
+        va = float(scores_a[item_id])
+        vb = float(scores_b[item_id])
+        sum_a += va
+        sum_b += vb
+        pa = va >= thr
+        pb = vb >= thr
+        if pa and pb:
+            both_pass += 1
+        elif pa:
+            a_only += 1
+        elif pb:
+            b_only += 1
+        else:
+            both_fail += 1
+
+    mean_a = sum_a / n_paired
+    mean_b = sum_b / n_paired
+    delta_b_minus_a = mean_b - mean_a
+    oracle_union_rate = (both_pass + a_only + b_only) / n_paired
+
+    n_disc = a_only + b_only
+    if n_disc == 0:
+        mcnemar_exact_p = 1.0
+    else:
+        k = min(a_only, b_only)
+        tail_ways = sum(math.comb(n_disc, i) for i in range(k + 1))
+        denom = 1 << n_disc
+        two_tail = 2 * tail_ways
+        mcnemar_exact_p = 1.0 if two_tail >= denom else float(two_tail / denom)
+
+    return {
+        "n_paired": n_paired,
+        "mean_a": mean_a,
+        "mean_b": mean_b,
+        "delta_b_minus_a": delta_b_minus_a,
+        "both_pass": both_pass,
+        "a_only": a_only,
+        "b_only": b_only,
+        "both_fail": both_fail,
+        "oracle_union_rate": oracle_union_rate,
+        "mcnemar_exact_p": mcnemar_exact_p,
+    }
+
+
 def summarize_records(records: Sequence[dict[str, Any]], scorer_name: str | None = None) -> dict[str, Any]:
     if not records:
         return {"n_items": 0}
@@ -346,6 +475,17 @@ def summarize_records(records: Sequence[dict[str, Any]], scorer_name: str | None
         "mean_completion_tokens": sum(s["completion_tokens"] for r in records for s in r["samples"]) / len(flat),
         "frac_truncated": sum(s["finish_reason"] == "length" for r in records for s in r["samples"]) / len(flat),
     }
+    item_means: list[float] = []
+    for r, row in zip(records, scores):
+        if "mean_score" in r and r["mean_score"] is not None:
+            item_means.append(float(r["mean_score"]))
+        elif row:
+            item_means.append(sum(row) / len(row))
+        else:
+            item_means.append(float("nan"))
+    if item_means and all(math.isfinite(m) and 0.0 <= m <= 1.0 for m in item_means):
+        lo, hi = wilson_ci95(sum(item_means), len(records))
+        out["ci95"] = [round(lo, 4), round(hi, 4)]
     for k in _ks(n_samples):
         out[f"pass@{k}"] = sum(pass_at_k(len(row), sum(x >= 1.0 for x in row), k) for row in scores) / len(scores)
     if n_samples > 1 and scorer_name:
@@ -442,11 +582,23 @@ def run_benchmark(spec: BenchmarkSpec | str, generator: Any, limit: int | None =
                     bdir,
                 )
             else:
-                id_diff = {
-                    k: (old_id.get(k), run_identity.get(k))
-                    for k in _RUN_IDENTITY_KEYS
-                    if old_id.get(k) != run_identity.get(k)
-                }
+                id_diff: dict[str, tuple[Any, Any]] = {}
+                for k in _RUN_IDENTITY_KEYS:
+                    old_val = old_id.get(k)
+                    new_val = run_identity.get(k)
+                    if old_val == new_val:
+                        continue
+                    if k == "checkpoint_sha" and checkpoint_sha_equivalent(old_val, new_val):
+                        log.info(
+                            "%s: checkpoint path moved with matching weights digest "
+                            "(old=%s, new=%s) -> resuming eval cache in %s",
+                            spec.name,
+                            old_val,
+                            new_val,
+                            bdir,
+                        )
+                        continue
+                    id_diff[k] = (old_val, new_val)
                 param_diff = {
                     k: (old.get(k), v)
                     for k, v in cfg.items()
@@ -528,10 +680,26 @@ def run_benchmark(spec: BenchmarkSpec | str, generator: Any, limit: int | None =
             per_depth[label] = summ
             log.info("%s depth=%s: mean=%.4f %s", spec.name, label, summ.get("mean_score", float("nan")),
                      {k: round(v, 4) for k, v in summ.items() if k.startswith(("pass@", "maj@"))})
-        summary = {"benchmark": spec.name, "kind": spec.kind, "scorer": spec.scorer,
-                   "contamination_group": spec.contamination_group, "run_identity": run_identity,
-                   "config": cfg, "depths": per_depth,
-                   "depth_curve": {k: v.get("mean_score") for k, v in per_depth.items()}}
+        summary: dict[str, Any] = {
+            "benchmark": spec.name,
+            "kind": spec.kind,
+            "scorer": spec.scorer,
+            "contamination_group": spec.contamination_group,
+            "run_identity": run_identity,
+            "config": cfg,
+            "depths": per_depth,
+            "depth_curve": {k: v.get("mean_score") for k, v in per_depth.items()},
+        }
+        depth_labels = list(per_depth.keys())
+        if len(depth_labels) >= 2:
+            summary["paired_comparisons"] = {
+                f"{depth_labels[i]}_vs_{depth_labels[j]}": paired_mcnemar_summary(
+                    per_depth[depth_labels[i]]["item_scores"],
+                    per_depth[depth_labels[j]]["item_scores"],
+                )
+                for i in range(len(depth_labels))
+                for j in range(i + 1, len(depth_labels))
+            }
         with open(os.path.join(bdir, "summary.json"), "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2, default=str)
     return summary

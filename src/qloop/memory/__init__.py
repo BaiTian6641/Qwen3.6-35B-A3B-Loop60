@@ -12,6 +12,8 @@ from .engram import (
     EngramSMFTracker,
     Tier1NgramTable,
     ZipfianTieredMoEEngram,
+    build_cluster_scope_prototypes,
+    calibrate_scope_threshold,
     compute_causal_ngram_hashes,
     signed_sqrt,
 )
@@ -83,6 +85,8 @@ __all__ = [
     "SplitHorizonKVBlobStore",
     "Tier1NgramTable",
     "ZipfianTieredMoEEngram",
+    "build_cluster_scope_prototypes",
+    "calibrate_scope_threshold",
     "compute_causal_ngram_hashes",
     "dgks_orthonormalize_rows",
     "evaluate_soft_hurt",

@@ -29,10 +29,11 @@ import functools
 import gc
 import logging
 import math
+import os
 import types
 import weakref
 from collections import Counter
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -132,6 +133,10 @@ _MOE_PADDED_BMM_MAX_ROWS: int = 32768
 _GROUPED_MM_CACHE: dict[tuple[Any, ...], bool] = {}
 _GROUPED_MM_ZERO_LEN_CACHE: dict[tuple[Any, ...], bool] = {}
 _GROUPED_MM_RUNTIME_WARNED: set[tuple[str, str]] = set()
+_W2_TRITON_MOE_DECODE_MAX_TOKENS: int = 256
+_W2_TRITON_W8A8_MIN_TOKENS: int = 512
+_W2_TRITON_MOE_RUNTIME_WARNED: set[tuple[str, str]] = set()
+_W2_CUDA_CC_CACHE: dict[tuple[Any, int], tuple[int, int]] = {}
 _HAS_TL_INTERLEAVE: bool = bool(_HAS_TRITON and tl is not None and hasattr(tl, "interleave"))
 _TRITON_FP8_DTYPES: tuple[torch.dtype, ...] = tuple(
     getattr(torch, name)
@@ -883,6 +888,803 @@ if _HAS_TRITON:
         out_ty = Out_ptr.dtype.element_ty
         tl.store(out_row + offs, d_gate.to(out_ty), mask=mask)
         tl.store(out_row + I_dim + offs, d_up.to(out_ty), mask=mask)
+
+    @triton.jit
+    def _nvfp4_grouped_gemm_fwd_kernel(
+        X_ptr,
+        W_ptr,
+        S_ptr,
+        GS_ptr,
+        Offs_ptr,
+        Y_ptr,
+        N,
+        K,
+        K_bytes,
+        K_groups,
+        stride_xm,
+        stride_we,
+        stride_wn,
+        stride_se,
+        stride_sn,
+        stride_ym,
+        grid_z,
+        GS_MODE: tl.constexpr,
+        IS_DIVISOR: tl.constexpr,
+        USE_INTERLEAVE: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        HALF_K: tl.constexpr,
+        BLOCK_G: tl.constexpr,
+    ):
+        pid_n = tl.program_id(0).to(tl.int64)
+        e_id = tl.program_id(1).to(tl.int64)
+        pid_z = tl.program_id(2)
+
+        m_end_i32 = tl.load(Offs_ptr + e_id)
+        m_start_i32 = tl.load(Offs_ptr + (e_id - 1), mask=e_id > 0, other=0)
+        m_e = m_end_i32 - m_start_i32
+        if m_e <= 0:
+            return
+
+        n_m_tiles = (m_e + BLOCK_M - 1) // BLOCK_M
+        if pid_z >= n_m_tiles:
+            return
+
+        m_start64 = m_start_i32.to(tl.int64)
+        m_end64 = m_end_i32.to(tl.int64)
+
+        n0 = pid_n * BLOCK_N
+        offs_n = n0 + tl.arange(0, BLOCK_N).to(tl.int64)
+        mask_n = offs_n < N
+
+        w_e_base = W_ptr + e_id * stride_we
+        s_e_base = S_ptr + e_id * stride_se
+
+        if GS_MODE == 1:
+            gs_val = tl.load(GS_ptr).to(tl.float32)
+            if IS_DIVISOR:  # noqa: SIM108
+                gs_fac = 1.0 / gs_val
+            else:
+                gs_fac = gs_val
+        elif GS_MODE == 2:
+            gs_val = tl.load(GS_ptr + e_id).to(tl.float32)
+            if IS_DIVISOR:  # noqa: SIM108
+                gs_fac = 1.0 / gs_val
+            else:
+                gs_fac = gs_val
+        elif GS_MODE == 3:
+            gs_vec = tl.load(GS_ptr + e_id * N + offs_n, mask=mask_n, other=1.0).to(tl.float32)
+            if IS_DIVISOR:  # noqa: SIM108
+                gs_fac_n = 1.0 / gs_vec
+            else:
+                gs_fac_n = gs_vec
+
+        x_ty = X_ptr.dtype.element_ty
+        out_ty = Y_ptr.dtype.element_ty
+        offs_m_base = tl.arange(0, BLOCK_M).to(tl.int64)
+        offs_k_base = tl.arange(0, BLOCK_K).to(tl.int64)
+        offs_b_base = tl.arange(0, HALF_K).to(tl.int64)
+        offs_g_base = tl.arange(0, BLOCK_G).to(tl.int64)
+
+        for m_tile in range(pid_z, n_m_tiles, grid_z):
+            offs_m = m_start64 + (offs_m_base + m_tile * BLOCK_M)
+            mask_m = offs_m < m_end64
+            acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+
+            for k0 in range(0, K, BLOCK_K):
+                offs_b = offs_b_base + (k0 // 2)
+                offs_g = offs_g_base + (k0 // 16)
+                mask_b = offs_b < K_bytes
+                mask_g = offs_g < K_groups
+                mask_nb = mask_n[:, None] & mask_b[None, :]
+                mask_ng = mask_n[:, None] & mask_g[None, :]
+
+                u8 = tl.load(
+                    w_e_base + offs_n[:, None] * stride_wn + offs_b[None, :],
+                    mask=mask_nb,
+                    other=0,
+                )
+                sc = tl.where(
+                    mask_ng,
+                    tl.load(
+                        s_e_base + offs_n[:, None] * stride_sn + offs_g[None, :],
+                        mask=mask_ng,
+                    ).to(tl.float32),
+                    0.0,
+                )
+                if GS_MODE == 0:
+                    eff_sc = sc
+                elif GS_MODE == 3:
+                    eff_sc = sc * gs_fac_n[:, None]
+                else:
+                    eff_sc = sc * gs_fac
+
+                eff_sc_b = tl.reshape(
+                    tl.broadcast_to(eff_sc[:, :, None], [BLOCK_N, BLOCK_G, 8]),
+                    [BLOCK_N, HALF_K],
+                )
+                lo = u8 & 0x0F
+                hi = (u8 >> 4) & 0x0F
+                v_lo = (_e2m1_decode_nibble(lo) * eff_sc_b).to(x_ty)
+                v_hi = (_e2m1_decode_nibble(hi) * eff_sc_b).to(x_ty)
+
+                if USE_INTERLEAVE:
+                    offs_k = offs_k_base + k0
+                    mask_k = offs_k < K
+                    a = tl.load(
+                        X_ptr + offs_m[:, None] * stride_xm + offs_k[None, :],
+                        mask=mask_m[:, None] & mask_k[None, :],
+                        other=0.0,
+                    )
+                    w_nk = tl.interleave(v_lo, v_hi)
+                    acc += tl.dot(a, tl.trans(w_nk), out_dtype=tl.float32)
+                else:
+                    offs_k_ev = 2 * offs_b
+                    offs_k_od = offs_k_ev + 1
+                    a_ev = tl.load(
+                        X_ptr + offs_m[:, None] * stride_xm + offs_k_ev[None, :],
+                        mask=mask_m[:, None] & mask_b[None, :],
+                        other=0.0,
+                    )
+                    a_od = tl.load(
+                        X_ptr + offs_m[:, None] * stride_xm + offs_k_od[None, :],
+                        mask=mask_m[:, None] & mask_b[None, :],
+                        other=0.0,
+                    )
+                    acc += tl.dot(a_ev, tl.trans(v_lo), out_dtype=tl.float32)
+                    acc += tl.dot(a_od, tl.trans(v_hi), out_dtype=tl.float32)
+
+            tl.store(
+                Y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :],
+                acc.to(out_ty),
+                mask=mask_m[:, None] & mask_n[None, :],
+            )
+
+    @triton.jit
+    def _nvfp4_grouped_gemm_bwd_dx_kernel(
+        dY_ptr,
+        W_ptr,
+        S_ptr,
+        GS_ptr,
+        Offs_ptr,
+        dX_ptr,
+        N,
+        K,
+        K_bytes,
+        K_groups,
+        stride_dym,
+        stride_we,
+        stride_wn,
+        stride_se,
+        stride_sn,
+        stride_dxm,
+        grid_z,
+        GS_MODE: tl.constexpr,
+        IS_DIVISOR: tl.constexpr,
+        USE_INTERLEAVE: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        HALF_K: tl.constexpr,
+        BLOCK_G: tl.constexpr,
+    ):
+        pid_k = tl.program_id(0).to(tl.int64)
+        e_id = tl.program_id(1).to(tl.int64)
+        pid_z = tl.program_id(2)
+
+        m_end_i32 = tl.load(Offs_ptr + e_id)
+        m_start_i32 = tl.load(Offs_ptr + (e_id - 1), mask=e_id > 0, other=0)
+        m_e = m_end_i32 - m_start_i32
+        if m_e <= 0:
+            return
+
+        n_m_tiles = (m_e + BLOCK_M - 1) // BLOCK_M
+        if pid_z >= n_m_tiles:
+            return
+
+        m_start64 = m_start_i32.to(tl.int64)
+        m_end64 = m_end_i32.to(tl.int64)
+
+        k0 = pid_k * BLOCK_K
+        offs_k = k0 + tl.arange(0, BLOCK_K).to(tl.int64)
+        offs_b = (k0 // 2) + tl.arange(0, HALF_K).to(tl.int64)
+        offs_g = (k0 // 16) + tl.arange(0, BLOCK_G).to(tl.int64)
+        mask_k = offs_k < K
+        mask_b = offs_b < K_bytes
+        mask_g = offs_g < K_groups
+
+        w_e_base = W_ptr + e_id * stride_we
+        s_e_base = S_ptr + e_id * stride_se
+
+        if GS_MODE == 1:
+            gs_val = tl.load(GS_ptr).to(tl.float32)
+            if IS_DIVISOR:  # noqa: SIM108
+                gs_fac = 1.0 / gs_val
+            else:
+                gs_fac = gs_val
+        elif GS_MODE == 2:
+            gs_val = tl.load(GS_ptr + e_id).to(tl.float32)
+            if IS_DIVISOR:  # noqa: SIM108
+                gs_fac = 1.0 / gs_val
+            else:
+                gs_fac = gs_val
+
+        dy_ty = dY_ptr.dtype.element_ty
+        out_ty = dX_ptr.dtype.element_ty
+        offs_m_base = tl.arange(0, BLOCK_M).to(tl.int64)
+        offs_n_base = tl.arange(0, BLOCK_N).to(tl.int64)
+
+        for m_tile in range(pid_z, n_m_tiles, grid_z):
+            offs_m = m_start64 + (offs_m_base + m_tile * BLOCK_M)
+            mask_m = offs_m < m_end64
+
+            if USE_INTERLEAVE:
+                acc = tl.zeros([BLOCK_M, BLOCK_K], dtype=tl.float32)
+                for n0 in range(0, N, BLOCK_N):
+                    offs_n = offs_n_base + n0
+                    mask_n = offs_n < N
+                    mask_nb = mask_n[:, None] & mask_b[None, :]
+                    mask_ng = mask_n[:, None] & mask_g[None, :]
+
+                    dy = tl.load(
+                        dY_ptr + offs_m[:, None] * stride_dym + offs_n[None, :],
+                        mask=mask_m[:, None] & mask_n[None, :],
+                        other=0.0,
+                    )
+                    u8 = tl.load(
+                        w_e_base + offs_n[:, None] * stride_wn + offs_b[None, :],
+                        mask=mask_nb,
+                        other=0,
+                    )
+                    sc = tl.where(
+                        mask_ng,
+                        tl.load(
+                            s_e_base + offs_n[:, None] * stride_sn + offs_g[None, :],
+                            mask=mask_ng,
+                        ).to(tl.float32),
+                        0.0,
+                    )
+                    if GS_MODE == 0:
+                        eff_sc = sc
+                    elif GS_MODE == 3:
+                        gs_vec = tl.load(GS_ptr + e_id * N + offs_n, mask=mask_n, other=1.0).to(tl.float32)
+                        if IS_DIVISOR:  # noqa: SIM108
+                            gs_fac_n = 1.0 / gs_vec
+                        else:
+                            gs_fac_n = gs_vec
+                        eff_sc = sc * gs_fac_n[:, None]
+                    else:
+                        eff_sc = sc * gs_fac
+
+                    eff_sc_b = tl.reshape(
+                        tl.broadcast_to(eff_sc[:, :, None], [BLOCK_N, BLOCK_G, 8]),
+                        [BLOCK_N, HALF_K],
+                    )
+                    lo = u8 & 0x0F
+                    hi = (u8 >> 4) & 0x0F
+                    v_lo = (_e2m1_decode_nibble(lo) * eff_sc_b).to(dy_ty)
+                    v_hi = (_e2m1_decode_nibble(hi) * eff_sc_b).to(dy_ty)
+                    w_nk = tl.interleave(v_lo, v_hi)
+                    acc += tl.dot(dy, w_nk, out_dtype=tl.float32)
+
+                tl.store(
+                    dX_ptr + offs_m[:, None] * stride_dxm + offs_k[None, :],
+                    acc.to(out_ty),
+                    mask=mask_m[:, None] & mask_k[None, :],
+                )
+            else:
+                acc_lo = tl.zeros([BLOCK_M, HALF_K], dtype=tl.float32)
+                acc_hi = tl.zeros([BLOCK_M, HALF_K], dtype=tl.float32)
+                for n0 in range(0, N, BLOCK_N):
+                    offs_n = offs_n_base + n0
+                    mask_n = offs_n < N
+                    mask_nb = mask_n[:, None] & mask_b[None, :]
+                    mask_ng = mask_n[:, None] & mask_g[None, :]
+
+                    dy = tl.load(
+                        dY_ptr + offs_m[:, None] * stride_dym + offs_n[None, :],
+                        mask=mask_m[:, None] & mask_n[None, :],
+                        other=0.0,
+                    )
+                    u8 = tl.load(
+                        w_e_base + offs_n[:, None] * stride_wn + offs_b[None, :],
+                        mask=mask_nb,
+                        other=0,
+                    )
+                    sc = tl.where(
+                        mask_ng,
+                        tl.load(
+                            s_e_base + offs_n[:, None] * stride_sn + offs_g[None, :],
+                            mask=mask_ng,
+                        ).to(tl.float32),
+                        0.0,
+                    )
+                    if GS_MODE == 0:
+                        eff_sc = sc
+                    elif GS_MODE == 3:
+                        gs_vec = tl.load(GS_ptr + e_id * N + offs_n, mask=mask_n, other=1.0).to(tl.float32)
+                        if IS_DIVISOR:  # noqa: SIM108
+                            gs_fac_n = 1.0 / gs_vec
+                        else:
+                            gs_fac_n = gs_vec
+                        eff_sc = sc * gs_fac_n[:, None]
+                    else:
+                        eff_sc = sc * gs_fac
+
+                    eff_sc_b = tl.reshape(
+                        tl.broadcast_to(eff_sc[:, :, None], [BLOCK_N, BLOCK_G, 8]),
+                        [BLOCK_N, HALF_K],
+                    )
+                    lo = u8 & 0x0F
+                    hi = (u8 >> 4) & 0x0F
+                    v_lo = (_e2m1_decode_nibble(lo) * eff_sc_b).to(dy_ty)
+                    v_hi = (_e2m1_decode_nibble(hi) * eff_sc_b).to(dy_ty)
+                    acc_lo += tl.dot(dy, v_lo, out_dtype=tl.float32)
+                    acc_hi += tl.dot(dy, v_hi, out_dtype=tl.float32)
+
+                tl.store(
+                    dX_ptr + offs_m[:, None] * stride_dxm + (2 * offs_b)[None, :],
+                    acc_lo.to(out_ty),
+                    mask=mask_m[:, None] & mask_b[None, :],
+                )
+                tl.store(
+                    dX_ptr + offs_m[:, None] * stride_dxm + (2 * offs_b + 1)[None, :],
+                    acc_hi.to(out_ty),
+                    mask=mask_m[:, None] & mask_b[None, :],
+                )
+
+    @triton.jit
+    def _fp8_grouped_gemm_w8a16_fwd_kernel(
+        X_ptr,
+        W_ptr,
+        S_ptr,
+        Offs_ptr,
+        Y_ptr,
+        N,
+        K,
+        stride_xm,
+        stride_we,
+        stride_wn,
+        stride_se,
+        stride_sn,
+        stride_ym,
+        BM,
+        BN,
+        grid_z,
+        SCALE_MODE: tl.constexpr,
+        S0_IS_ONE: tl.constexpr,
+        S1_IS_ONE: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        pid_n = tl.program_id(0).to(tl.int64)
+        e_id = tl.program_id(1).to(tl.int64)
+        pid_z = tl.program_id(2)
+
+        m_end_i32 = tl.load(Offs_ptr + e_id)
+        m_start_i32 = tl.load(Offs_ptr + (e_id - 1), mask=e_id > 0, other=0)
+        m_e = m_end_i32 - m_start_i32
+        if m_e <= 0:
+            return
+
+        n_m_tiles = (m_e + BLOCK_M - 1) // BLOCK_M
+        if pid_z >= n_m_tiles:
+            return
+
+        m_start64 = m_start_i32.to(tl.int64)
+        m_end64 = m_end_i32.to(tl.int64)
+
+        n0 = pid_n * BLOCK_N
+        offs_n = n0 + tl.arange(0, BLOCK_N).to(tl.int64)
+        mask_n = offs_n < N
+
+        w_e_base = W_ptr + e_id * stride_we
+        s_e_base = S_ptr + e_id * stride_se
+        x_ty = X_ptr.dtype.element_ty
+        out_ty = Y_ptr.dtype.element_ty
+
+        if SCALE_MODE == 0:
+            if S0_IS_ONE:  # noqa: SIM108
+                sn_off = 0
+            else:
+                sn_off = (n0 // BM) * stride_sn
+        elif S0_IS_ONE:
+            sn_off_1d = tl.zeros([BLOCK_N], dtype=tl.int64)
+        else:
+            sn_off_1d = (offs_n // BM) * stride_sn
+
+        offs_m_base = tl.arange(0, BLOCK_M).to(tl.int64)
+        offs_k_base = tl.arange(0, BLOCK_K).to(tl.int64)
+
+        for m_tile in range(pid_z, n_m_tiles, grid_z):
+            offs_m = m_start64 + (offs_m_base + m_tile * BLOCK_M)
+            mask_m = offs_m < m_end64
+            acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+
+            for k0 in range(0, K, BLOCK_K):
+                offs_k = offs_k_base + k0
+                mask_k = offs_k < K
+                mask_nk = mask_n[:, None] & mask_k[None, :]
+
+                a = tl.load(
+                    X_ptr + offs_m[:, None] * stride_xm + offs_k[None, :],
+                    mask=mask_m[:, None] & mask_k[None, :],
+                    other=0.0,
+                )
+                w_f = tl.where(
+                    mask_nk,
+                    tl.load(
+                        w_e_base + offs_n[:, None] * stride_wn + offs_k[None, :],
+                        mask=mask_nk,
+                    ).to(tl.float32),
+                    0.0,
+                )
+
+                if SCALE_MODE == 0:
+                    if S1_IS_ONE:  # noqa: SIM108
+                        sk_off = 0
+                    else:
+                        sk_off = k0 // BN
+                    sc = tl.load(s_e_base + sn_off + sk_off).to(tl.float32)
+                    acc += tl.dot(a, tl.trans(w_f.to(x_ty)), out_dtype=tl.float32) * sc
+                elif SCALE_MODE == 1:
+                    if S1_IS_ONE:  # noqa: SIM108
+                        sk_off = 0
+                    else:
+                        sk_off = k0 // BN
+                    sc = tl.where(
+                        mask_n,
+                        tl.load(s_e_base + sn_off_1d + sk_off, mask=mask_n).to(tl.float32),
+                        0.0,
+                    )
+                    w_tile = (w_f * sc[:, None]).to(x_ty)
+                    acc += tl.dot(a, tl.trans(w_tile), out_dtype=tl.float32)
+                else:
+                    if S1_IS_ONE:  # noqa: SIM108
+                        sk_off_1d = tl.zeros([BLOCK_K], dtype=tl.int64)
+                    else:
+                        sk_off_1d = offs_k // BN
+                    sc = tl.where(
+                        mask_nk,
+                        tl.load(
+                            s_e_base + sn_off_1d[:, None] + sk_off_1d[None, :],
+                            mask=mask_nk,
+                        ).to(tl.float32),
+                        0.0,
+                    )
+                    w_tile = (w_f * sc).to(x_ty)
+                    acc += tl.dot(a, tl.trans(w_tile), out_dtype=tl.float32)
+
+            tl.store(
+                Y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :],
+                acc.to(out_ty),
+                mask=mask_m[:, None] & mask_n[None, :],
+            )
+
+    @triton.jit
+    def _fp8_grouped_gemm_w8a16_bwd_dx_kernel(
+        dY_ptr,
+        W_ptr,
+        S_ptr,
+        Offs_ptr,
+        dX_ptr,
+        N,
+        K,
+        stride_dym,
+        stride_we,
+        stride_wn,
+        stride_se,
+        stride_sn,
+        stride_dxm,
+        BM,
+        BN,
+        grid_z,
+        SCALE_MODE: tl.constexpr,
+        S0_IS_ONE: tl.constexpr,
+        S1_IS_ONE: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        pid_k = tl.program_id(0).to(tl.int64)
+        e_id = tl.program_id(1).to(tl.int64)
+        pid_z = tl.program_id(2)
+
+        m_end_i32 = tl.load(Offs_ptr + e_id)
+        m_start_i32 = tl.load(Offs_ptr + (e_id - 1), mask=e_id > 0, other=0)
+        m_e = m_end_i32 - m_start_i32
+        if m_e <= 0:
+            return
+
+        n_m_tiles = (m_e + BLOCK_M - 1) // BLOCK_M
+        if pid_z >= n_m_tiles:
+            return
+
+        m_start64 = m_start_i32.to(tl.int64)
+        m_end64 = m_end_i32.to(tl.int64)
+
+        k0 = pid_k * BLOCK_K
+        offs_k = k0 + tl.arange(0, BLOCK_K).to(tl.int64)
+        mask_k = offs_k < K
+
+        w_e_base = W_ptr + e_id * stride_we
+        s_e_base = S_ptr + e_id * stride_se
+        dy_ty = dY_ptr.dtype.element_ty
+        out_ty = dX_ptr.dtype.element_ty
+
+        if SCALE_MODE == 2:
+            if S1_IS_ONE:  # noqa: SIM108
+                sk_off_1d = tl.zeros([BLOCK_K], dtype=tl.int64)
+            else:
+                sk_off_1d = offs_k // BN
+        elif S1_IS_ONE:
+            sk_off = 0
+        else:
+            sk_off = k0 // BN
+
+        offs_m_base = tl.arange(0, BLOCK_M).to(tl.int64)
+        offs_n_base = tl.arange(0, BLOCK_N).to(tl.int64)
+
+        for m_tile in range(pid_z, n_m_tiles, grid_z):
+            offs_m = m_start64 + (offs_m_base + m_tile * BLOCK_M)
+            mask_m = offs_m < m_end64
+            acc = tl.zeros([BLOCK_M, BLOCK_K], dtype=tl.float32)
+
+            for n0 in range(0, N, BLOCK_N):
+                offs_n = offs_n_base + n0
+                mask_n = offs_n < N
+                mask_nk = mask_n[:, None] & mask_k[None, :]
+
+                dy = tl.load(
+                    dY_ptr + offs_m[:, None] * stride_dym + offs_n[None, :],
+                    mask=mask_m[:, None] & mask_n[None, :],
+                    other=0.0,
+                )
+                w_f = tl.where(
+                    mask_nk,
+                    tl.load(
+                        w_e_base + offs_n[:, None] * stride_wn + offs_k[None, :],
+                        mask=mask_nk,
+                    ).to(tl.float32),
+                    0.0,
+                )
+
+                if SCALE_MODE == 0:
+                    if S0_IS_ONE:  # noqa: SIM108
+                        sn_off = 0
+                    else:
+                        sn_off = (n0 // BM) * stride_sn
+                    sc = tl.load(s_e_base + sn_off + sk_off).to(tl.float32)
+                    acc += tl.dot(dy, w_f.to(dy_ty), out_dtype=tl.float32) * sc
+                elif SCALE_MODE == 1:
+                    if S0_IS_ONE:  # noqa: SIM108
+                        sn_off_1d = tl.zeros([BLOCK_N], dtype=tl.int64)
+                    else:
+                        sn_off_1d = (offs_n // BM) * stride_sn
+                    sc = tl.where(
+                        mask_n,
+                        tl.load(s_e_base + sn_off_1d + sk_off, mask=mask_n).to(tl.float32),
+                        0.0,
+                    )
+                    w_tile = (w_f * sc[:, None]).to(dy_ty)
+                    acc += tl.dot(dy, w_tile, out_dtype=tl.float32)
+                else:
+                    if S0_IS_ONE:  # noqa: SIM108
+                        sn_off_1d = tl.zeros([BLOCK_N], dtype=tl.int64)
+                    else:
+                        sn_off_1d = (offs_n // BM) * stride_sn
+                    sc = tl.where(
+                        mask_nk,
+                        tl.load(
+                            s_e_base + sn_off_1d[:, None] + sk_off_1d[None, :],
+                            mask=mask_nk,
+                        ).to(tl.float32),
+                        0.0,
+                    )
+                    w_tile = (w_f * sc).to(dy_ty)
+                    acc += tl.dot(dy, w_tile, out_dtype=tl.float32)
+
+            tl.store(
+                dX_ptr + offs_m[:, None] * stride_dxm + offs_k[None, :],
+                acc.to(out_ty),
+                mask=mask_m[:, None] & mask_k[None, :],
+            )
+
+    @triton.jit
+    def _quantize_act_fp8_block128_kernel(
+        X_ptr,
+        Q_ptr,
+        S_ptr,
+        M,
+        stride_xm,
+        stride_qm,
+        stride_sb,
+        BLOCK_M: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_b = tl.program_id(1).to(tl.int64)
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        offs_k = pid_b * BLOCK_K + tl.arange(0, BLOCK_K).to(tl.int64)
+        mask_m = offs_m < M
+        mask_2d = mask_m[:, None]
+
+        x = tl.load(
+            X_ptr + offs_m[:, None] * stride_xm + offs_k[None, :],
+            mask=mask_2d,
+            other=0.0,
+        ).to(tl.float32)
+
+        amax = tl.max(tl.abs(x), axis=1)
+        amax_safe = tl.maximum(amax, 1e-12)
+        scale = tl.where(amax > 0.0, amax_safe / 448.0, 0.0)
+        inv_scale = tl.where(amax > 0.0, 448.0 / amax_safe, 0.0)
+        q = tl.minimum(tl.maximum(x * inv_scale[:, None], -448.0), 448.0).to(Q_ptr.dtype.element_ty)
+
+        tl.store(Q_ptr + offs_m[:, None] * stride_qm + offs_k[None, :], q, mask=mask_2d)
+        tl.store(S_ptr + pid_b * stride_sb + offs_m, scale, mask=mask_m)
+
+    @triton.jit
+    def _fp8_grouped_gemm_w8a8_fwd_kernel(
+        A_ptr,
+        As_ptr,
+        W_ptr,
+        Ws_ptr,
+        Offs_ptr,
+        Y_ptr,
+        K_blocks,
+        stride_am,
+        stride_asb,
+        stride_we,
+        stride_wn,
+        stride_se,
+        stride_sn,
+        stride_ym,
+        grid_z,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        pid_n = tl.program_id(0).to(tl.int64)
+        e_id = tl.program_id(1).to(tl.int64)
+        pid_z = tl.program_id(2)
+
+        m_end_i32 = tl.load(Offs_ptr + e_id)
+        m_start_i32 = tl.load(Offs_ptr + (e_id - 1), mask=e_id > 0, other=0)
+        m_e = m_end_i32 - m_start_i32
+        if m_e <= 0:
+            return
+
+        n_m_tiles = (m_e + BLOCK_M - 1) // BLOCK_M
+        if pid_z >= n_m_tiles:
+            return
+
+        m_start64 = m_start_i32.to(tl.int64)
+        m_end64 = m_end_i32.to(tl.int64)
+
+        n0 = pid_n * BLOCK_N
+        offs_n = n0 + tl.arange(0, BLOCK_N).to(tl.int64)
+        nb = n0 // 128
+
+        w_e_base = W_ptr + e_id * stride_we
+        ws_e_base = Ws_ptr + e_id * stride_se + nb * stride_sn
+        fp8_zero = tl.zeros([BLOCK_M, BLOCK_K], dtype=tl.float32).to(A_ptr.dtype.element_ty)
+        out_ty = Y_ptr.dtype.element_ty
+
+        offs_m_base = tl.arange(0, BLOCK_M).to(tl.int64)
+        offs_k_base = tl.arange(0, BLOCK_K).to(tl.int64)
+
+        for m_tile in range(pid_z, n_m_tiles, grid_z):
+            offs_m = m_start64 + (offs_m_base + m_tile * BLOCK_M)
+            mask_m = offs_m < m_end64
+            acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+
+            a_ptrs = A_ptr + offs_m[:, None] * stride_am + offs_k_base[None, :]
+            w_ptrs = w_e_base + offs_n[:, None] * stride_wn + offs_k_base[None, :]
+            as_ptrs = As_ptr + offs_m
+            ws_ptr = ws_e_base
+
+            for _ in range(0, K_blocks):
+                a_raw = tl.load(a_ptrs, mask=mask_m[:, None])
+                a_fp8 = tl.where(mask_m[:, None], a_raw, fp8_zero)
+                w_fp8 = tl.load(w_ptrs)
+                a_s = tl.load(as_ptrs, mask=mask_m, other=0.0).to(tl.float32)
+                w_s = tl.load(ws_ptr).to(tl.float32)
+                acc += tl.dot(a_fp8, tl.trans(w_fp8), out_dtype=tl.float32) * (a_s[:, None] * w_s)
+
+                a_ptrs += BLOCK_K
+                w_ptrs += BLOCK_K
+                as_ptrs += stride_asb
+                ws_ptr += 1
+
+            tl.store(
+                Y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :],
+                acc.to(out_ty),
+                mask=mask_m[:, None],
+            )
+
+    @triton.jit
+    def _fp8_grouped_gemm_w8a8_bwd_dx_kernel(
+        dY_ptr,
+        dYs_ptr,
+        W_ptr,
+        Ws_ptr,
+        Offs_ptr,
+        dX_ptr,
+        N_blocks,
+        stride_dym,
+        stride_dysb,
+        stride_we,
+        stride_wn,
+        stride_se,
+        stride_sn,
+        stride_dxm,
+        grid_z,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        pid_k = tl.program_id(0).to(tl.int64)
+        e_id = tl.program_id(1).to(tl.int64)
+        pid_z = tl.program_id(2)
+
+        m_end_i32 = tl.load(Offs_ptr + e_id)
+        m_start_i32 = tl.load(Offs_ptr + (e_id - 1), mask=e_id > 0, other=0)
+        m_e = m_end_i32 - m_start_i32
+        if m_e <= 0:
+            return
+
+        n_m_tiles = (m_e + BLOCK_M - 1) // BLOCK_M
+        if pid_z >= n_m_tiles:
+            return
+
+        m_start64 = m_start_i32.to(tl.int64)
+        m_end64 = m_end_i32.to(tl.int64)
+
+        k0 = pid_k * BLOCK_K
+        offs_k = k0 + tl.arange(0, BLOCK_K).to(tl.int64)
+        kb = k0 // 128
+
+        w_e_base = W_ptr + e_id * stride_we
+        ws_e_base = Ws_ptr + e_id * stride_se + kb
+        fp8_zero = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32).to(dY_ptr.dtype.element_ty)
+        out_ty = dX_ptr.dtype.element_ty
+
+        offs_m_base = tl.arange(0, BLOCK_M).to(tl.int64)
+        offs_n_base = tl.arange(0, BLOCK_N).to(tl.int64)
+        w_n_step = BLOCK_N * stride_wn
+
+        for m_tile in range(pid_z, n_m_tiles, grid_z):
+            offs_m = m_start64 + (offs_m_base + m_tile * BLOCK_M)
+            mask_m = offs_m < m_end64
+            acc = tl.zeros([BLOCK_M, BLOCK_K], dtype=tl.float32)
+
+            dy_ptrs = dY_ptr + offs_m[:, None] * stride_dym + offs_n_base[None, :]
+            w_ptrs = w_e_base + offs_n_base[:, None] * stride_wn + offs_k[None, :]
+            dys_ptrs = dYs_ptr + offs_m
+            ws_ptr = ws_e_base
+
+            for _ in range(0, N_blocks):
+                dy_raw = tl.load(dy_ptrs, mask=mask_m[:, None])
+                dy_fp8 = tl.where(mask_m[:, None], dy_raw, fp8_zero)
+                w_fp8 = tl.load(w_ptrs)
+                dy_s = tl.load(dys_ptrs, mask=mask_m, other=0.0).to(tl.float32)
+                w_s = tl.load(ws_ptr).to(tl.float32)
+                acc += tl.dot(dy_fp8, w_fp8, out_dtype=tl.float32) * (dy_s[:, None] * w_s)
+
+                dy_ptrs += BLOCK_N
+                w_ptrs += w_n_step
+                dys_ptrs += stride_dysb
+                ws_ptr += stride_sn
+
+            tl.store(
+                dX_ptr + offs_m[:, None] * stride_dxm + offs_k[None, :],
+                acc.to(out_ty),
+                mask=mask_m[:, None],
+            )
 
 
 def _resolve_triton_nvfp4_gs(
@@ -2454,6 +3256,957 @@ def _should_retain_recompute_weights(device: torch.device) -> bool:
         return False
 
 
+# ============================================================================ Wave 2: Triton W4A16/W8A16/W8A8 MoE GEMM
+
+
+class _W2NVFP4ProjSpec(NamedTuple):
+    u8: torch.Tensor
+    scale: torch.Tensor
+    gs_t: torch.Tensor
+    gs_mode: int
+    is_divisor: bool
+    n_exp: int
+    n_dim: int
+    k_dim: int
+    k_bytes: int
+    k_groups: int
+
+
+class _W2FP8ProjSpec(NamedTuple):
+    w: torch.Tensor
+    s_c: torch.Tensor
+    stride_se: int
+    stride_sn: int
+    s0: int
+    s1: int
+    bm: int
+    bn: int
+    n_exp: int
+    n_dim: int
+    k_dim: int
+
+
+class _W2TritonMoESpec(NamedTuple):
+    kind: str
+    gu: _W2NVFP4ProjSpec | _W2FP8ProjSpec
+    dn: _W2NVFP4ProjSpec | _W2FP8ProjSpec
+    n_exp: int
+
+
+def _parse_w2_env_toggle(env_name: str, default: str = "auto") -> str:
+    raw = os.environ.get(env_name, default)
+    val = str(raw).strip().lower()
+    if val in ("0", "false", "off", "no"):
+        return "0"
+    if val in ("1", "true", "on", "yes"):
+        return "1"
+    return "auto"
+
+
+def _get_cuda_cc(device: torch.device) -> tuple[int, int] | None:
+    if device.type != "cuda":
+        return None
+    get_cap = getattr(torch.cuda, "get_device_capability", None)
+    if not callable(get_cap):
+        return None
+    dev_idx = -1 if device.index is None else int(device.index)
+    cache_key = (get_cap, dev_idx)
+    cached = _W2_CUDA_CC_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        major, minor = get_cap(device)
+        cc = (int(major), int(minor))
+    except Exception:
+        return None
+    _W2_CUDA_CC_CACHE[cache_key] = cc
+    return cc
+
+
+def _w2_triton_moe_enabled(device: torch.device) -> bool:
+    """Return `True` if Wave 2 fused Triton grouped MoE GEMM is enabled for `device`."""
+    if _parse_w2_env_toggle("QLOOP_W2_TRITON_MOE", "auto") == "0":
+        return False
+    return bool(_HAS_TRITON and device.type == "cuda")
+
+
+def _w2_triton_w8a8_eligible(
+    device: torch.device,
+    x_dtype: torch.dtype,
+    w_dtype: torch.dtype,
+    n_tok: int,
+    n_dim: int,
+    k_dim: int,
+    s0: int,
+    s1: int,
+    bm: int,
+    bn: int,
+    *,
+    force_w8a16: bool = False,
+    force_w8a8: bool = False,
+) -> bool:
+    """Return `True` if blockwise `[128, 128]` W8A8 FP8 Tensor-Core GEMM should run."""
+    if force_w8a16:
+        return False
+    if x_dtype != torch.bfloat16:
+        return False
+    fp8_e4m3 = getattr(torch, "float8_e4m3fn", None)
+    if fp8_e4m3 is None or w_dtype != fp8_e4m3:
+        return False
+    if bm != 128 or bn != 128:
+        return False
+    if n_dim <= 0 or k_dim <= 0 or (n_dim % 128 != 0) or (k_dim % 128 != 0):
+        return False
+    if s0 != (n_dim // 128) or s1 != (k_dim // 128):
+        return False
+    mode = "1" if force_w8a8 else _parse_w2_env_toggle("QLOOP_W2_TRITON_W8A8", "auto")
+    if mode == "0":
+        return False
+    if mode == "auto" and n_tok < _W2_TRITON_W8A8_MIN_TOKENS:
+        return False
+    cc = _get_cuda_cc(device)
+    return bool(cc is not None and cc >= (8, 9))
+
+
+def _warn_triton_moe_fallback_once(where: str, exc: BaseException) -> None:
+    """Log a one-time warning when a Wave 2 Triton MoE kernel fails at runtime."""
+    key = (where, type(exc).__name__)
+    if key in _W2_TRITON_MOE_RUNTIME_WARNED:
+        return
+    _W2_TRITON_MOE_RUNTIME_WARNED.add(key)
+    log.warning(
+        "Wave 2 Triton grouped MoE kernel failed in %s (%s: %s); falling back cleanly.",
+        where,
+        type(exc).__name__,
+        exc,
+    )
+
+
+def _w2_triton_moe_launch_cfg(
+    n_tok: int,
+    n_exp: int,
+    *,
+    w8a8: bool = False,
+    is_bwd: bool = False,
+) -> tuple[int, int, int, int, int, int]:
+    """Return `(block_m, block_n, block_k, grid_z, num_warps, num_stages)` sized for `sm_120` (<=99 KB SMEM)."""
+    e_safe = max(int(n_exp), 1)
+    m_safe = max(int(n_tok), 1)
+    if w8a8:
+        block_m = 64
+        block_n = 128 if is_bwd else 64
+        block_k = 64 if is_bwd else 128
+        max_m_tiles = (m_safe + block_m - 1) // block_m
+        est_z = (2 * m_safe + e_safe * block_m - 1) // (e_safe * block_m)
+        grid_z = min(max_m_tiles, max(2, est_z), 32)
+        return block_m, block_n, block_k, grid_z, 4, 2
+
+    if m_safe <= _W2_TRITON_MOE_DECODE_MAX_TOKENS:
+        block_m, block_n, block_k = 16, 64, 64
+        max_m_tiles = (m_safe + block_m - 1) // block_m
+        est_z = (2 * m_safe) // (e_safe * block_m)
+        grid_z = min(max_m_tiles, max(1, est_z), 16)
+        return block_m, block_n, block_k, grid_z, 4, 2
+
+    block_m, block_n, block_k = 64, 64, 64
+    max_m_tiles = (m_safe + block_m - 1) // block_m
+    est_z = (2 * m_safe + e_safe * block_m - 1) // (e_safe * block_m)
+    grid_z = min(max_m_tiles, max(2, est_z), 32)
+    return block_m, block_n, block_k, grid_z, 4, 2
+
+
+def _resolve_w2_nvfp4_proj(
+    w_packed: torch.Tensor,
+    w_scale: torch.Tensor,
+    w_global_scale: torch.Tensor | float | None,
+    device: torch.device,
+    *,
+    group_size: int = 16,
+    global_scale_mode: str = "divisor",
+) -> _W2NVFP4ProjSpec | None:
+    """Validate & resolve a 3D `[E, N, K//2]` NVFP4 expert projection for Wave 2 Triton GEMM."""
+    if group_size != 16 or global_scale_mode not in ("divisor", "multiplier"):
+        return None
+    if not isinstance(w_packed, torch.Tensor) or w_packed.ndim != 3 or w_packed.device != device:
+        return None
+    if not w_packed.is_contiguous():
+        return None
+    if w_packed.dtype == torch.uint8:
+        u8 = w_packed
+    elif w_packed.dtype in _PACKED_INT_DTYPES:
+        u8 = w_packed.view(torch.uint8)
+    else:
+        return None
+
+    e_cnt, n_dim, k_bytes = int(u8.shape[0]), int(u8.shape[1]), int(u8.shape[2])
+    k_dim = k_bytes * 2
+    if e_cnt <= 0 or e_cnt > 65535 or n_dim <= 0 or k_dim <= 0:
+        return None
+    if (k_dim % 16 != 0) or (n_dim % 2 != 0):
+        return None
+    k_groups = k_dim // 16
+
+    if (
+        not isinstance(w_scale, torch.Tensor)
+        or w_scale.device != device
+        or not w_scale.is_contiguous()
+        or w_scale.dtype not in (*_TRITON_FP8_DTYPES, torch.bfloat16, torch.float16, torch.float32)
+        or tuple(int(d) for d in w_scale.shape) != (e_cnt, n_dim, k_groups)
+    ):
+        return None
+
+    resolved = _resolve_triton_nvfp4_gs((e_cnt, n_dim, k_bytes), w_global_scale, device)
+    if resolved is None:
+        return None
+    has_gs, gs_t, gs_is_scalar, gs_div = resolved
+    if not has_gs:
+        gs_mode = 0
+    elif gs_is_scalar:
+        gs_mode = 1
+    elif gs_div == n_dim:
+        gs_mode = 2
+    elif gs_div == 1:
+        gs_mode = 3
+    else:
+        return None
+
+    return _W2NVFP4ProjSpec(
+        u8=u8,
+        scale=w_scale,
+        gs_t=gs_t,
+        gs_mode=gs_mode,
+        is_divisor=(global_scale_mode == "divisor"),
+        n_exp=e_cnt,
+        n_dim=n_dim,
+        k_dim=k_dim,
+        k_bytes=k_bytes,
+        k_groups=k_groups,
+    )
+
+
+def _resolve_w2_fp8_proj(
+    w_fp8: torch.Tensor,
+    scale_inv: torch.Tensor | None,
+    device: torch.device,
+    *,
+    block_size: tuple[int, int] | None = None,
+) -> _W2FP8ProjSpec | None:
+    """Validate & resolve a 3D `[E, N, K]` FP8 expert projection for Wave 2 Triton GEMM."""
+    if (
+        not isinstance(w_fp8, torch.Tensor)
+        or w_fp8.ndim != 3
+        or w_fp8.device != device
+        or not w_fp8.is_contiguous()
+        or w_fp8.dtype not in _TRITON_FP8_DTYPES
+        or scale_inv is None
+    ):
+        return None
+    e_cnt, n_dim, k_dim = int(w_fp8.shape[0]), int(w_fp8.shape[1]), int(w_fp8.shape[2])
+    if e_cnt <= 0 or e_cnt > 65535 or n_dim <= 0 or k_dim <= 0:
+        return None
+    resolved = _resolve_triton_fp8_scale((e_cnt, n_dim, k_dim), scale_inv, device, block_size)
+    if resolved is None:
+        return None
+    s_c, stride_se, stride_sn, s0, s1, bm, bn = resolved
+    return _W2FP8ProjSpec(
+        w=w_fp8,
+        s_c=s_c,
+        stride_se=stride_se,
+        stride_sn=stride_sn,
+        s0=s0,
+        s1=s1,
+        bm=bm,
+        bn=bn,
+        n_exp=e_cnt,
+        n_dim=n_dim,
+        k_dim=k_dim,
+    )
+
+
+def _resolve_w2_triton_moe_spec(
+    experts_mod: nn.Module,
+    device: torch.device,
+    dtype: torch.dtype,
+    h_dim: int,
+    *,
+    nvfp4_mode_override: str | None = None,
+    require_cuda_triton: bool = True,
+) -> _W2TritonMoESpec | None:
+    """Resolve fused 3D `moe_nvfp4` or `moe_fp8` module into a Wave 2 Triton MoE spec, or `None`."""
+    if require_cuda_triton and not _w2_triton_moe_enabled(device):
+        return None
+    if dtype not in (torch.bfloat16, torch.float16):
+        return None
+
+    kind = _classify_quant_module(experts_mod)
+    if kind == "moe_nvfp4":
+        gu_p = getattr(experts_mod, "gate_up_proj_packed", None)
+        if not isinstance(gu_p, torch.Tensor):
+            gu_p = getattr(experts_mod, "gate_up_proj", None)
+        dn_p = getattr(experts_mod, "down_proj_packed", None)
+        if not isinstance(dn_p, torch.Tensor):
+            dn_p = getattr(experts_mod, "down_proj", None)
+        gu_s = getattr(experts_mod, "gate_up_proj_scale", None)
+        dn_s = getattr(experts_mod, "down_proj_scale", None)
+        if not (
+            isinstance(gu_p, torch.Tensor)
+            and isinstance(dn_p, torch.Tensor)
+            and isinstance(gu_s, torch.Tensor)
+            and isinstance(dn_s, torch.Tensor)
+        ):
+            return None
+        gsize = int(getattr(experts_mod, "group_size", None) or 16)
+        gu_gs_name, gu_gs = _first_tensor_attr(
+            experts_mod,
+            ("gate_up_proj_global_scale", "gate_up_global_scale", "gate_up_proj_scale_2"),
+        )
+        dn_gs_name, dn_gs = _first_tensor_attr(
+            experts_mod,
+            ("down_proj_global_scale", "down_global_scale", "down_proj_scale_2"),
+        )
+        gu_mode = nvfp4_mode_override or _nvfp4_scale_mode_for_module(experts_mod, gu_gs_name)
+        dn_mode = nvfp4_mode_override or _nvfp4_scale_mode_for_module(experts_mod, dn_gs_name)
+
+        gu_spec = _resolve_w2_nvfp4_proj(
+            gu_p, gu_s, gu_gs, device, group_size=gsize, global_scale_mode=gu_mode
+        )
+        dn_spec = _resolve_w2_nvfp4_proj(
+            dn_p, dn_s, dn_gs, device, group_size=gsize, global_scale_mode=dn_mode
+        )
+        if gu_spec is None or dn_spec is None or gu_spec.n_exp != dn_spec.n_exp:
+            return None
+        try:
+            if _is_expert_pair_transposed(
+                experts_mod,
+                (gu_spec.n_dim, gu_spec.k_dim),
+                (dn_spec.n_dim, dn_spec.k_dim),
+            ):
+                return None
+        except ValueError:
+            return None
+        if gu_spec.k_dim != h_dim or dn_spec.n_dim != h_dim or gu_spec.n_dim != 2 * dn_spec.k_dim:
+            return None
+        return _W2TritonMoESpec(kind="moe_nvfp4", gu=gu_spec, dn=dn_spec, n_exp=gu_spec.n_exp)
+
+    if kind == "moe_fp8":
+        gu_all = getattr(experts_mod, "gate_up_proj", None)
+        dn_all = getattr(experts_mod, "down_proj", None)
+        if not (isinstance(gu_all, torch.Tensor) and isinstance(dn_all, torch.Tensor)):
+            return None
+        if gu_all.ndim != 3 or dn_all.ndim != 3:
+            return None
+        try:
+            if _is_expert_pair_transposed(
+                experts_mod,
+                (int(gu_all.shape[1]), int(gu_all.shape[2])),
+                (int(dn_all.shape[1]), int(dn_all.shape[2])),
+            ):
+                return None
+        except ValueError:
+            return None
+        _, gu_s_all = _resolve_moe_fp8_scale(experts_mod, gu_all, role="gu")
+        _, dn_s_all = _resolve_moe_fp8_scale(experts_mod, dn_all, role="dn")
+        _require_moe_fp8_scales(experts_mod, gu_s_all, dn_s_all)
+        bsize = _extract_block_size(experts_mod)
+
+        gu_spec_fp8 = _resolve_w2_fp8_proj(gu_all, gu_s_all, device, block_size=bsize)
+        dn_spec_fp8 = _resolve_w2_fp8_proj(dn_all, dn_s_all, device, block_size=bsize)
+        if gu_spec_fp8 is None or dn_spec_fp8 is None or gu_spec_fp8.n_exp != dn_spec_fp8.n_exp:
+            return None
+        if gu_spec_fp8.k_dim != h_dim or dn_spec_fp8.n_dim != h_dim or gu_spec_fp8.n_dim != 2 * dn_spec_fp8.k_dim:
+            return None
+        return _W2TritonMoESpec(kind="moe_fp8", gu=gu_spec_fp8, dn=dn_spec_fp8, n_exp=gu_spec_fp8.n_exp)
+
+    return None
+
+
+def _w2_validate_gemm_io(
+    x: torch.Tensor,
+    offs: torch.Tensor,
+    n_exp: int,
+    expected_in_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor, int] | None:
+    if (
+        not _HAS_TRITON
+        or not x.is_cuda
+        or x.ndim != 2
+        or x.dtype not in (torch.bfloat16, torch.float16)
+        or int(x.shape[1]) != expected_in_dim
+        or offs.ndim != 1
+        or int(offs.shape[0]) != n_exp
+        or offs.dtype != torch.int32
+        or offs.device != x.device
+    ):
+        return None
+    n_tok = int(x.shape[0])
+    if n_tok > 2_000_000_000:
+        return None
+    return x.contiguous(), offs.contiguous(), n_tok
+
+
+def _w2_nvfp4_proj_fwd(
+    x: torch.Tensor,
+    proj: _W2NVFP4ProjSpec,
+    offs: torch.Tensor,
+) -> torch.Tensor | None:
+    """Launch fused Triton W4A16 NVFP4 grouped GEMM forward `Y = X @ W^T`."""
+    io = _w2_validate_gemm_io(x, offs, proj.n_exp, proj.k_dim)
+    if io is None:
+        return None
+    x_c, offs_c, n_tok = io
+    if n_tok == 0:
+        return torch.empty((0, proj.n_dim), device=x_c.device, dtype=x_c.dtype)
+
+    block_m, block_n, block_k, grid_z, num_warps, num_stages = _w2_triton_moe_launch_cfg(n_tok, proj.n_exp)
+    out = torch.empty((n_tok, proj.n_dim), device=x_c.device, dtype=x_c.dtype)
+    grid = ((proj.n_dim + block_n - 1) // block_n, proj.n_exp, grid_z)
+    oom_exc = getattr(torch.cuda, "OutOfMemoryError", MemoryError)
+    try:
+        _nvfp4_grouped_gemm_fwd_kernel[grid](
+            x_c,
+            proj.u8,
+            proj.scale,
+            proj.gs_t,
+            offs_c,
+            out,
+            proj.n_dim,
+            proj.k_dim,
+            proj.k_bytes,
+            proj.k_groups,
+            proj.k_dim,
+            proj.n_dim * proj.k_bytes,
+            proj.k_bytes,
+            proj.n_dim * proj.k_groups,
+            proj.k_groups,
+            proj.n_dim,
+            grid_z,
+            GS_MODE=proj.gs_mode,
+            IS_DIVISOR=proj.is_divisor,
+            USE_INTERLEAVE=_HAS_TL_INTERLEAVE,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            HALF_K=block_k // 2,
+            BLOCK_G=block_k // 16,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+        return out
+    except oom_exc:
+        raise
+    except Exception as exc:
+        _warn_triton_moe_fallback_once("_w2_nvfp4_proj_fwd", exc)
+        return None
+
+
+def _w2_nvfp4_proj_bwd_dx(
+    dy: torch.Tensor,
+    proj: _W2NVFP4ProjSpec,
+    offs: torch.Tensor,
+) -> torch.Tensor | None:
+    """Launch fused Triton W4A16 NVFP4 grouped GEMM backward `dX = dY @ W`."""
+    io = _w2_validate_gemm_io(dy, offs, proj.n_exp, proj.n_dim)
+    if io is None:
+        return None
+    dy_c, offs_c, n_tok = io
+    if n_tok == 0:
+        return torch.empty((0, proj.k_dim), device=dy_c.device, dtype=dy_c.dtype)
+
+    block_m, block_n, block_k, grid_z, num_warps, num_stages = _w2_triton_moe_launch_cfg(
+        n_tok, proj.n_exp, is_bwd=True
+    )
+    out = torch.empty((n_tok, proj.k_dim), device=dy_c.device, dtype=dy_c.dtype)
+    grid = ((proj.k_dim + block_k - 1) // block_k, proj.n_exp, grid_z)
+    oom_exc = getattr(torch.cuda, "OutOfMemoryError", MemoryError)
+    try:
+        _nvfp4_grouped_gemm_bwd_dx_kernel[grid](
+            dy_c,
+            proj.u8,
+            proj.scale,
+            proj.gs_t,
+            offs_c,
+            out,
+            proj.n_dim,
+            proj.k_dim,
+            proj.k_bytes,
+            proj.k_groups,
+            proj.n_dim,
+            proj.n_dim * proj.k_bytes,
+            proj.k_bytes,
+            proj.n_dim * proj.k_groups,
+            proj.k_groups,
+            proj.k_dim,
+            grid_z,
+            GS_MODE=proj.gs_mode,
+            IS_DIVISOR=proj.is_divisor,
+            USE_INTERLEAVE=_HAS_TL_INTERLEAVE,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            HALF_K=block_k // 2,
+            BLOCK_G=block_k // 16,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+        return out
+    except oom_exc:
+        raise
+    except Exception as exc:
+        _warn_triton_moe_fallback_once("_w2_nvfp4_proj_bwd_dx", exc)
+        return None
+
+
+def _quantize_act_fp8_block128(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Dynamic per-token-per-128-block FP8 (`float8_e4m3fn`) quantization returning `(q [M, D], s [D//128, M])`."""
+    fp8_e4m3 = getattr(torch, "float8_e4m3fn", None)
+    if (
+        not _HAS_TRITON
+        or fp8_e4m3 is None
+        or not x.is_cuda
+        or x.ndim != 2
+        or x.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        return None
+    m_dim, d_dim = int(x.shape[0]), int(x.shape[1])
+    if d_dim <= 0 or (d_dim % 128 != 0):
+        return None
+    n_blocks = d_dim // 128
+    if m_dim == 0:
+        return (
+            torch.empty((0, d_dim), device=x.device, dtype=fp8_e4m3),
+            torch.empty((n_blocks, 0), device=x.device, dtype=torch.float32),
+        )
+    x_c = x.contiguous()
+    q_out = torch.empty((m_dim, d_dim), device=x_c.device, dtype=fp8_e4m3)
+    s_out = torch.empty((n_blocks, m_dim), device=x_c.device, dtype=torch.float32)
+    block_m = 32
+    grid = ((m_dim + block_m - 1) // block_m, n_blocks)
+    oom_exc = getattr(torch.cuda, "OutOfMemoryError", MemoryError)
+    try:
+        _quantize_act_fp8_block128_kernel[grid](
+            x_c,
+            q_out,
+            s_out,
+            m_dim,
+            d_dim,
+            d_dim,
+            m_dim,
+            BLOCK_M=block_m,
+            BLOCK_K=128,
+            num_warps=4,
+        )
+        return q_out, s_out
+    except oom_exc:
+        raise
+    except Exception as exc:
+        _warn_triton_moe_fallback_once("_quantize_act_fp8_block128", exc)
+        return None
+
+
+def _w2_fp8_proj_fwd(
+    x: torch.Tensor,
+    proj: _W2FP8ProjSpec,
+    offs: torch.Tensor,
+    *,
+    force_w8a16: bool = False,
+    force_w8a8: bool = False,
+) -> torch.Tensor | None:
+    """Launch fused Triton FP8 (`W8A8` blockwise `[128,128]` or `W8A16`) grouped GEMM forward `Y = X @ W^T`."""
+    io = _w2_validate_gemm_io(x, offs, proj.n_exp, proj.k_dim)
+    if io is None:
+        return None
+    x_c, offs_c, n_tok = io
+    if n_tok == 0:
+        return torch.empty((0, proj.n_dim), device=x_c.device, dtype=x_c.dtype)
+
+    oom_exc = getattr(torch.cuda, "OutOfMemoryError", MemoryError)
+
+    # Tier 1: Blockwise [128, 128] W8A8 FP8 Tensor-Core GEMM for high-M training/prefill on sm >= 89
+    if _w2_triton_w8a8_eligible(
+        x_c.device,
+        x_c.dtype,
+        proj.w.dtype,
+        n_tok,
+        proj.n_dim,
+        proj.k_dim,
+        proj.s0,
+        proj.s1,
+        proj.bm,
+        proj.bn,
+        force_w8a16=force_w8a16,
+        force_w8a8=force_w8a8,
+    ):
+        q_pair = _quantize_act_fp8_block128(x_c)
+        if q_pair is not None:
+            a_fp8, a_s = q_pair
+            bm_8, bn_8, bk_8, gz_8, nw_8, ns_8 = _w2_triton_moe_launch_cfg(
+                n_tok, proj.n_exp, w8a8=True, is_bwd=False
+            )
+            out_8 = torch.empty((n_tok, proj.n_dim), device=x_c.device, dtype=x_c.dtype)
+            grid_8 = (proj.n_dim // bn_8, proj.n_exp, gz_8)
+            try:
+                _fp8_grouped_gemm_w8a8_fwd_kernel[grid_8](
+                    a_fp8,
+                    a_s,
+                    proj.w,
+                    proj.s_c,
+                    offs_c,
+                    out_8,
+                    proj.k_dim // 128,
+                    proj.k_dim,
+                    n_tok,
+                    proj.n_dim * proj.k_dim,
+                    proj.k_dim,
+                    proj.stride_se,
+                    proj.stride_sn,
+                    proj.n_dim,
+                    gz_8,
+                    BLOCK_M=bm_8,
+                    BLOCK_N=bn_8,
+                    BLOCK_K=bk_8,
+                    num_warps=nw_8,
+                    num_stages=ns_8,
+                )
+                return out_8
+            except oom_exc:
+                raise
+            except Exception as exc:
+                _warn_triton_moe_fallback_once("_w2_fp8_proj_fwd_w8a8", exc)
+
+    # Tier 2: Exact W8A16 FP8 grouped GEMM (decode fast path & arbitrary scale layouts)
+    block_m, block_n, block_k, grid_z, num_warps, num_stages = _w2_triton_moe_launch_cfg(n_tok, proj.n_exp)
+    n_uniform = (proj.s0 == 1) or (proj.bm % block_n == 0)
+    k_uniform = (proj.s1 == 1) or (proj.bn % block_k == 0)
+    if n_uniform and k_uniform:
+        scale_mode = 0
+    elif k_uniform:
+        scale_mode = 1
+    else:
+        scale_mode = 2
+
+    out = torch.empty((n_tok, proj.n_dim), device=x_c.device, dtype=x_c.dtype)
+    grid = ((proj.n_dim + block_n - 1) // block_n, proj.n_exp, grid_z)
+    try:
+        _fp8_grouped_gemm_w8a16_fwd_kernel[grid](
+            x_c,
+            proj.w,
+            proj.s_c,
+            offs_c,
+            out,
+            proj.n_dim,
+            proj.k_dim,
+            proj.k_dim,
+            proj.n_dim * proj.k_dim,
+            proj.k_dim,
+            proj.stride_se,
+            proj.stride_sn,
+            proj.n_dim,
+            proj.bm,
+            proj.bn,
+            grid_z,
+            SCALE_MODE=scale_mode,
+            S0_IS_ONE=(proj.s0 == 1),
+            S1_IS_ONE=(proj.s1 == 1),
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+        return out
+    except oom_exc:
+        raise
+    except Exception as exc:
+        _warn_triton_moe_fallback_once("_w2_fp8_proj_fwd_w8a16", exc)
+        return None
+
+
+def _w2_fp8_proj_bwd_dx(
+    dy: torch.Tensor,
+    proj: _W2FP8ProjSpec,
+    offs: torch.Tensor,
+    *,
+    force_w8a16: bool = False,
+    force_w8a8: bool = False,
+) -> torch.Tensor | None:
+    """Launch fused Triton FP8 (`W8A8` blockwise `[128,128]` or `W8A16`) grouped GEMM backward `dX = dY @ W`."""
+    io = _w2_validate_gemm_io(dy, offs, proj.n_exp, proj.n_dim)
+    if io is None:
+        return None
+    dy_c, offs_c, n_tok = io
+    if n_tok == 0:
+        return torch.empty((0, proj.k_dim), device=dy_c.device, dtype=dy_c.dtype)
+
+    oom_exc = getattr(torch.cuda, "OutOfMemoryError", MemoryError)
+
+    # Tier 1: Blockwise [128, 128] W8A8 FP8 Tensor-Core backward `dX = dY @ W`
+    if _w2_triton_w8a8_eligible(
+        dy_c.device,
+        dy_c.dtype,
+        proj.w.dtype,
+        n_tok,
+        proj.n_dim,
+        proj.k_dim,
+        proj.s0,
+        proj.s1,
+        proj.bm,
+        proj.bn,
+        force_w8a16=force_w8a16,
+        force_w8a8=force_w8a8,
+    ):
+        q_pair = _quantize_act_fp8_block128(dy_c)
+        if q_pair is not None:
+            dy_fp8, dy_s = q_pair
+            bm_8, bn_8, bk_8, gz_8, nw_8, ns_8 = _w2_triton_moe_launch_cfg(
+                n_tok, proj.n_exp, w8a8=True, is_bwd=True
+            )
+            out_8 = torch.empty((n_tok, proj.k_dim), device=dy_c.device, dtype=dy_c.dtype)
+            grid_8 = (proj.k_dim // bk_8, proj.n_exp, gz_8)
+            try:
+                _fp8_grouped_gemm_w8a8_bwd_dx_kernel[grid_8](
+                    dy_fp8,
+                    dy_s,
+                    proj.w,
+                    proj.s_c,
+                    offs_c,
+                    out_8,
+                    proj.n_dim // 128,
+                    proj.n_dim,
+                    n_tok,
+                    proj.n_dim * proj.k_dim,
+                    proj.k_dim,
+                    proj.stride_se,
+                    proj.stride_sn,
+                    proj.k_dim,
+                    gz_8,
+                    BLOCK_M=bm_8,
+                    BLOCK_N=bn_8,
+                    BLOCK_K=bk_8,
+                    num_warps=nw_8,
+                    num_stages=ns_8,
+                )
+                return out_8
+            except oom_exc:
+                raise
+            except Exception as exc:
+                _warn_triton_moe_fallback_once("_w2_fp8_proj_bwd_dx_w8a8", exc)
+
+    # Tier 2: Exact W8A16 FP8 grouped GEMM backward `dX = dY @ W`
+    block_m, block_n, block_k, grid_z, num_warps, num_stages = _w2_triton_moe_launch_cfg(
+        n_tok, proj.n_exp, is_bwd=True
+    )
+    n_uniform = (proj.s0 == 1) or (proj.bm % block_n == 0)
+    k_uniform = (proj.s1 == 1) or (proj.bn % block_k == 0)
+    if n_uniform and k_uniform:
+        scale_mode = 0
+    elif k_uniform:
+        scale_mode = 1
+    else:
+        scale_mode = 2
+
+    out = torch.empty((n_tok, proj.k_dim), device=dy_c.device, dtype=dy_c.dtype)
+    grid = ((proj.k_dim + block_k - 1) // block_k, proj.n_exp, grid_z)
+    try:
+        _fp8_grouped_gemm_w8a16_bwd_dx_kernel[grid](
+            dy_c,
+            proj.w,
+            proj.s_c,
+            offs_c,
+            out,
+            proj.n_dim,
+            proj.k_dim,
+            proj.n_dim,
+            proj.n_dim * proj.k_dim,
+            proj.k_dim,
+            proj.stride_se,
+            proj.stride_sn,
+            proj.k_dim,
+            proj.bm,
+            proj.bn,
+            grid_z,
+            SCALE_MODE=scale_mode,
+            S0_IS_ONE=(proj.s0 == 1),
+            S1_IS_ONE=(proj.s1 == 1),
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+        return out
+    except oom_exc:
+        raise
+    except Exception as exc:
+        _warn_triton_moe_fallback_once("_w2_fp8_proj_bwd_dx_w8a16", exc)
+        return None
+
+
+def _nvfp4_grouped_gemm_fwd(
+    x: torch.Tensor,
+    w_packed: torch.Tensor,
+    w_scale: torch.Tensor,
+    w_global_scale: torch.Tensor | float | None,
+    offs: torch.Tensor,
+    *,
+    group_size: int = 16,
+    global_scale_mode: str = "divisor",
+) -> torch.Tensor | None:
+    """Standalone fused Triton W4A16 NVFP4 grouped GEMM forward `Y = X @ W^T`, or `None` if unsupported."""
+    if not _w2_triton_moe_enabled(x.device):
+        return None
+    proj = _resolve_w2_nvfp4_proj(
+        w_packed, w_scale, w_global_scale, x.device, group_size=group_size, global_scale_mode=global_scale_mode
+    )
+    if proj is None:
+        return None
+    return _w2_nvfp4_proj_fwd(x, proj, offs)
+
+
+def _nvfp4_grouped_gemm_bwd_dx(
+    dy: torch.Tensor,
+    w_packed: torch.Tensor,
+    w_scale: torch.Tensor,
+    w_global_scale: torch.Tensor | float | None,
+    offs: torch.Tensor,
+    *,
+    group_size: int = 16,
+    global_scale_mode: str = "divisor",
+) -> torch.Tensor | None:
+    """Standalone fused Triton W4A16 NVFP4 grouped GEMM backward `dX = dY @ W`, or `None` if unsupported."""
+    if not _w2_triton_moe_enabled(dy.device):
+        return None
+    proj = _resolve_w2_nvfp4_proj(
+        w_packed, w_scale, w_global_scale, dy.device, group_size=group_size, global_scale_mode=global_scale_mode
+    )
+    if proj is None:
+        return None
+    return _w2_nvfp4_proj_bwd_dx(dy, proj, offs)
+
+
+def _fp8_grouped_gemm_fwd(
+    x: torch.Tensor,
+    w_fp8: torch.Tensor,
+    scale_inv: torch.Tensor | None,
+    offs: torch.Tensor,
+    *,
+    block_size: tuple[int, int] | None = None,
+    force_w8a16: bool = False,
+    force_w8a8: bool = False,
+) -> torch.Tensor | None:
+    """Standalone fused Triton FP8 (`W8A8`/`W8A16`) grouped GEMM forward `Y = X @ W^T`, or `None` if unsupported."""
+    if not _w2_triton_moe_enabled(x.device):
+        return None
+    proj = _resolve_w2_fp8_proj(w_fp8, scale_inv, x.device, block_size=block_size)
+    if proj is None:
+        return None
+    return _w2_fp8_proj_fwd(x, proj, offs, force_w8a16=force_w8a16, force_w8a8=force_w8a8)
+
+
+def _fp8_grouped_gemm_bwd_dx(
+    dy: torch.Tensor,
+    w_fp8: torch.Tensor,
+    scale_inv: torch.Tensor | None,
+    offs: torch.Tensor,
+    *,
+    block_size: tuple[int, int] | None = None,
+    force_w8a16: bool = False,
+    force_w8a8: bool = False,
+) -> torch.Tensor | None:
+    """Standalone fused Triton FP8 (`W8A8`/`W8A16`) grouped GEMM backward `dX = dY @ W`, or `None` if unsupported."""
+    if not _w2_triton_moe_enabled(dy.device):
+        return None
+    proj = _resolve_w2_fp8_proj(w_fp8, scale_inv, dy.device, block_size=block_size)
+    if proj is None:
+        return None
+    return _w2_fp8_proj_bwd_dx(dy, proj, offs, force_w8a16=force_w8a16, force_w8a8=force_w8a8)
+
+
+def _w2_triton_proj_fwd(
+    x: torch.Tensor,
+    proj: _W2NVFP4ProjSpec | _W2FP8ProjSpec,
+    offs: torch.Tensor,
+) -> torch.Tensor | None:
+    if isinstance(proj, _W2NVFP4ProjSpec):
+        return _w2_nvfp4_proj_fwd(x, proj, offs)
+    return _w2_fp8_proj_fwd(x, proj, offs)
+
+
+def _w2_triton_proj_bwd_dx(
+    dy: torch.Tensor,
+    proj: _W2NVFP4ProjSpec | _W2FP8ProjSpec,
+    offs: torch.Tensor,
+) -> torch.Tensor | None:
+    if isinstance(proj, _W2NVFP4ProjSpec):
+        return _w2_nvfp4_proj_bwd_dx(dy, proj, offs)
+    return _w2_fp8_proj_bwd_dx(dy, proj, offs)
+
+
+def _resolve_w2_triton_moe_dispatch(
+    flat_hidden: torch.Tensor,
+    top_k_index: torch.Tensor,
+    experts_mod: nn.Module,
+    n_exp: int,
+    c_step: int,
+    is_std_silu: bool,
+    *,
+    chunk_experts: int | None = None,
+    nvfp4_mode_override: str | None = None,
+) -> _W2TritonMoESpec | None:
+    """Return a `_W2TritonMoESpec` when Wave 2 fused Triton grouped MoE dispatch can run, else `None`."""
+    if not is_std_silu or n_exp <= 0 or n_exp > 65535:
+        return None
+    if chunk_experts is not None and n_exp > c_step:
+        return None
+    n_total = int(top_k_index.numel())
+    k_slots = int(top_k_index.shape[1]) if top_k_index.ndim >= 2 else 1
+    if n_total <= 0 or n_total > 2_000_000_000 or k_slots <= 0:
+        return None
+    if flat_hidden.ndim != 2:
+        return None
+    spec = _resolve_w2_triton_moe_spec(
+        experts_mod,
+        flat_hidden.device,
+        flat_hidden.dtype,
+        int(flat_hidden.shape[1]),
+        nvfp4_mode_override=nvfp4_mode_override,
+        require_cuda_triton=True,
+    )
+    if spec is None or spec.n_exp != n_exp:
+        return None
+    return spec
+
+
+def _maybe_w2_triton_moe_backward_dx(
+    experts_mod: nn.Module,
+    gu_all: torch.Tensor,
+    grad_y_all: torch.Tensor,
+    offs: torch.Tensor,
+    *,
+    nvfp4_mode_override: str | None = None,
+) -> torch.Tensor | None:
+    """Run fused Wave 2 Triton MoE `dX` backward (`dY @ W_dn -> SwiGLU_bwd -> dGU @ W_gu`) with 0 BF16 weight writes."""
+    if grad_y_all.ndim != 2 or gu_all.ndim != 2:
+        return None
+    spec = _resolve_w2_triton_moe_spec(
+        experts_mod,
+        grad_y_all.device,
+        grad_y_all.dtype,
+        int(grad_y_all.shape[1]),
+        nvfp4_mode_override=nvfp4_mode_override,
+        require_cuda_triton=True,
+    )
+    if spec is None or int(offs.shape[0]) != spec.n_exp:
+        return None
+    grad_mid = _w2_triton_proj_bwd_dx(grad_y_all, spec.dn, offs)
+    if grad_mid is None:
+        return None
+    grad_gu = _swiglu_backward_analytic(gu_all, grad_mid)
+    del grad_mid
+    grad_x = _w2_triton_proj_bwd_dx(grad_gu, spec.gu, offs)
+    del grad_gu
+    return grad_x
+
+
 def _can_use_zero_sync_moe(
     flat_hidden: torch.Tensor,
     top_k_index: torch.Tensor,
@@ -2561,6 +4314,59 @@ def _moe_routed_forward_impl(
     is_std_silu = _is_standard_silu(act_fn)
     do_cache = bool(capture_recompute_cache and is_std_silu)
     c_step = max(1, int(_MOE_CHUNK_EXPERTS if chunk_experts is None else chunk_experts))
+
+    # Wave 2 Fused Triton W4A16 (NVFP4) / W8A16+W8A8 (FP8) Grouped MoE GEMM:
+    # 0 full-expert BF16 weight materialization, 0 host syncs, idle experts exit immediately (0 bytes read).
+    w2_spec = _resolve_w2_triton_moe_dispatch(
+        flat_hidden,
+        top_k_index,
+        experts_mod,
+        n_exp,
+        c_step,
+        is_std_silu,
+        chunk_experts=chunk_experts,
+        nvfp4_mode_override=nvfp4_mode_override,
+    )
+    if w2_spec is not None:
+        perm, tok_sorted, _slot_sorted, valid_sorted, offs = _build_moe_dispatch_plan_zero_sync(
+            top_k_index, n_exp, flat_hidden.device
+        )
+        flat_w = top_k_weights.reshape(-1)
+        w_raw = flat_w.index_select(0, perm.to(device=flat_w.device)).to(device=flat_hidden.device)
+        w_sorted = torch.where(valid_sorted, w_raw, w_raw.new_zeros(()))
+        del w_raw
+        x_sorted = flat_hidden.index_select(0, tok_sorted).contiguous()
+        gu_all_w2 = _w2_triton_proj_fwd(x_sorted, w2_spec.gu, offs)
+        del x_sorted
+        y_all_w2: torch.Tensor | None = None
+        if gu_all_w2 is not None:
+            gate, up = gu_all_w2.chunk(2, dim=-1)
+            mid_all = (F.silu(gate) * up).contiguous()
+            del gate, up
+            y_all_w2 = _w2_triton_proj_fwd(mid_all, w2_spec.dn, offs)
+            del mid_all
+        if gu_all_w2 is not None and y_all_w2 is not None:
+            contrib = (y_all_w2 * w_sorted.unsqueeze(-1).to(y_all_w2.dtype)).contiguous()
+            out.index_add_(0, tok_sorted, contrib)
+            del contrib
+            if do_cache:
+                cache_w2 = (
+                    None,
+                    gu_all_w2.detach(),
+                    y_all_w2.detach(),
+                    perm.detach(),
+                    tok_sorted.detach(),
+                    w_sorted.detach(),
+                    None,
+                    None,
+                    offs.detach(),
+                    valid_sorted.detach(),
+                )
+                del gu_all_w2, y_all_w2
+                return out, cache_w2
+            del gu_all_w2, y_all_w2
+            return out, None
+        del gu_all_w2, y_all_w2
 
     # Zero-Sync Single-Chunk GPU `offs` Path (`B1` + `B5` + `B2`):
     # 0 `counts.tolist()` GPU->CPU syncs, 0 H2D `offs` copies, 0 `active_spans` Python loops.
@@ -2889,27 +4695,34 @@ class _QuantMoERoutedAutogradFn(torch.autograd.Function):
                     y_all = None
 
                     if need_h and grad_h is not None:
-                        if isinstance(saved_gu_w, torch.Tensor) and isinstance(saved_dn_w, torch.Tensor):
-                            gu_chunk = saved_gu_w
-                            dn_chunk = saved_dn_w
-                            saved_gu_w = None
-                            saved_dn_w = None
-                        else:
-                            n_exp_zs = _num_experts_of(experts_mod)
-                            gu_chunk, dn_chunk = _dequant_experts_chunk(
-                                experts_mod, list(range(n_exp_zs)), dtype=flat_hidden.dtype
-                            )
-                        assert isinstance(gu_chunk, torch.Tensor) and isinstance(dn_chunk, torch.Tensor)
-                        gu_w_b = gu_chunk.to(device=flat_hidden.device, dtype=flat_hidden.dtype)
-                        dn_w_b = dn_chunk.to(device=flat_hidden.device, dtype=flat_hidden.dtype)
-                        gu_chunk = None
-                        dn_chunk = None
                         grad_y_all = (
                             go_all.to(dtype=flat_hidden.dtype)
                             * w_sorted.unsqueeze(-1).to(dtype=flat_hidden.dtype)
                         )
-                        grad_x_all = _moe_zero_sync_backward_dx(gu_all, grad_y_all, gu_w_b, dn_w_b, offs)
-                        del gu_w_b, dn_w_b, grad_y_all
+                        grad_x_all: torch.Tensor | None = None
+                        if saved_gu_w is None and saved_dn_w is None:
+                            grad_x_all = _maybe_w2_triton_moe_backward_dx(
+                                experts_mod, gu_all, grad_y_all, offs
+                            )
+                        if grad_x_all is None:
+                            if isinstance(saved_gu_w, torch.Tensor) and isinstance(saved_dn_w, torch.Tensor):
+                                gu_chunk = saved_gu_w
+                                dn_chunk = saved_dn_w
+                                saved_gu_w = None
+                                saved_dn_w = None
+                            else:
+                                n_exp_zs = _num_experts_of(experts_mod)
+                                gu_chunk, dn_chunk = _dequant_experts_chunk(
+                                    experts_mod, list(range(n_exp_zs)), dtype=flat_hidden.dtype
+                                )
+                            assert isinstance(gu_chunk, torch.Tensor) and isinstance(dn_chunk, torch.Tensor)
+                            gu_w_b = gu_chunk.to(device=flat_hidden.device, dtype=flat_hidden.dtype)
+                            dn_w_b = dn_chunk.to(device=flat_hidden.device, dtype=flat_hidden.dtype)
+                            gu_chunk = None
+                            dn_chunk = None
+                            grad_x_all = _moe_zero_sync_backward_dx(gu_all, grad_y_all, gu_w_b, dn_w_b, offs)
+                            del gu_w_b, dn_w_b
+                        del grad_y_all
                         grad_h.index_add_(
                             0,
                             tok_valid_dev,
@@ -2985,6 +4798,82 @@ class _QuantMoERoutedAutogradFn(torch.autograd.Function):
             act_fn = getattr(experts_mod, "act_fn", None) or F.silu
             is_std_silu = _is_standard_silu(act_fn)
             flat_grad_w = grad_w.view(-1) if grad_w is not None else None
+
+            # Wave 2 Fused Triton W4A16 (NVFP4) / W8A16+W8A8 (FP8) uncheckpointed backward
+            w2_spec_b = _resolve_w2_triton_moe_dispatch(
+                flat_hidden,
+                top_k_index,
+                experts_mod,
+                n_exp,
+                c_step,
+                is_std_silu,
+            )
+            if w2_spec_b is not None:
+                perm_u, tok_u, _slot_u, valid_u, offs_u = _build_moe_dispatch_plan_zero_sync(
+                    top_k_index, n_exp, flat_hidden.device
+                )
+                flat_w = top_k_weights.reshape(-1)
+                w_raw = flat_w.index_select(0, perm_u.to(device=flat_w.device)).to(
+                    device=flat_hidden.device
+                )
+                w_u = torch.where(valid_u, w_raw, w_raw.new_zeros(()))
+                del w_raw
+                x_u = flat_hidden.index_select(0, tok_u).contiguous()
+                gu_all = _w2_triton_proj_fwd(x_u, w2_spec_b.gu, offs_u)
+                del x_u
+                w2_ok = gu_all is not None
+                if w2_ok and flat_grad_w is not None:
+                    assert gu_all is not None
+                    gate, up = gu_all.chunk(2, dim=-1)
+                    mid_u = (F.silu(gate) * up).contiguous()
+                    del gate, up
+                    y_all = _w2_triton_proj_fwd(mid_u, w2_spec_b.dn, offs_u)
+                    del mid_u
+                    w2_ok = y_all is not None
+                go_u_w2: torch.Tensor | None = grad_out.index_select(0, tok_u) if w2_ok else None
+                grad_x_u_w2: torch.Tensor | None = None
+                if w2_ok and need_h and grad_h is not None:
+                    assert gu_all is not None and go_u_w2 is not None
+                    grad_y_u = (
+                        go_u_w2.to(dtype=flat_hidden.dtype)
+                        * w_u.unsqueeze(-1).to(dtype=flat_hidden.dtype)
+                    )
+                    grad_mid_u = _w2_triton_proj_bwd_dx(grad_y_u, w2_spec_b.dn, offs_u)
+                    del grad_y_u
+                    if grad_mid_u is not None:
+                        grad_gu_u = _swiglu_backward_analytic(gu_all, grad_mid_u)
+                        del grad_mid_u
+                        grad_x_u_w2 = _w2_triton_proj_bwd_dx(grad_gu_u, w2_spec_b.gu, offs_u)
+                        del grad_gu_u
+                    w2_ok = grad_x_u_w2 is not None
+                if w2_ok:
+                    if flat_grad_w is not None and y_all is not None and go_u_w2 is not None:
+                        perm_u_w = perm_u.to(device=top_k_weights.device)
+                        n_total = int(tok_u.shape[0])
+                        for r0 in range(0, n_total, w_dot_step):
+                            r1 = min(n_total, r0 + w_dot_step)
+                            gw_r = (go_u_w2[r0:r1].to(acc_dt) * y_all[r0:r1].to(acc_dt)).sum(dim=-1)
+                            gw_r = torch.where(valid_u[r0:r1], gw_r, gw_r.new_zeros(()))
+                            flat_grad_w.index_copy_(
+                                0,
+                                perm_u_w[r0:r1],
+                                gw_r.to(device=top_k_weights.device, dtype=top_k_weights.dtype),
+                            )
+                            del gw_r
+                    y_all = None
+                    if need_h and grad_h is not None and grad_x_u_w2 is not None:
+                        grad_h.index_add_(
+                            0,
+                            tok_u,
+                            grad_x_u_w2.contiguous().to(dtype=flat_hidden.dtype),
+                        )
+                        del grad_x_u_w2
+                    del go_u_w2
+                    gu_all = None
+                    return grad_h, None, grad_w, None
+                del go_u_w2, grad_x_u_w2
+                gu_all = None
+                y_all = None
 
             # Zero-Sync Single-Chunk GPU `offs` uncheckpointed backward
             if _can_use_zero_sync_moe(flat_hidden, top_k_index, experts_mod, n_exp, c_step, is_std_silu):

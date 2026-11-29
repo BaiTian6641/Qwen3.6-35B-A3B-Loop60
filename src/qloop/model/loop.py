@@ -174,6 +174,8 @@ class LoopSpec:
     mor_aux_weight: float = 0.01
     write_mask: bool = True
     checkpoint: bool = False
+    checkpoint_every: int = 1
+    checkpoint_coda: bool = True
     collect_routing: bool = False
     kv_proj_names: tuple[str, ...] = ("k_proj", "v_proj")
     write_zero_names: tuple[str, ...] = ("in_proj_qkvz", "in_proj_qkv")
@@ -186,6 +188,12 @@ class LoopSpec:
             raise ValueError(
                 f"gate_mode must be 'raw', 'sigmoid', or 'softplus_floor', got {self.gate_mode!r}"
             )
+        if (
+            isinstance(self.checkpoint_every, bool)
+            or not isinstance(self.checkpoint_every, int)
+            or self.checkpoint_every < 1
+        ):
+            raise ValueError(f"checkpoint_every must be an int >= 1, got {self.checkpoint_every!r}")
 
     @classmethod
     def from_dict(cls, d: dict[str, Any] | None) -> LoopSpec:
@@ -222,6 +230,12 @@ class LoopSpec:
             raise ValueError(f"need 0 <= prelude_end < core_end <= {n}, got {self.prelude_end}, {self.core_end}")
         if self.num_passes < 1:
             raise ValueError("num_passes must be >= 1")
+        if (
+            isinstance(self.checkpoint_every, bool)
+            or not isinstance(self.checkpoint_every, int)
+            or self.checkpoint_every < 1
+        ):
+            raise ValueError(f"checkpoint_every must be an int >= 1, got {self.checkpoint_every!r}")
         if self.bridge_mode not in ("concat", "subspace"):
             raise ValueError(f"bridge_mode must be 'concat' or 'subspace', got {self.bridge_mode!r}")
         if self.bridge_up_std < 0:
@@ -325,6 +339,59 @@ def _detach_coda_arg(val: Any) -> Any:
     return val
 
 
+def _first_batch_dim(val: Any, *, key: str | None = None) -> int | None:
+    if isinstance(val, torch.Tensor):
+        if key == "position_ids" and val.ndim == 3 and int(val.shape[0]) == 3:
+            return int(val.shape[1])
+        if val.ndim >= 2:
+            return int(val.shape[0])
+        return None
+    if isinstance(val, (tuple, list)):
+        for item in val:
+            b = _first_batch_dim(item)
+            if b is not None:
+                return b
+        return None
+    if isinstance(val, dict):
+        for v in val.values():
+            b = _first_batch_dim(v)
+            if b is not None:
+                return b
+        return None
+    return None
+
+
+def _infer_coda_batch_size(c_args: tuple[Any, ...], c_kw: dict[str, Any]) -> int | None:
+    for pref in ("position_ids", "position_embeddings", "attention_mask"):
+        if pref in c_kw:
+            b = _first_batch_dim(c_kw[pref], key=pref)
+            if b is not None:
+                return b
+    for k, v in c_kw.items():
+        if k == "cache_position":
+            continue
+        b = _first_batch_dim(v, key=k)
+        if b is not None:
+            return b
+    return _first_batch_dim(c_args)
+
+
+def _repeat_coda_arg(val: Any, cached_bsz: int, mult: int, *, key: str | None = None) -> Any:
+    if isinstance(val, torch.Tensor):
+        if key == "position_ids" and val.ndim == 3 and int(val.shape[0]) == 3 and int(val.shape[1]) == cached_bsz:
+            return val.repeat(1, mult, 1)
+        if val.ndim >= 2 and int(val.shape[0]) == cached_bsz:
+            return val.repeat(mult, *([1] * (val.ndim - 1)))
+        return val
+    if isinstance(val, tuple):
+        return tuple(_repeat_coda_arg(v, cached_bsz, mult) for v in val)
+    if isinstance(val, list):
+        return [_repeat_coda_arg(v, cached_bsz, mult) for v in val]
+    if isinstance(val, dict):
+        return {k: _repeat_coda_arg(v, cached_bsz, mult, key=k) for k, v in val.items()}
+    return val
+
+
 class LoopContext:
     """Per-forward state. Captured by checkpoint closures, so recompute sees the same state."""
 
@@ -342,6 +409,8 @@ class LoopContext:
         self.pass_raw_h: dict[int, torch.Tensor] = {}
         self.pass_exit_h: dict[int, torch.Tensor] = {}
         self.coda_call_args: dict[int, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+        self.coda_batch_size: int | None = None
+        self.prefix_frozen: bool = False
         self.stats: dict[str, float] = {}
 
     def release_graph(self, *, clear_routing: bool = False) -> None:
@@ -367,6 +436,7 @@ class LoopContext:
         self.pass_raw_h.clear()
         self.pass_exit_h.clear()
         self.coda_call_args.clear()
+        self.coda_batch_size = None
         if clear_routing:
             self.routing.clear()
 
@@ -736,7 +806,7 @@ class VirtualLayer(nn.Module):
     def forward(self, hidden_states: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
         ctl, s = self._ctl, self.slot
         if s.vidx == 0:
-            ctl._begin_forward()
+            ctl._begin_forward(hidden_states=hidden_states, kwargs=kwargs)
         if s.r > ctl.active_passes:  # depth sampling / test-time depth < trained depth
             return (hidden_states, *([None] * ctl._tuple_extra)) if ctl._tuple_out else hidden_states
         ctx = ctl.ctx
@@ -814,8 +884,12 @@ class VirtualLayer(nn.Module):
                 else:
                     cap_kw[k_arg] = _detach_coda_arg(v_arg)
             ctx.coda_call_args[s.phys] = (tuple(_detach_coda_arg(a) for a in args), cap_kw)
+            ctx.coda_batch_size = int(x.shape[0])
 
-        if ctl.spec.checkpoint and self.training and torch.is_grad_enabled():
+        if ctx.prefix_frozen and s.vidx < ctl.spec.prelude_end + ctl.spec.core_len:
+            with torch.no_grad():
+                out = run(x)
+        elif ctl._should_checkpoint_slot(s) and self.training and torch.is_grad_enabled():
             out = checkpoint(run, x, use_reentrant=False)
         else:
             out = run(x)
@@ -1242,8 +1316,51 @@ class LoopController:
         return hook
 
     # ------------------------------------------------------------------ forward-time helpers
-    def _begin_forward(self) -> None:
+    def _compute_prefix_frozen(
+        self,
+        hidden_states: torch.Tensor | None = None,
+        kwargs: dict[str, Any] | None = None,
+    ) -> bool:
+        """Return True iff Prelude (`r=0`) + Core Pass 1 (`r=1`) have zero differentiable dependencies."""
+        if hidden_states is None or hidden_states.requires_grad:
+            return False
+        for layer in self._orig["layers"][: self.spec.core_end]:
+            for p in layer.parameters():
+                if p.requires_grad:
+                    return False
+        if (
+            self.spec.mor
+            and self.adapters.mor_router is not None
+            and any(p.requires_grad for p in self.adapters.mor_router.parameters())
+        ):
+            return False
+        tm = self.parts.text_model
+        for attr in ("d1_lora", "engram", "expert_deltas"):
+            mod = getattr(tm, attr, None)
+            if isinstance(mod, nn.Module) and any(p.requires_grad for p in mod.parameters()):
+                return False
+        if kwargs:
+            pkv = extract_cache_from_kwargs(kwargs)
+            if pkv is not None and isinstance(getattr(pkv, "_pending_replay", None), dict):
+                return False
+        return True
+
+    def _should_checkpoint_slot(self, s: Slot) -> bool:
+        if not self.spec.checkpoint:
+            return False
+        if s.r >= 2:
+            return ((s.phys - self.spec.prelude_end) % self.spec.checkpoint_every) == 0
+        if s.r == 0 and s.phys >= self.spec.core_end:
+            return bool(self.spec.checkpoint_coda)
+        return True
+
+    def _begin_forward(
+        self,
+        hidden_states: torch.Tensor | None = None,
+        kwargs: dict[str, Any] | None = None,
+    ) -> None:
         self.ctx = LoopContext()
+        self.ctx.prefix_frozen = self._compute_prefix_frozen(hidden_states, kwargs)
 
     def release_graph(self, *, clear_routing: bool = False) -> None:
         """Release live autograd tensors held in `self.ctx` after backward or when skipping backward."""
@@ -1316,26 +1433,39 @@ class LoopController:
         """
         tm = self.parts.text_model
         coda_slots = [s for s in self.schedule if s.r == 0 and s.phys >= self.spec.core_end]
-        use_ckpt = bool(self.spec.checkpoint and tm.training and torch.is_grad_enabled() and h_core.requires_grad)
+        use_ckpt = bool(
+            self.spec.checkpoint
+            and self.spec.checkpoint_coda
+            and tm.training
+            and torch.is_grad_enabled()
+            and h_core.requires_grad
+        )
+        h_bsz = int(h_core.shape[0])
         seqlen = int(h_core.shape[1])
 
-        fallback_kw: dict[str, Any] = {}
-        if coda_slots and any(s.phys not in self.ctx.coda_call_args for s in coda_slots):
-            bsz = int(h_core.shape[0])
+        fallback_kw_cache: dict[str, Any] | None = None
+
+        def _get_fallback_kw() -> dict[str, Any]:
+            nonlocal fallback_kw_cache
+            if fallback_kw_cache is not None:
+                return fallback_kw_cache
+            fb: dict[str, Any] = {}
             pos_ids = kwargs.get("position_ids")
             if pos_ids is None:
                 cache_pos = kwargs.get("cache_position")
                 if isinstance(cache_pos, torch.Tensor):
-                    pos_ids = cache_pos.unsqueeze(0).expand(bsz, -1) if cache_pos.ndim == 1 else cache_pos
+                    pos_ids = cache_pos.unsqueeze(0).expand(h_bsz, -1) if cache_pos.ndim == 1 else cache_pos
                 else:
                     cache_pos = torch.arange(seqlen, device=h_core.device)
-                    pos_ids = cache_pos.unsqueeze(0).expand(bsz, -1)
-                    fallback_kw["cache_position"] = cache_pos
-                fallback_kw["position_ids"] = pos_ids
+                    pos_ids = cache_pos.unsqueeze(0).expand(h_bsz, -1)
+                    fb["cache_position"] = cache_pos
+                fb["position_ids"] = pos_ids
             if "position_embeddings" not in kwargs:
                 rot = getattr(tm, "rotary_emb", None)
                 if callable(rot):
-                    fallback_kw["position_embeddings"] = rot(h_core, pos_ids)
+                    fb["position_embeddings"] = rot(h_core, pos_ids)
+            fallback_kw_cache = fb
+            return fb
 
         coda_lsa_lens: list[tuple[Any, int]] = []
         coda_hssd_lens: list[tuple[Any, int]] = []
@@ -1371,12 +1501,29 @@ class LoopController:
                 attn_mod = getattr(inner, "self_attn", None)
                 captured = self.ctx.coda_call_args.get(s.phys)
                 if captured is not None:
-                    c_args, c_kw = captured
-                    call_kw = dict(c_kw)
+                    c_args_raw, c_kw_raw = captured
+                    cached_bsz = self.ctx.coda_batch_size or _infer_coda_batch_size(c_args_raw, c_kw_raw)
+                    if cached_bsz is None or h_bsz == cached_bsz:
+                        c_args = c_args_raw
+                        call_kw = dict(c_kw_raw)
+                    elif cached_bsz > 0 and h_bsz > cached_bsz and (h_bsz % cached_bsz == 0):
+                        mult = h_bsz // cached_bsz
+                        c_args = _repeat_coda_arg(c_args_raw, cached_bsz, mult)
+                        call_kw = {
+                            k_arg: (
+                                v_arg
+                                if k_arg == "cache_position"
+                                else _repeat_coda_arg(v_arg, cached_bsz, mult, key=k_arg)
+                            )
+                            for k_arg, v_arg in c_kw_raw.items()
+                        }
+                    else:
+                        c_args = ()
+                        call_kw = dict(_get_fallback_kw())
                     call_kw.update(kwargs)
                 else:
                     c_args = ()
-                    call_kw = dict(fallback_kw)
+                    call_kw = dict(_get_fallback_kw())
                     call_kw.update(kwargs)
                 for ck in ("past_key_values", "cache_params", "past_key_value"):
                     if ck in call_kw and ck not in kwargs:

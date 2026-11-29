@@ -822,9 +822,12 @@ def test_s2_v4_opt_ab_loop_unlock_config_loads_validates_and_enforces_policies()
     assert loop_spec.gate_mode == "softplus_floor"
     assert loop_spec.gate_floor_start == pytest.approx(0.05)
     assert loop_spec.gate_floor_end == pytest.approx(0.02)
+    assert loop_spec.gate_init == pytest.approx(-2.0)
     assert loop_spec.capture_pass_hiddens is True
-    assert loop_spec.bridge_anchor_max_start == pytest.approx(0.25)
-    assert loop_spec.bridge_anchor_max_end == pytest.approx(0.20)
+    assert list(loop_spec.bridge_init) == pytest.approx([0.05, 0.80, 0.15])
+    assert loop_spec.bridge_anchor_max_start == pytest.approx(0.80)
+    assert loop_spec.bridge_anchor_max_end == pytest.approx(0.40)
+    assert loop_spec.bridge_anchor_aux_weight == pytest.approx(0.05)
     assert loop_spec.train_pass_probs == [0.0, 1.0]
 
     # Companion subsystems validate cleanly
@@ -842,8 +845,8 @@ def test_s2_v4_opt_ab_loop_unlock_config_loads_validates_and_enforces_policies()
     assert cfg.train.train_hssd is False
     assert cfg.train.train_loop_adapters is True
     assert cfg.train.sha256_frozen_experts is True
-    assert cfg.train.direct_h2_coda_weight == pytest.approx(0.25)
-    assert cfg.train.surprisal_weight_from_d1 is True
+    assert cfg.train.direct_h2_coda_weight == pytest.approx(0.20)
+    assert cfg.train.surprisal_weight_from_d1 is False
     assert list(cfg.train.surprisal_clamp) == [0.25, 4.0]
     assert cfg.train.init_from in ("runs/s3_opt_a_block_attn_calib", "runs/s4_opt_a_d1_rl_v2")
     assert r"loop_adapters\.gates$" in list(cfg.train.optim.no_decay_patterns)

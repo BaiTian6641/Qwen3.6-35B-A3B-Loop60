@@ -6107,6 +6107,8 @@ class StaticLSABucketBuffer:
         k_buf: torch.Tensor,
         k_scale: torch.Tensor | None,
         seq_len_py: int,
+        *,
+        dequant_dtype: torch.dtype | None = None,
     ) -> None:
         """Incrementally cluster & write ONLY newly completed blocks `[synced_blocks .. nb)` IN-PLACE."""
         cfg = indexer.cfg
@@ -6130,6 +6132,8 @@ class StaticLSABucketBuffer:
         if k_scale is not None:
             s_slice = k_scale[:b, :g, lo_t:hi_t, :]
             k_slice = k_slice.float() * s_slice.float()
+            if dequant_dtype is not None:
+                k_slice = k_slice.to(dequant_dtype)
 
         # Match LSAIndexer.build() + LSAIndexer._assemble() identically on the new blocks
         z_flat = indexer.key_latent(k_slice)

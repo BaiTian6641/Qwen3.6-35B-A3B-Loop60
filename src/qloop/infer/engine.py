@@ -563,7 +563,6 @@ class _LayerHasPreviousState:
 class _QuantizedCacheLayer(_HFCacheLayerBase):  # type: ignore[misc]
     """HF 5.24+ `DynamicLayer` / `LinearAttentionLayer`-compatible per-layer view into `QuantizedHybridCache`."""
 
-    is_compileable = False
     is_sliding = False
     record_past = False
 
@@ -574,16 +573,33 @@ class _QuantizedCacheLayer(_HFCacheLayerBase):  # type: ignore[misc]
         self._layer_idx = int(layer_idx)
         self.layer_type = str(layer_type)
         is_static = bool(getattr(cache, "is_static_hybrid_cache", False))
-        self.is_compileable = bool(getattr(cache, "is_compileable", False))
-        self.supports_early_init = False if is_static else (self.layer_type == "full_attention")
+        want_compileable = True if is_static else bool(getattr(cache, "is_compileable", False))
+        want_early_init = False if is_static else (self.layer_type == "full_attention")
+        self._is_compileable = want_compileable
+        self._supports_early_init = want_early_init
         if _HFCacheLayerBase is not object:
             try:
                 super().__init__()
             except (TypeError, ValueError):
                 pass
-        if is_static:
-            self.supports_early_init = False
-            self.is_compileable = True
+        self._is_compileable = want_compileable
+        self._supports_early_init = want_early_init
+
+    @property
+    def is_compileable(self) -> bool:
+        return bool(getattr(self, "_is_compileable", False))
+
+    @is_compileable.setter
+    def is_compileable(self, value: bool) -> None:
+        self._is_compileable = bool(value)
+
+    @property
+    def supports_early_init(self) -> bool:
+        return bool(getattr(self, "_supports_early_init", False))
+
+    @supports_early_init.setter
+    def supports_early_init(self, value: bool) -> None:
+        self._supports_early_init = bool(value)
 
     @property
     def is_croppable(self) -> bool:
@@ -1920,9 +1936,9 @@ class StaticQuantizedHybridCache(QuantizedHybridCache):
         require(int(max_cache_len) >= 1, f"max_cache_len must be >= 1, got {max_cache_len}")
         require(int(batch_size) >= 1, f"batch_size must be >= 1, got {batch_size}")
         self.is_static_hybrid_cache = True
-        self.max_cache_len: int = int(max_cache_len)
-        self.batch_size: int = int(batch_size)
-        self.device: torch.device = torch.device(device) if device is not None else torch.device("cpu")
+        self._max_cache_len: int = int(max_cache_len)
+        self._batch_size: int = int(batch_size)
+        self._device: torch.device = torch.device(device) if device is not None else torch.device("cpu")
         self.unpadded_decode: bool = bool(unpadded_decode)
         self.fused_fp8_return: bool = bool(fused_fp8_return)
         self._seq_len_py: int = 0
@@ -1938,12 +1954,36 @@ class StaticQuantizedHybridCache(QuantizedHybridCache):
 
         self.conv_states = _InPlaceTensorList([None] * self.num_layers)
         self.recurrent_states = _InPlaceTensorList([None] * self.num_layers)
-        self.cache_position: torch.Tensor = torch.zeros((1,), dtype=torch.int64, device=self.device)
-        self.valid_len: torch.Tensor = torch.zeros((1,), dtype=torch.int32, device=self.device)
+        self.cache_position: torch.Tensor = torch.zeros((1,), dtype=torch.int64, device=self._device)
+        self.valid_len: torch.Tensor = torch.zeros((1,), dtype=torch.int32, device=self._device)
 
         for lyr in self.layers:
             lyr.supports_early_init = False
             lyr.is_compileable = True
+
+    @property
+    def batch_size(self) -> int:
+        return self._batch_size
+
+    @batch_size.setter
+    def batch_size(self, value: int) -> None:
+        self._batch_size = int(value)
+
+    @property
+    def max_cache_len(self) -> int:
+        return self._max_cache_len
+
+    @max_cache_len.setter
+    def max_cache_len(self, value: int) -> None:
+        self._max_cache_len = int(value)
+
+    @property
+    def device(self) -> torch.device:
+        return self._device
+
+    @device.setter
+    def device(self, value: torch.device | str) -> None:
+        self._device = torch.device(value)
 
     def _target_float_dtype(self, fallback: torch.dtype) -> torch.dtype:
         if self.mode == "bf16":
@@ -2517,7 +2557,7 @@ class StaticQuantizedHybridCache(QuantizedHybridCache):
             ix = self._lsa_indexers.get(cidx)
             if ix is not None and n_copy > 0:
                 k_buf, _v_buf, k_sc, _v_sc, _ = self.get_static_kv_buffers(cidx)
-                lsa_buf.sync_from_static_kv(ix, k_buf, k_sc, n_copy)
+                lsa_buf.sync_from_static_kv(ix, k_buf, k_sc, n_copy, dequant_dtype=self._k_dtypes[cidx])
 
     def advance_step(self, delta: int = 1) -> None:
         """Advance GPU-resident position counters and Python mirror with ZERO host sync."""
@@ -2543,7 +2583,7 @@ class StaticQuantizedHybridCache(QuantizedHybridCache):
             bs = int(getattr(getattr(ix, "cfg", None), "block_size", 0) or 0)
             if bs > 0 and (seq_l % bs) == 0:
                 k_buf, _v_buf, k_sc, _v_sc, _ = self.get_static_kv_buffers(cidx)
-                lsa_buf.sync_from_static_kv(ix, k_buf, k_sc, seq_l)
+                lsa_buf.sync_from_static_kv(ix, k_buf, k_sc, seq_l, dequant_dtype=self._k_dtypes[cidx])
 
     def zero_states_for_capture(self) -> None:
         """Zero pre-allocated buffers IN-PLACE and set dummy capture position `t=1, valid_len=2`."""

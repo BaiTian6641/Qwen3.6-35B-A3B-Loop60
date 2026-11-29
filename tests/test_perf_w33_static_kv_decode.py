@@ -463,6 +463,29 @@ def test_static_lsa_bucket_buffer_incremental_sync_exact_parity_and_ptrs() -> No
     assert (buf.slot_end == max_len + 1).all()
 
 
+@pytest.mark.skipif(not _HAS_FP8, reason="requires torch.float8_e4m3fn")
+def test_static_lsa_bucket_buffer_fp8_dequant_dtype_exact_cluster_parity() -> None:
+    """FP8 sync with `dequant_dtype=bf16` matches eager `LSAIndexer.build((k_buf*k_scale).to(bf16))` bit-for-bit."""
+    torch.manual_seed(404 + 700 + 1000)
+    b, g, h, dh = 2, 2, 16, 64
+    valid_len, max_len, block_size = 700, 2048, 256
+    idx = _make_lsa_indexer(h=h, g=g, dh=dh, block_size=block_size, window=512, sinks=64, num_select=16)
+
+    k = torch.randn(b, g, valid_len, dh, dtype=torch.bfloat16)
+    k_buf, _, k_scale, _ = _quantize_kv_static_fp8(k, k, max_len, poison_tail=True)
+    k_ref = (k_buf[:, :, :valid_len, :].float() * k_scale[:, :, :valid_len, :]).to(torch.bfloat16)
+
+    lsa_buf = StaticLSABucketBuffer(idx, batch_size=b, max_cache_len=max_len, device="cpu")
+    lsa_buf.sync_from_static_kv(idx, k_buf, k_scale, valid_len, dequant_dtype=torch.bfloat16)
+
+    eager_index = idx.build(k_ref)
+    assert eager_index is not None
+    s_act = (valid_len // block_size) * idx.cfg.slots_per_block()
+    assert torch.equal(lsa_buf.active[:, :, :s_act], eager_index.active)
+    assert torch.equal(lsa_buf.members[:, :, :s_act, :].long(), eager_index.members)
+    assert torch.equal(lsa_buf.centroids[:, :, :s_act, :], eager_index.centroids)
+
+
 @pytest.mark.parametrize("use_fp8", [False, True])
 @pytest.mark.parametrize("valid_len", [1, 128, 512, 513, 700, 1024, 1500])
 def test_static_kv_decode_sparse_dlsa_parity_vs_eager_lsa_attention(
@@ -501,7 +524,7 @@ def test_static_kv_decode_sparse_dlsa_parity_vs_eager_lsa_attention(
         k_ref, v_ref = k, v
 
     lsa_buf = StaticLSABucketBuffer(idx, batch_size=b, max_cache_len=max_len, device="cpu")
-    lsa_buf.sync_from_static_kv(idx, k_buf, k_scale, valid_len)
+    lsa_buf.sync_from_static_kv(idx, k_buf, k_scale, valid_len, dequant_dtype=q.dtype)
     vlen_t = torch.tensor([valid_len], dtype=torch.int32)
 
     guard = _ZeroHostSyncGuard()
@@ -680,7 +703,7 @@ def test_lsa_attention_static_cache_integration_sharedkv_and_mask(
     lsa_slot: StaticLSABucketBuffer | None = None
     if mode == "sparse":
         lsa_slot = StaticLSABucketBuffer(idx, batch_size=b, max_cache_len=max_len, device="cpu")
-        lsa_slot.sync_from_static_kv(idx, k_buf, k_scale, valid_len)
+        lsa_slot.sync_from_static_kv(idx, k_buf, k_scale, valid_len, dequant_dtype=q.dtype)
 
     vlen_t = torch.tensor([valid_len], dtype=torch.int32)
     static_cache = _MockStaticHybridCache(
@@ -1101,7 +1124,7 @@ def test_cuda_triton_static_kv_decode_sparse_dlsa_parity(use_fp8: bool, dh: int,
         k_scale = v_scale = None
 
     lsa_buf = StaticLSABucketBuffer(idx, batch_size=b, max_cache_len=max_len, device=dev)
-    lsa_buf.sync_from_static_kv(idx, k_buf, k_scale, valid_len)
+    lsa_buf.sync_from_static_kv(idx, k_buf, k_scale, valid_len, dequant_dtype=q.dtype)
     vlen_t = torch.tensor([valid_len], device=dev, dtype=torch.int32)
     sc = dh ** -0.5
 
@@ -1253,7 +1276,7 @@ def test_cuda_graph_capture_and_multistep_replay_crossing_window(use_fp8: bool) 
 
             # Incrementally sync newly completed block after decode step (identical to engine.py contract)
             if vlen_py % block_size == 0:
-                lsa_buf.sync_from_static_kv(idx, k_buf, k_scale, vlen_py)
+                lsa_buf.sync_from_static_kv(idx, k_buf, k_scale, vlen_py, dequant_dtype=static_q.dtype)
 
     assert lsa_buf.synced_blocks == total_steps // block_size
     assert math.isfinite(float(static_out.float().norm().item()))

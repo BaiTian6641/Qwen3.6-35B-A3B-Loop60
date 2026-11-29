@@ -5742,10 +5742,10 @@ def _pytorch_static_kv_decode_attention(
     scores = torch.einsum("bghd,bgtd->bght", qg, kf) * float(scaling)
     allow_scores = allow.unsqueeze(2)
     has_any = allow_scores.any(dim=-1, keepdim=True)
-    neg_inf_fill = torch.where(has_any, scores.new_tensor(float("-inf")), scores.new_tensor(0.0))
-    scores_masked = torch.where(allow_scores, scores, neg_inf_fill)
+    scores_masked = scores.masked_fill(~allow_scores, float("-inf"))
+    scores_masked = torch.where(has_any, scores_masked, torch.zeros_like(scores_masked))
     attn = torch.softmax(scores_masked, dim=-1)
-    attn = torch.where(has_any & allow_scores, attn, 0.0)
+    attn = torch.where(has_any & allow_scores, attn, torch.zeros_like(attn))
     out = torch.einsum("bght,bgtd->bghd", attn, vf)
     return out.reshape(b, 1, h, dh).to(query.dtype)
 

@@ -11,7 +11,8 @@ One step:
   5. groups where *every* sample failed -> ask an external teacher (OpenAI-compatible endpoint),
      verify its answer, and add a weighted NLL term on verified teacher solutions (TGPO-style)
   6. token-level clipped surrogate with asymmetric "clip-higher" bounds, optional k3 KL to a
-     frozen snapshot of the initial trainables, entropy monitoring with adaptive temperature
+     frozen snapshot of the initial trainables or zero-VRAM frozen `d=1` reference, entropy monitoring
+     with adaptive temperature
   7. regression gate every N steps on held-out benchmarks: promote the checkpoint only if the
      score improves and completions do not balloon; otherwise roll back to the last promoted one.
 """
@@ -169,12 +170,57 @@ def _hf_tasks(src: dict[str, Any], seed: int) -> list[dict[str, Any]]:
 def _registry_tasks(src: dict[str, Any], seed: int) -> list[dict[str, Any]]:
     from ..data.formats import normalize_rl_task
     from ..data.mixture import raw_rows
+    from ..data.registry import REGISTRY as DATA_REGISTRY
     from ..data.registry import get_spec
+    from ..eval.registry import REGISTRY as EVAL_REGISTRY
 
-    spec = get_spec(src["name"])
+    name = src["name"]
+    max_rows = int(src["max_rows"]) if src.get("max_rows") else None
+    eval_spec = EVAL_REGISTRY.get(name)
+    data_spec = DATA_REGISTRY.get(name)
+    if eval_spec is not None and (data_spec is None or data_spec.format == "eval_text"):
+        # Eval-registry tasks (e.g. SuperGPQA 10-way MCQ): run the benchmark adapter + prompt builder
+        # so choices are formatted into the prompt and `answer` is normalized to the canonical label.
+        adapter = eval_spec.adapter
+        if src.get("offline_items") is not None:
+            row_iter = iter(src["offline_items"])
+        elif data_spec is not None:
+            row_iter = raw_rows(data_spec, seed, 0, 0, src)
+        else:
+            from ..eval.registry import load_items
+
+            items = load_items(eval_spec, limit=max_rows)
+            out: list[dict[str, Any]] = []
+            for it in items:
+                prompt = (
+                    eval_spec.build_prompt(it)
+                    if eval_spec.prompt_builder is not None
+                    else it.get("question", "")
+                )
+                out.append({**it, "id": str(it.get("id", f"{name}-{len(out)}")), "prompt": prompt})
+            return out
+        out = []
+        for i, row in enumerate(row_iter):
+            if max_rows is not None and len(out) >= max_rows:
+                break
+            produced = adapter(dict(row), i) if adapter is not None else [dict(row)]
+            for it in produced:
+                if max_rows is not None and len(out) >= max_rows:
+                    break
+                if it.get("has_image"):
+                    continue
+                prompt = (
+                    eval_spec.build_prompt(it)
+                    if eval_spec.prompt_builder is not None
+                    else it.get("question", "")
+                )
+                out.append({**it, "id": str(it.get("id", f"{name}-{len(out)}")), "prompt": prompt})
+        return out
+
+    spec = get_spec(name)
     out = []
     for i, row in enumerate(raw_rows(spec, seed, 0, 0, src)):
-        if src.get("max_rows") and i >= int(src["max_rows"]):
+        if max_rows is not None and i >= max_rows:
             break
         t = normalize_rl_task(row, spec, i)
         item = {"id": t["task_id"], "prompt": t["prompt"], **t["meta"]}
@@ -552,10 +598,19 @@ class GRPOTrainer:
             )
         self.temperature = float(self.rl.get("temperature", 1.0))
         self._resolve_is_mode()
+        self._kl_ref_mode = self._resolve_kl_ref_mode()
+        if self._kl_ref_mode == "d1_frozen":
+            require(
+                self.stack.loop is not None,
+                "rl.kl_ref_mode='d1_frozen' requires an enabled LoopController",
+            )
+        self._rollout_depth = self._resolve_rollout_depth()
+        if self._rollout_depth is not None and self.stack.loop is not None:
+            self.stack.loop.set_active_passes(self._rollout_depth)
         self._logprob_chunk_size = max(1, int(self.rl.get("logprob_chunk_size", 512)))
         self.init_entropy: float | None = None
         self.ref: dict[str, torch.Tensor] | None = None
-        if float(self.rl.get("kl_coef", 0.0)) > 0:
+        if float(self.rl.get("kl_coef", 0.0)) > 0 and self._kl_ref_mode == "init_weights":
             self.ref = {n: p.detach().clone() for n, p in self.stack.named_trainable.items()}
         self.best_gate: float | None = None
         self.best_len: float | None = None
@@ -570,6 +625,48 @@ class GRPOTrainer:
         mode = str(self.rl.get("is_mode", "token")).strip().lower()
         require(mode in ("token", "gspo", "cispo"), "rl.is_mode must be 'token', 'gspo', or 'cispo'", is_mode=mode)
         return mode
+
+    def _resolve_kl_ref_mode(self) -> str:
+        raw = self.rl.get("kl_ref_mode", "init_weights")
+        mode = "init_weights" if raw is None else str(raw).strip().lower()
+        require(
+            mode in ("init_weights", "d1_frozen"),
+            "rl.kl_ref_mode must be 'init_weights' or 'd1_frozen'",
+            kl_ref_mode=mode,
+        )
+        return mode
+
+    def _resolve_rollout_depth(self) -> int | None:
+        raw = self.rl.get("rollout_depth", None)
+        if raw is None:
+            return None
+        require(
+            not isinstance(raw, bool),
+            "rl.rollout_depth must be an integer or null",
+            rollout_depth=raw,
+        )
+        depth = int(raw)
+        if self.stack.loop is None:
+            require(
+                depth == 1,
+                "rl.rollout_depth > 1 requires an enabled LoopController",
+                rollout_depth=depth,
+            )
+            return depth
+        max_passes = int(self.stack.loop.spec.num_passes)
+        require(
+            1 <= depth <= max_passes,
+            f"rl.rollout_depth must be in [1, {max_passes}]",
+            rollout_depth=depth,
+            num_passes=max_passes,
+        )
+        return depth
+
+    def _pin_rollout_depth(self) -> int | None:
+        depth = self._resolve_rollout_depth()
+        if depth is not None and self.stack.loop is not None:
+            self.stack.loop.set_active_passes(depth)
+        return depth
 
     def _should_record_rollout_logprobs(self) -> bool:
         explicit = self.rl.get("record_rollout_logprobs", None)
@@ -646,6 +743,17 @@ class GRPOTrainer:
 
     @torch.no_grad()
     def _ref_logprobs(self, ids: torch.Tensor) -> torch.Tensor:
+        if self._kl_ref_mode == "d1_frozen":
+            lc = self.stack.loop
+            require(lc is not None, "rl.kl_ref_mode='d1_frozen' requires an enabled LoopController")
+            assert lc is not None
+            prev_passes = lc.active_passes
+            lc.set_active_passes(1)
+            try:
+                return self._logprobs(ids)
+            finally:
+                lc.set_active_passes(prev_passes)
+                self.stack.aux_losses()
         assert self.ref is not None
         saved = {}
         for n, p in self.stack.named_trainable.items():
@@ -692,6 +800,7 @@ class GRPOTrainer:
 
     # ------------------------------------------------------------------ one RL step
     def rollout(self) -> tuple[list[_Seq], dict[str, float]]:
+        self._pin_rollout_depth()
         rl = self.rl
         sirsi = self.sirsi
         g = int(rl.get("group_size", 8))
@@ -1036,6 +1145,7 @@ class GRPOTrainer:
         return seqs, stats
 
     def update(self, seqs: list[_Seq]) -> dict[str, float]:
+        self._pin_rollout_depth()
         rl = self.rl
         is_mode = self._resolve_is_mode()
         mb = int(rl.get("micro_batch_seqs", 4))
@@ -1189,7 +1299,7 @@ class GRPOTrainer:
                         del ratio, surr, m_bool
                     stats["loss/pg"] += float(loss.detach())
                     del ref_lp, a
-                    if kl_coef > 0 and self.ref is not None:
+                    if kl_coef > 0 and (self.ref is not None or self._kl_ref_mode == "d1_frozen"):
                         rlp = self._ref_logprobs(ids)
                         self.stack.aux_losses()
                         d = rlp - lp
@@ -1574,7 +1684,11 @@ class GRPOTrainer:
                 if g0:
                     self.metrics.log(self.step, g0)
             while self.step < steps:
-                depth = self.stack.loop.sample_active_passes(self.rng) if self.stack.loop else 1
+                pinned_depth = self._pin_rollout_depth()
+                if pinned_depth is not None:
+                    depth = pinned_depth
+                else:
+                    depth = self.stack.loop.sample_active_passes(self.rng) if self.stack.loop else 1
                 ts = time.time()
                 seqs, rstats = self.rollout()
                 t_roll = time.time() - ts

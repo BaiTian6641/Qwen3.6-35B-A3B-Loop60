@@ -4579,14 +4579,47 @@ def _resolve_hybrid_sparse(
 
 
 _CUDNN_RING_SDPA_CACHE: dict[tuple[int, torch.dtype, int], str | None] = {}
-_CUDNN_RING_FALLBACK_WARNED: bool = False
+
+
+def _public_cudnn_sdpa_context(
+    *,
+    cudnn_only: bool = False,
+) -> contextlib.AbstractContextManager[Any]:
+    """Return a safe public `torch.nn.attention.sdpa_kernel` context manager.
+
+    Never invokes unstable private ATen cuDNN ops (`aten._scaled_dot_product_cudnn_attention*`).
+    When `cudnn_only=False`, prefers `CUDNN_ATTENTION` with full fallback to
+    `FLASH_ATTENTION`, `EFFICIENT_ATTENTION`, and `MATH`.
+    """
+    attn_mod = getattr(torch.nn, "attention", None)
+    sdpa_kernel_fn = getattr(attn_mod, "sdpa_kernel", None)
+    backend_enum = getattr(attn_mod, "SDPBackend", None)
+    if not callable(sdpa_kernel_fn) or backend_enum is None:
+        return contextlib.nullcontext()
+    names = (
+        ("CUDNN_ATTENTION",)
+        if cudnn_only
+        else ("CUDNN_ATTENTION", "FLASH_ATTENTION", "EFFICIENT_ATTENTION", "MATH")
+    )
+    backends = [b for name in names if (b := getattr(backend_enum, name, None)) is not None]
+    if not backends:
+        return contextlib.nullcontext()
+    if cudnn_only:
+        return sdpa_kernel_fn(backends)
+    try:
+        return sdpa_kernel_fn(backends, set_priority=True)
+    except TypeError:
+        return sdpa_kernel_fn(backends)
 
 
 def _probe_cudnn_ring_sdpa_mode(device: torch.device, dtype: torch.dtype, dh: int) -> str | None:
-    """Cached runtime capability probe for cuDNN SDPA ring attention (`'native_gqa'`, `'expand'`, or `None`).
+    """Cached forward-only capability probe for safe public cuDNN SDPA (`'public_fwd'` or `None`).
 
     Respects `QLOOP_W2_RING_CUDNN` (`'auto'` => `cc >= (9, 0)` & `cudnn_sdp_enabled()`, `'0'` => off, `'1'` => force).
-    Zero host syncs (checks shapes/exceptions only on tiny probe tensors).
+    Probes ONLY forward `F.scaled_dot_product_attention` under
+    `torch.nn.attention.sdpa_kernel([SDPBackend.CUDNN_ATTENTION])` with zero host syncs and ZERO
+    calls to unstable private ATen cuDNN ops (never calls
+    `torch.ops.aten._scaled_dot_product_cudnn_attention_backward`).
     """
     mode = _env_tri_mode("QLOOP_W2_RING_CUDNN", default="auto")
     if mode == "0":
@@ -4595,13 +4628,14 @@ def _probe_cudnn_ring_sdpa_mode(device: torch.device, dtype: torch.dtype, dh: in
         return None
     if dh <= 0 or dh > 256 or (dh % 8) != 0:
         return None
-    if not (
-        hasattr(torch.ops.aten, "_scaled_dot_product_cudnn_attention")
-        and hasattr(torch.ops.aten, "_scaled_dot_product_cudnn_attention_backward")
-    ):
-        return None
     cudnn_enabled_fn = getattr(torch.backends.cuda, "cudnn_sdp_enabled", None)
     if callable(cudnn_enabled_fn) and not bool(cudnn_enabled_fn()):
+        return None
+    attn_mod = getattr(torch.nn, "attention", None)
+    sdpa_kernel_fn = getattr(attn_mod, "sdpa_kernel", None)
+    backend_enum = getattr(attn_mod, "SDPBackend", None)
+    cudnn_backend = getattr(backend_enum, "CUDNN_ATTENTION", None) if backend_enum is not None else None
+    if not callable(sdpa_kernel_fn) or cudnn_backend is None:
         return None
     if mode == "auto":
         try:
@@ -4619,90 +4653,34 @@ def _probe_cudnn_ring_sdpa_mode(device: torch.device, dtype: torch.dtype, dh: in
     if cache_key in _CUDNN_RING_SDPA_CACHE:
         return _CUDNN_RING_SDPA_CACHE[cache_key]
 
-    fwd = torch.ops.aten._scaled_dot_product_cudnn_attention
-    bwd = torch.ops.aten._scaled_dot_product_cudnn_attention_backward
     scale_p = float(dh ** -0.5)
     detected: str | None = None
     with torch.no_grad():
-        q_p = torch.zeros((1, 2, 16, dh), device=device, dtype=dtype)
-        k_nc_base = torch.zeros((1, 1, 32, dh), device=device, dtype=dtype)
-        v_nc_base = torch.zeros((1, 1, 32, dh), device=device, dtype=dtype)
-        k_c_base = torch.zeros((1, 1, 16, dh), device=device, dtype=dtype)
-        v_c_base = torch.zeros((1, 1, 16, dh), device=device, dtype=dtype)
-        for cand in ("native_gqa", "expand"):
-            try:
-                if cand == "native_gqa":
-                    k_nc, v_nc = k_nc_base, v_nc_base
-                    k_c, v_c = k_c_base, v_c_base
-                else:
-                    k_nc = k_nc_base.expand(1, 2, 32, dh)
-                    v_nc = v_nc_base.expand(1, 2, 32, dh)
-                    k_c = k_c_base.expand(1, 2, 16, dh)
-                    v_c = v_c_base.expand(1, 2, 16, dh)
-
-                r_nc = fwd(q_p, k_nc, v_nc, None, True, 0.0, False, False, scale=scale_p)
-                r_c = fwd(q_p, k_c, v_c, None, True, 0.0, True, False, scale=scale_p)
-                if len(r_nc) < 8 or len(r_c) < 8:
-                    continue
-                if r_nc[0].shape != q_p.shape or r_c[0].shape != q_p.shape:
-                    continue
-                if r_nc[1].ndim not in (3, 4) or r_c[1].ndim != r_nc[1].ndim:
-                    continue
-                dq_nc, dk_nc, dv_nc = bwd(
-                    r_nc[0],
+        try:
+            q_p = torch.zeros((1, 2, 16, dh), device=device, dtype=dtype)
+            k_p = torch.zeros((1, 2, 16, dh), device=device, dtype=dtype)
+            v_p = torch.zeros((1, 2, 16, dh), device=device, dtype=dtype)
+            with sdpa_kernel_fn([cudnn_backend]):
+                out_p = F.scaled_dot_product_attention(
                     q_p,
-                    k_nc,
-                    v_nc,
-                    r_nc[0],
-                    r_nc[1],
-                    r_nc[6],
-                    r_nc[7],
-                    None,
-                    r_nc[2],
-                    r_nc[3],
-                    16,
-                    32,
-                    0.0,
-                    False,
+                    k_p,
+                    v_p,
+                    attn_mask=None,
+                    dropout_p=0.0,
+                    is_causal=True,
                     scale=scale_p,
                 )
-                dq_c, dk_c, dv_c = bwd(
-                    r_c[0],
-                    q_p,
-                    k_c,
-                    v_c,
-                    r_c[0],
-                    r_c[1],
-                    r_c[6],
-                    r_c[7],
-                    None,
-                    r_c[2],
-                    r_c[3],
-                    16,
-                    16,
-                    0.0,
-                    True,
-                    scale=scale_p,
-                )
-                if (
-                    dq_nc.shape == q_p.shape
-                    and dk_nc.shape == k_nc.shape
-                    and dv_nc.shape == v_nc.shape
-                    and dq_c.shape == q_p.shape
-                    and dk_c.shape == k_c.shape
-                    and dv_c.shape == v_c.shape
-                ):
-                    detected = cand
-                    break
-            except Exception:
-                continue
+            if out_p.shape == q_p.shape:
+                detected = "public_fwd"
+        except Exception:
+            detected = None
 
     _CUDNN_RING_SDPA_CACHE[cache_key] = detected
     return detected
 
 
 def _supports_cudnn_ring_sdpa(device: torch.device, dtype: torch.dtype, dh: int) -> bool:
-    """Return True iff cuDNN SDPA ring attention is enabled and passes cached fwd+bwd probe."""
+    """Return True iff safe public forward-only cuDNN SDPA is enabled and passes cached fwd probe."""
     return _probe_cudnn_ring_sdpa_mode(device, dtype, dh) is not None
 
 
@@ -4710,37 +4688,32 @@ class _RingLowerRightCausalFlashAttn(torch.autograd.Function):
     """Exact Ring-FlashAttention for unpadded lower-right causal attention (`Tk = past_len + Tq`, `past_len > 0`).
 
     Avoids materializing a `[B, 1, Tq, Tk]` dense causal mask (`17-64 GiB` at `512K-1M` context)
-    and avoids GQA `repeat_kv` copies by iterating over KV groups and prefix blocks of `prefix_chunk` keys.
-    On `sm_90`/`sm_120` (Hopper/Blackwell), prefers cuDNN SDPA (`~97.2%` SOL) with automatic fallback
-    to ATen FlashAttention2 (`_scaled_dot_product_flash_attention`).
+    and avoids GQA `repeat_kv` copies by iterating over KV groups with zero-copy `.expand` and
+    prefix blocks of `prefix_chunk` keys, using ATen's FlashAttention2 forward
+    (`_scaled_dot_product_flash_attention`) + exact `_exact_lse_merge` + merged-LSE backward
+    (`_scaled_dot_product_flash_attention_backward`).
+
+    Never invokes the unstable private ATen cuDNN backward op (`_scaled_dot_product_cudnn_attention_backward`),
+    which can SIGSEGV on Blackwell `sm_120`.
     """
 
     @staticmethod
-    def _run_fwd_backend(
+    def _run_flash_fwd(
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
         past_len: int,
         scale: float,
         p_step: int,
-        backend: str,
-    ) -> tuple[torch.Tensor, torch.Tensor, Any, Any, Any, Any]:
+    ) -> tuple[torch.Tensor, torch.Tensor, Any, Any]:
         b, h, tq, dh = q.shape
         g = k.shape[1]
         hg = h // g
-        use_cudnn = backend.startswith("cudnn_")
-        native_gqa = backend == "cudnn_native_gqa"
-        fwd = (
-            torch.ops.aten._scaled_dot_product_cudnn_attention
-            if use_cudnn
-            else torch.ops.aten._scaled_dot_product_flash_attention
-        )
+        fwd = torch.ops.aten._scaled_dot_product_flash_attention
         outs: list[torch.Tensor] = []
         lses: list[torch.Tensor] = []
         philox_seed: Any = None
         philox_offset: Any = None
-        cum_seq_q: Any = None
-        cum_seq_k: Any = None
         lse_was_4d = False
 
         for gi in range(g):
@@ -4750,16 +4723,9 @@ class _RingLowerRightCausalFlashAttn(torch.autograd.Function):
 
             for p0 in range(0, past_len, p_step):
                 p1 = min(past_len, p0 + p_step)
-                if native_gqa:
-                    kp = k[:, gi : gi + 1, p0:p1].contiguous()
-                    vp = v[:, gi : gi + 1, p0:p1].contiguous()
-                else:
-                    kp = k[:, gi : gi + 1, p0:p1].expand(b, hg, p1 - p0, dh)
-                    vp = v[:, gi : gi + 1, p0:p1].expand(b, hg, p1 - p0, dh)
-                if use_cudnn:
-                    r_p = fwd(qg, kp, vp, None, True, 0.0, False, False, scale=scale)
-                else:
-                    r_p = fwd(qg, kp, vp, 0.0, False, False, scale=scale)
+                kp = k[:, gi : gi + 1, p0:p1].expand(b, hg, p1 - p0, dh)
+                vp = v[:, gi : gi + 1, p0:p1].expand(b, hg, p1 - p0, dh)
+                r_p = fwd(qg, kp, vp, 0.0, False, False, scale=scale)
                 o_p, lse_p_raw = r_p[0], r_p[1]
                 if lse_p_raw.ndim == 4:
                     lse_was_4d = True
@@ -4767,7 +4733,6 @@ class _RingLowerRightCausalFlashAttn(torch.autograd.Function):
                 else:
                     lse_p = lse_p_raw
                 if philox_seed is None:
-                    cum_seq_q, cum_seq_k = r_p[2], r_p[3]
                     philox_seed, philox_offset = r_p[6], r_p[7]
                 if o_acc is None or lse_acc is None:
                     o_acc = o_p.float()
@@ -4775,16 +4740,9 @@ class _RingLowerRightCausalFlashAttn(torch.autograd.Function):
                 else:
                     o_acc, lse_acc = _exact_lse_merge(o_acc, lse_acc, o_p.float(), lse_p.float())
 
-            if native_gqa:
-                ks = k[:, gi : gi + 1, past_len:].contiguous()
-                vs = v[:, gi : gi + 1, past_len:].contiguous()
-            else:
-                ks = k[:, gi : gi + 1, past_len:].expand(b, hg, tq, dh)
-                vs = v[:, gi : gi + 1, past_len:].expand(b, hg, tq, dh)
-            if use_cudnn:
-                r_s = fwd(qg, ks, vs, None, True, 0.0, True, False, scale=scale)
-            else:
-                r_s = fwd(qg, ks, vs, 0.0, True, False, scale=scale)
+            ks = k[:, gi : gi + 1, past_len:].expand(b, hg, tq, dh)
+            vs = v[:, gi : gi + 1, past_len:].expand(b, hg, tq, dh)
+            r_s = fwd(qg, ks, vs, 0.0, True, False, scale=scale)
             o_s, lse_s_raw = r_s[0], r_s[1]
             if lse_s_raw.ndim == 4:
                 lse_was_4d = True
@@ -4792,7 +4750,6 @@ class _RingLowerRightCausalFlashAttn(torch.autograd.Function):
             else:
                 lse_s = lse_s_raw
             if philox_seed is None:
-                cum_seq_q, cum_seq_k = r_s[2], r_s[3]
                 philox_seed, philox_offset = r_s[6], r_s[7]
             if o_acc is None or lse_acc is None:
                 o_final = o_s
@@ -4808,7 +4765,7 @@ class _RingLowerRightCausalFlashAttn(torch.autograd.Function):
         lse_all = torch.cat(lses, dim=1)
         if lse_was_4d:
             lse_all = lse_all.unsqueeze(-1).contiguous()
-        return out, lse_all, philox_seed, philox_offset, cum_seq_q, cum_seq_k
+        return out, lse_all, philox_seed, philox_offset
 
     @staticmethod
     def forward(  # type: ignore[override]
@@ -4820,29 +4777,10 @@ class _RingLowerRightCausalFlashAttn(torch.autograd.Function):
         scale: float,
         prefix_chunk: int = 65536,
     ) -> torch.Tensor:
-        global _CUDNN_RING_FALLBACK_WARNED
-        dh = int(q.shape[-1])
         p_step = max(1, int(prefix_chunk))
-        cudnn_mode = _probe_cudnn_ring_sdpa_mode(q.device, q.dtype, dh)
-        backend = f"cudnn_{cudnn_mode}" if cudnn_mode is not None else "flash"
-
-        if backend.startswith("cudnn_"):
-            try:
-                out, lse_all, philox_seed, philox_offset, cum_seq_q, cum_seq_k = (
-                    _RingLowerRightCausalFlashAttn._run_fwd_backend(q, k, v, past_len, scale, p_step, backend)
-                )
-            except (RuntimeError, TypeError) as exc:
-                if not _CUDNN_RING_FALLBACK_WARNED:
-                    log.warning("cuDNN SDPA ring forward failed (%s); falling back to FlashAttention2.", exc)
-                    _CUDNN_RING_FALLBACK_WARNED = True
-                backend = "flash"
-                out, lse_all, philox_seed, philox_offset, cum_seq_q, cum_seq_k = (
-                    _RingLowerRightCausalFlashAttn._run_fwd_backend(q, k, v, past_len, scale, p_step, backend)
-                )
-        else:
-            out, lse_all, philox_seed, philox_offset, cum_seq_q, cum_seq_k = (
-                _RingLowerRightCausalFlashAttn._run_fwd_backend(q, k, v, past_len, scale, p_step, backend)
-            )
+        out, lse_all, philox_seed, philox_offset = _RingLowerRightCausalFlashAttn._run_flash_fwd(
+            q, k, v, past_len, scale, p_step
+        )
 
         ctx.save_for_backward(q, k, v, out, lse_all)
         ctx.past_len = past_len
@@ -4850,9 +4788,7 @@ class _RingLowerRightCausalFlashAttn(torch.autograd.Function):
         ctx.prefix_chunk = p_step
         ctx.philox_seed = philox_seed
         ctx.philox_offset = philox_offset
-        ctx.cum_seq_q = cum_seq_q
-        ctx.cum_seq_k = cum_seq_k
-        ctx.backend = backend
+        ctx.backend = "flash"
         return out
 
     @staticmethod
@@ -4861,17 +4797,10 @@ class _RingLowerRightCausalFlashAttn(torch.autograd.Function):
         past_len: int = ctx.past_len
         scale: float = ctx.scale
         p_step: int = ctx.prefix_chunk
-        backend: str = ctx.backend
         b, h, tq, dh = q.shape
         g = k.shape[1]
         hg = h // g
-        use_cudnn = backend.startswith("cudnn_")
-        native_gqa = backend == "cudnn_native_gqa"
-        bwd = (
-            torch.ops.aten._scaled_dot_product_cudnn_attention_backward
-            if use_cudnn
-            else torch.ops.aten._scaled_dot_product_flash_attention_backward
-        )
+        bwd = torch.ops.aten._scaled_dot_product_flash_attention_backward
         grad_out = grad_out.contiguous()
 
         need_q = bool(ctx.needs_input_grad[0])
@@ -4892,106 +4821,58 @@ class _RingLowerRightCausalFlashAttn(torch.autograd.Function):
             for p0 in range(0, past_len, p_step):
                 p1 = min(past_len, p0 + p_step)
                 kv_len = p1 - p0
-                if native_gqa:
-                    kp = k[:, gi : gi + 1, p0:p1].contiguous()
-                    vp = v[:, gi : gi + 1, p0:p1].contiguous()
-                else:
-                    kp = k[:, gi : gi + 1, p0:p1].expand(b, hg, kv_len, dh)
-                    vp = v[:, gi : gi + 1, p0:p1].expand(b, hg, kv_len, dh)
-                if use_cudnn:
-                    dq_p, dk_p, dv_p = bwd(
-                        gog,
-                        qg,
-                        kp,
-                        vp,
-                        og,
-                        lseg,
-                        ctx.philox_seed,
-                        ctx.philox_offset,
-                        None,
-                        ctx.cum_seq_q,
-                        ctx.cum_seq_k,
-                        tq,
-                        kv_len,
-                        0.0,
-                        False,
-                        scale=scale,
-                    )
-                else:
-                    dq_p, dk_p, dv_p = bwd(
-                        gog,
-                        qg,
-                        kp,
-                        vp,
-                        og,
-                        lseg,
-                        None,
-                        None,
-                        tq,
-                        kv_len,
-                        0.0,
-                        False,
-                        ctx.philox_seed,
-                        ctx.philox_offset,
-                        scale=scale,
-                    )
+                kp = k[:, gi : gi + 1, p0:p1].expand(b, hg, kv_len, dh)
+                vp = v[:, gi : gi + 1, p0:p1].expand(b, hg, kv_len, dh)
+                dq_p, dk_p, dv_p = bwd(
+                    gog,
+                    qg,
+                    kp,
+                    vp,
+                    og,
+                    lseg,
+                    None,
+                    None,
+                    tq,
+                    kv_len,
+                    0.0,
+                    False,
+                    ctx.philox_seed,
+                    ctx.philox_offset,
+                    scale=scale,
+                )
                 if need_q:
                     dq_acc = dq_p if dq_acc is None else (dq_acc + dq_p)
                 if dk is not None:
-                    dk[:, gi, p0:p1] = dk_p[:, 0] if (native_gqa and dk_p.shape[1] == 1) else dk_p.sum(dim=1)
+                    dk[:, gi, p0:p1] = dk_p.sum(dim=1)
                 if dv is not None:
-                    dv[:, gi, p0:p1] = dv_p[:, 0] if (native_gqa and dv_p.shape[1] == 1) else dv_p.sum(dim=1)
+                    dv[:, gi, p0:p1] = dv_p.sum(dim=1)
                 del dq_p, dk_p, dv_p
 
-            if native_gqa:
-                ks = k[:, gi : gi + 1, past_len:].contiguous()
-                vs = v[:, gi : gi + 1, past_len:].contiguous()
-            else:
-                ks = k[:, gi : gi + 1, past_len:].expand(b, hg, tq, dh)
-                vs = v[:, gi : gi + 1, past_len:].expand(b, hg, tq, dh)
-            if use_cudnn:
-                dq_s, dk_s, dv_s = bwd(
-                    gog,
-                    qg,
-                    ks,
-                    vs,
-                    og,
-                    lseg,
-                    ctx.philox_seed,
-                    ctx.philox_offset,
-                    None,
-                    ctx.cum_seq_q,
-                    ctx.cum_seq_k,
-                    tq,
-                    tq,
-                    0.0,
-                    True,
-                    scale=scale,
-                )
-            else:
-                dq_s, dk_s, dv_s = bwd(
-                    gog,
-                    qg,
-                    ks,
-                    vs,
-                    og,
-                    lseg,
-                    None,
-                    None,
-                    tq,
-                    tq,
-                    0.0,
-                    True,
-                    ctx.philox_seed,
-                    ctx.philox_offset,
-                    scale=scale,
-                )
+            ks = k[:, gi : gi + 1, past_len:].expand(b, hg, tq, dh)
+            vs = v[:, gi : gi + 1, past_len:].expand(b, hg, tq, dh)
+            dq_s, dk_s, dv_s = bwd(
+                gog,
+                qg,
+                ks,
+                vs,
+                og,
+                lseg,
+                None,
+                None,
+                tq,
+                tq,
+                0.0,
+                True,
+                ctx.philox_seed,
+                ctx.philox_offset,
+                scale=scale,
+            )
             if dq is not None:
                 dq[:, sl_h] = dq_s if dq_acc is None else (dq_acc + dq_s)
             if dk is not None:
-                dk[:, gi, past_len:] = dk_s[:, 0] if (native_gqa and dk_s.shape[1] == 1) else dk_s.sum(dim=1)
+                dk[:, gi, past_len:] = dk_s.sum(dim=1)
             if dv is not None:
-                dv[:, gi, past_len:] = dv_s[:, 0] if (native_gqa and dv_s.shape[1] == 1) else dv_s.sum(dim=1)
+                dv[:, gi, past_len:] = dv_s.sum(dim=1)
             del dq_s, dk_s, dv_s, dq_acc
 
         return dq, dk, dv, None, None, None
@@ -5009,9 +4890,9 @@ def _dense_lower_right_causal_attention(
     _b, h, tq, dh = query.shape
     g, tk = key.shape[1], key.shape[2]
     past_len = tk - tq
-    has_flash_ops = hasattr(torch.ops.aten, "_scaled_dot_product_flash_attention") and hasattr(
-        torch.ops.aten, "_scaled_dot_product_flash_attention_backward"
-    )
+    has_flash_fwd = hasattr(torch.ops.aten, "_scaled_dot_product_flash_attention")
+    has_flash_bwd = hasattr(torch.ops.aten, "_scaled_dot_product_flash_attention_backward")
+    has_flash_ops = has_flash_fwd and (has_flash_bwd or not torch.is_grad_enabled())
     if (
         query.is_cuda
         and query.dtype in (torch.bfloat16, torch.float16)
@@ -5022,32 +4903,56 @@ def _dense_lower_right_causal_attention(
         and dh <= 256
         and dh % 8 == 0
         and h % g == 0
-        and (has_flash_ops or _supports_cudnn_ring_sdpa(query.device, query.dtype, dh))
+        and has_flash_ops
     ):
         out = _RingLowerRightCausalFlashAttn.apply(query, key, value, past_len, float(scaling), 65536)
         return out.transpose(1, 2).contiguous(), None
 
-    # Exact fallback (CPU / fp32 / fp64 / dropout > 0): query-chunked masked SDPA
+    # Exact fallback (CPU / fp32 / fp64 / dropout > 0 / past_len == 0 / no FA2 ATen ops):
+    # For forward-only inference on CUDA bf16/fp16, prefer cuDNN SDPA only via PyTorch's safe
+    # public `torch.nn.attention.sdpa_kernel` API with full fallbacks.
     k_rep = key.repeat_interleave(h // g, dim=1) if g != h else key
     v_rep = value.repeat_interleave(h // g, dim=1) if g != h else value
-    kpos = torch.arange(tk, device=query.device)
-    q_step = 512
-    parts: list[torch.Tensor] = []
-    for q0 in range(0, tq, q_step):
-        q1 = min(tq, q0 + q_step)
-        qpos_c = torch.arange(past_len + q0, past_len + q1, device=query.device)
-        m_c = kpos[None, :] <= qpos_c[:, None]
-        parts.append(
-            F.scaled_dot_product_attention(
-                query[:, :, q0:q1],
+    use_public_cudnn = (
+        not torch.is_grad_enabled()
+        and query.is_cuda
+        and query.dtype in (torch.bfloat16, torch.float16)
+        and key.dtype == query.dtype
+        and value.dtype == query.dtype
+        and _supports_cudnn_ring_sdpa(query.device, query.dtype, dh)
+    )
+    sdpa_ctx = _public_cudnn_sdpa_context() if use_public_cudnn else contextlib.nullcontext()
+    with sdpa_ctx:
+        if past_len == 0:
+            out = F.scaled_dot_product_attention(
+                query,
                 k_rep,
                 v_rep,
-                attn_mask=m_c,
+                attn_mask=None,
                 dropout_p=dropout,
                 scale=scaling,
-                is_causal=False,
+                is_causal=True,
             )
-        )
+            return out.transpose(1, 2).contiguous(), None
+
+        kpos = torch.arange(tk, device=query.device)
+        q_step = 512
+        parts: list[torch.Tensor] = []
+        for q0 in range(0, tq, q_step):
+            q1 = min(tq, q0 + q_step)
+            qpos_c = torch.arange(past_len + q0, past_len + q1, device=query.device)
+            m_c = kpos[None, :] <= qpos_c[:, None]
+            parts.append(
+                F.scaled_dot_product_attention(
+                    query[:, :, q0:q1],
+                    k_rep,
+                    v_rep,
+                    attn_mask=m_c,
+                    dropout_p=dropout,
+                    scale=scaling,
+                    is_causal=False,
+                )
+            )
     out = parts[0] if len(parts) == 1 else torch.cat(parts, dim=2)
     return out.transpose(1, 2).contiguous(), None
 

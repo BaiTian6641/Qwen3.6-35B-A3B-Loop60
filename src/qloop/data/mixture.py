@@ -17,6 +17,7 @@ others are fast-forwarded by re-iterating.
 from __future__ import annotations
 
 import collections
+import copy
 import hashlib
 import inspect
 import itertools
@@ -437,6 +438,16 @@ def is_eval_holdout_doc(
     return doc_holdout_bucket(doc_holdout_key(ex, row=row), h_mod) < h_eval
 
 
+def _raw_row_holdout_key(row: Any, source: str, idx: int) -> str:
+    """Cheap deterministic holdout key for raw rows dropped before Example construction."""
+    if isinstance(row, dict):
+        for id_k, prefix in (("doc_id", "id"), ("task_id", "task"), ("id", "id")):
+            val = row.get(id_k)
+            if val is not None and str(val).strip():
+                return f"{prefix}:{str(val).strip()}"
+    return f"{source}:{idx}:0"
+
+
 def make_source_factory(spec: DatasetSpec, seed: int, drops: DropCounter, src_cfg: dict[str, Any] | None = None,
                         max_rows: int | None = None, streaming: bool = True, *, split_role: str = "all",
                         holdout_mod: int = 100, holdout_eval_buckets: int = 2) -> SourceFactory:
@@ -452,6 +463,12 @@ def make_source_factory(spec: DatasetSpec, seed: int, drops: DropCounter, src_cf
                 holdout_mod=eff_mod, holdout_eval_buckets=eff_eval_buckets)
     partition_active = eff_role != "all" and eff_mod > 0 and eff_eval_buckets > 0
 
+    def _raw_drop_in_split(row: Any, idx: int) -> bool:
+        if not partition_active:
+            return True
+        in_eval = doc_holdout_bucket(_raw_row_holdout_key(row, spec.name, idx), eff_mod) < eff_eval_buckets
+        return in_eval if eff_role == "eval" else (not in_eval)
+
     def factory(epoch: int, resume_from: tuple[int, int] | None = None) -> Iterator[Example]:
         start = 0 if resume_from is None else int(resume_from[0])
         rows = raw_rows(spec, seed, epoch, skip=start, src_cfg=cfg, streaming=streaming)
@@ -461,17 +478,15 @@ def make_source_factory(spec: DatasetSpec, seed: int, drops: DropCounter, src_cf
             try:
                 exs = normalize_row(row, spec, idx)
             except RowFormatError as e:
-                drops.drop(spec.name, e.reason, idx, str(e))
+                if _raw_drop_in_split(row, idx):
+                    drops.drop(spec.name, e.reason, idx, str(e))
                 continue
             except RowDrop as e:
-                drops.drop(spec.name, e.reason, idx, e.detail)
+                if _raw_drop_in_split(row, idx):
+                    drops.drop(spec.name, e.reason, idx, e.detail)
                 continue
             for ex in exs:
                 if resume_from is not None and (ex.row_index, ex.sub_index) <= tuple(resume_from):
-                    continue
-                reason = validate_example(ex, spec)
-                if reason:
-                    drops.drop(spec.name, reason, idx, "")
                     continue
                 if partition_active:
                     in_eval = is_eval_holdout_doc(
@@ -482,6 +497,10 @@ def make_source_factory(spec: DatasetSpec, seed: int, drops: DropCounter, src_cf
                     )
                     if (eff_role == "train" and in_eval) or (eff_role == "eval" and not in_eval):
                         continue
+                reason = validate_example(ex, spec)
+                if reason:
+                    drops.drop(spec.name, reason, idx, "")
+                    continue
                 drops.keep(spec.name)
                 ex.meta.setdefault("epoch", epoch)
                 yield ex
@@ -517,6 +536,54 @@ def _iter_eval_strings(val: Any) -> Iterator[str]:
                 yield item
 
 
+_LICENSE_HEADER_KWS = (
+    "copyright",
+    "license",
+    "apache",
+    "spdx",
+    "mit ",
+    "bsd",
+    "permission is hereby granted",
+)
+
+
+def _strip_leading_comment_lines(text: str) -> str:
+    lines = text.splitlines()
+    start = 0
+    while start < len(lines) and (not lines[start].strip() or lines[start].lstrip().startswith("#")):
+        start += 1
+    return "\n".join(lines[start:]).strip()
+
+
+def strip_eval_boilerplate(spec: DatasetSpec, text: str) -> str:
+    """Strip static wrapper/license boilerplate from eval benchmark texts before 13-gram indexing."""
+    if not text:
+        return ""
+    group = spec.contamination_group or ""
+    if spec.format == "arc_agi" or group == "arc_agi_2":
+        marker = "Example 1 input:"
+        idx = text.find(marker)
+        if idx >= 0:
+            return text[idx:].strip()
+        marker2 = "Test input:"
+        idx2 = text.find(marker2)
+        if idx2 >= 0 and "Find the common transformation rule" in text[:idx2]:
+            return text[idx2:].strip()
+        return text.strip()
+    if group == "kernelbench" or spec.name.startswith("kernelbench"):
+        cleaned = _strip_leading_comment_lines(text)
+        for quote in ('"""', "'''"):
+            if cleaned.startswith(quote):
+                end = cleaned.find(quote, len(quote))
+                if end > 0:
+                    header = cleaned[len(quote):end].lower()
+                    if any(kw in header for kw in _LICENSE_HEADER_KWS):
+                        cleaned = _strip_leading_comment_lines(cleaned[end + len(quote):])
+                break
+        return cleaned
+    return text.strip()
+
+
 def eval_text_provider(spec: DatasetSpec, src_cfg: dict[str, Any] | None = None) -> EvalTextProvider:
     """Callable yielding the benchmark texts of an eval spec (for decontamination)."""
     cfg = src_cfg or {}
@@ -525,15 +592,19 @@ def eval_text_provider(spec: DatasetSpec, src_cfg: dict[str, Any] | None = None)
         if spec.format == "arc_agi":
             for task in arc_task_rows(spec.splits[0], cfg.get("data_dir"), spec.hf_id.split(":", 1)[1]):
                 for pair in task.get("test", []):
-                    yield arc_task_prompt(task, pair["input"])
+                    cleaned = strip_eval_boilerplate(spec, arc_task_prompt(task, pair["input"]))
+                    if cleaned:
+                        yield cleaned
             return
         fields = spec.text_fields or ["question", "problem", "prompt", "text"]
         found = False
         for row in raw_rows(spec, 0, 0, src_cfg={**cfg, "shuffle_buffer": 0}, streaming=False):
             for f in fields:
                 for text in _iter_eval_strings(row.get(f)):
-                    found = True
-                    yield text
+                    cleaned = strip_eval_boilerplate(spec, text)
+                    if cleaned:
+                        found = True
+                        yield cleaned
         require(found, f"eval set '{spec.name}' yielded no text in fields {fields}", hf_id=spec.hf_id)
 
     return provider
@@ -593,6 +664,7 @@ class TrainStream:
         self.dedupe = dedupe
         self.dedupe_max = dedupe_max
         self._seen: set[int] = set()
+        self._seen_order: list[int] = []
         self.keep_history_reasoning = keep_history_reasoning
         self.log_every = log_every
         self.verify_first = verify_first
@@ -627,6 +699,7 @@ class TrainStream:
                 return False
             if len(self._seen) < self.dedupe_max:
                 self._seen.add(k)
+                self._seen_order.append(k)
             elif self.counters["dedupe_full_warned"] == 0:
                 self.counters["dedupe_full_warned"] = 1
                 log.warning("[data] dedupe set reached %d entries; further rows are not deduplicated", self.dedupe_max)
@@ -716,7 +789,18 @@ class TrainStream:
                 "split_role": self.split_role, "holdout_mod": self.holdout_mod,
                 "holdout_eval_buckets": self.holdout_eval_buckets}
 
-    def state_dict(self) -> dict[str, Any]:
+    def state_dict(self, *, fast: bool = False) -> dict[str, Any]:
+        if fast:
+            return {
+                "_fast_snapshot": True,
+                "mixture": self.mixture.state_dict(),
+                "packer": self.packer.state_dict(),
+                "queue": [dict(r) for r in self._queue],
+                "doc_counter": self.doc_counter,
+                "seen_ref": self._seen_order if self.dedupe else (),
+                "seen_len": len(self._seen_order) if self.dedupe else 0,
+                "counters": dict(self.counters),
+            }
         return {
             "mixture": self.mixture.state_dict(),
             "packer": self.packer.state_dict(),
@@ -726,15 +810,37 @@ class TrainStream:
             "counters": dict(self.counters),
         }
 
+    @staticmethod
+    def materialize_state_dict(snap: dict[str, Any]) -> dict[str, Any]:
+        """Convert a `state_dict(fast=True)` snapshot into an exact JSON-serialisable `state_dict()`."""
+        if not snap.get("_fast_snapshot"):
+            return copy.deepcopy(snap)
+        seen_len = int(snap.get("seen_len", 0))
+        seen_ref = snap.get("seen_ref", ())
+        return {
+            "mixture": copy.deepcopy(snap["mixture"]),
+            "packer": copy.deepcopy(snap["packer"]),
+            "queue": [
+                {k: (v.tolist() if hasattr(v, "tolist") else v) for k, v in r.items()}
+                for r in snap.get("queue", [])
+            ],
+            "doc_counter": int(snap["doc_counter"]),
+            "seen": sorted(seen_ref[:seen_len]) if seen_len > 0 else [],
+            "counters": dict(snap.get("counters", {})),
+        }
+
     def load_state_dict(self, sd: dict[str, Any]) -> None:
         import torch
 
+        if sd.get("_fast_snapshot"):
+            sd = self.materialize_state_dict(sd)
         self.mixture.load_state_dict(sd["mixture"])
         self.packer.load_state_dict(sd["packer"])
         self._queue = [{k: (torch.tensor(v, dtype=torch.long) if isinstance(v, list) else v) for k, v in r.items()}
                        for r in sd.get("queue", [])]
         self.doc_counter = int(sd.get("doc_counter", 0))
         self._seen = set(int(x) for x in sd.get("seen", []))
+        self._seen_order = sorted(self._seen)
         self.counters = collections.Counter(sd.get("counters", {}))
         self._exhausted = False
         self._epochs_at_last_doc = list(getattr(self.mixture, "epoch", []))
@@ -772,12 +878,14 @@ def resolve_source_spec(src: dict[str, Any]) -> DatasetSpec:
 
 def build_train_stream(data_cfg: dict[str, Any], tokenizer: Any, seed: int = 0,
                        eval_providers: dict[str, EvalTextProvider] | None = None, *,
+                       decontaminator: Decontaminator | None = None,
                        split_role: str | None = None, holdout_mod: int | None = None,
                        holdout_eval_buckets: int | None = None, single_pass: bool = False,
                        skip_empty_sources: bool = False) -> TrainStream:
     """Build the packed training stream from the `data:` config section (or a cfg containing it).
 
     eval_providers: {group: callable -> iterable of eval texts}; overrides registry eval sets (tests).
+    decontaminator: optional pre-built `Decontaminator` to reuse across train/eval streams without rebuilding.
     split_role: "all" (default, backward compatible) | "train" | "eval" for deterministic document-level
     SHA-1 hash holdout partitioning before packing (`bucket < holdout_eval_buckets` -> eval).
     """
@@ -828,8 +936,7 @@ def build_train_stream(data_cfg: dict[str, Any], tokenizer: Any, seed: int = 0,
         )
 
         dc = cfg.get("decontaminate") or {}
-        decontaminator = None
-        if dc.get("enabled", False):
+        if decontaminator is None and dc.get("enabled", False):
             groups = list(dc.get("groups") or [])
             providers = dict(eval_providers or {})
             missing = [g for g in groups if g not in providers]

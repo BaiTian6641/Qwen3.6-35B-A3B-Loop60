@@ -80,20 +80,55 @@ _PREFETCH_STOP = object()
 _PREFETCH_ERR = object()
 
 
+def _stack_maybe_pin(tensors: list[torch.Tensor], pin: bool) -> torch.Tensor:
+    """Stack 1D/ND CPU tensors into `[B, ...]`, allocating pinned memory once when `pin=True`."""
+    if len(tensors) == 1:
+        t = tensors[0].unsqueeze(0)
+        if pin and t.device.type == "cpu" and not t.is_pinned():
+            t = t.pin_memory()
+        return t
+    t0 = tensors[0]
+    if pin and t0.device.type == "cpu":
+        buf = torch.empty((len(tensors), *t0.shape), dtype=t0.dtype, pin_memory=True)
+        return torch.stack(tensors, out=buf)
+    return torch.stack(tensors)
+
+
 class _AsyncBatchPrefetcher:
     """Single-thread deterministic background prefetcher with pinned-memory H2D prep and exact state tracking.
 
     Overlaps CPU data streaming, 13-gram decontamination, tokenization, and sequence packing with GPU
     compute while preserving 100% bit-exact `stream.state_dict()` checkpoint/resume determinism:
     `state_dict()` always returns the snapshot captured immediately after the last *consumed* item,
-    never the prefetched-ahead cursor.
+    never the prefetched-ahead cursor. Uses lightweight fast snapshots on `TrainStream` to avoid
+    per-row GIL-heavy `copy.deepcopy` / `sorted(self._seen)` overhead, and pre-stacks pinned
+    microbatches off the main thread when `batch_size > 1`.
     """
 
-    def __init__(self, stream: Any, *, maxsize: int = 2, pin_memory: bool = False) -> None:
+    def __init__(
+        self,
+        stream: Any,
+        *,
+        maxsize: int = 16,
+        pin_memory: bool = False,
+        batch_size: int = 1,
+        pass_pos: bool = False,
+    ) -> None:
         self._stream = stream
         self._pin_memory = bool(pin_memory and torch.cuda.is_available())
-        self._has_state = callable(getattr(stream, "state_dict", None))
-        self._last_state: Any = copy.deepcopy(stream.state_dict()) if self._has_state else None
+        self._batch_size = max(1, int(batch_size))
+        self._pass_pos = bool(pass_pos)
+        sd_fn = getattr(stream, "state_dict", None)
+        self._has_state = callable(sd_fn)
+        self._fast_state = False
+        self._materialize_state = getattr(stream, "materialize_state_dict", None)
+        if self._has_state:
+            try:
+                self._fast_state = "fast" in inspect.signature(sd_fn).parameters
+            except (TypeError, ValueError):
+                self._fast_state = False
+        self._last_state: Any = self._capture_state() if self._has_state else None
+        self._unbatched: list[tuple[Any, Any]] = []
         self._q: queue.Queue[Any] = queue.Queue(maxsize=max(1, int(maxsize)))
         self._stop_ev = threading.Event()
         self._closed = False
@@ -103,6 +138,49 @@ class _AsyncBatchPrefetcher:
             daemon=True,
         )
         self._thread.start()
+
+    def _capture_state(self) -> Any:
+        if self._fast_state:
+            return self._stream.state_dict(fast=True)
+        sd = self._stream.state_dict()
+        if isinstance(sd, dict) and all(isinstance(v, (int, float, str, bool, type(None))) for v in sd.values()):
+            return dict(sd)
+        return copy.deepcopy(sd)
+
+    def _pin_single_item(self, item: dict[str, Any]) -> dict[str, Any]:
+        pin_keys = ("input_ids", "labels", "position_ids") if self._pass_pos else ("input_ids", "labels")
+        pinned: dict[str, Any] = dict(item)
+        for k in pin_keys:
+            v = pinned.get(k)
+            if isinstance(v, torch.Tensor) and v.device.type == "cpu" and not v.is_pinned():
+                pinned[k] = v.pin_memory()
+        return pinned
+
+    def _can_prestack(self, items: list[Any]) -> bool:
+        if len(items) <= 1:
+            return False
+        first = items[0]
+        if not isinstance(first, dict):
+            return False
+        req_keys = ["input_ids", "labels"]
+        if self._pass_pos and "position_ids" in first:
+            req_keys.append("position_ids")
+        for k in req_keys:
+            t0 = first.get(k)
+            if not isinstance(t0, torch.Tensor) or t0.device.type != "cpu":
+                return False
+            for it in items[1:]:
+                if not isinstance(it, dict):
+                    return False
+                ti = it.get(k)
+                if (
+                    not isinstance(ti, torch.Tensor)
+                    or ti.device.type != "cpu"
+                    or ti.shape != t0.shape
+                    or ti.dtype != t0.dtype
+                ):
+                    return False
+        return True
 
     def _put_or_stop(self, payload: Any) -> bool:
         while not self._stop_ev.is_set():
@@ -114,38 +192,115 @@ class _AsyncBatchPrefetcher:
         return False
 
     def _worker(self) -> None:
+        items: list[Any] = []
+        sds: list[Any] = []
         try:
+            if self._batch_size == 1:
+                while not self._stop_ev.is_set():
+                    try:
+                        item = next(self._stream)
+                    except StopIteration:
+                        self._put_or_stop((_PREFETCH_STOP, None, False))
+                        return
+                    sd = self._capture_state() if self._has_state else None
+                    if self._pin_memory and isinstance(item, dict):
+                        item = self._pin_single_item(item)
+                    if not self._put_or_stop((item, sd, False)):
+                        return
+                return
+
             while not self._stop_ev.is_set():
-                try:
-                    item = next(self._stream)
-                except StopIteration:
-                    self._put_or_stop((_PREFETCH_STOP, None))
-                    return
-                sd = copy.deepcopy(self._stream.state_dict()) if self._has_state else None
-                if self._pin_memory and isinstance(item, dict):
-                    pinned: dict[str, Any] = {}
-                    for k, v in item.items():
-                        if isinstance(v, torch.Tensor) and v.device.type == "cpu" and not v.is_pinned():
-                            pinned[k] = v.pin_memory()
-                        else:
-                            pinned[k] = v
-                    item = pinned
-                if not self._put_or_stop((item, sd)):
+                items = []
+                sds = []
+                ended = False
+                for _ in range(self._batch_size):
+                    if self._stop_ev.is_set():
+                        return
+                    try:
+                        it = next(self._stream)
+                    except StopIteration:
+                        ended = True
+                        break
+                    items.append(it)
+                    sds.append(self._capture_state() if self._has_state else None)
+                if items:
+                    if self._can_prestack(items):
+                        stacked: dict[str, torch.Tensor] = {
+                            "input_ids": _stack_maybe_pin([b["input_ids"] for b in items], self._pin_memory),
+                            "labels": _stack_maybe_pin([b["labels"] for b in items], self._pin_memory),
+                        }
+                        if self._pass_pos and "position_ids" in items[0]:
+                            stacked["position_ids"] = _stack_maybe_pin(
+                                [b["position_ids"] for b in items], self._pin_memory
+                            )
+                        items = []
+                        if not self._put_or_stop((stacked, sds, True)):
+                            return
+                        sds = []
+                    else:
+                        pending = list(zip(items, sds))
+                        items = []
+                        sds = []
+                        for raw_it, sd in pending:
+                            out_it = (
+                                self._pin_single_item(raw_it)
+                                if (self._pin_memory and isinstance(raw_it, dict))
+                                else raw_it
+                            )
+                            if not self._put_or_stop((out_it, sd, False)):
+                                return
+                if ended:
+                    self._put_or_stop((_PREFETCH_STOP, None, False))
                     return
         except BaseException as exc:
-            self._put_or_stop((_PREFETCH_ERR, exc))
+            for it, sd in zip(items, sds):
+                if not self._put_or_stop((it, sd, False)):
+                    return
+            self._put_or_stop((_PREFETCH_ERR, exc, False))
 
     def next_item(self) -> Any:
-        item, sd = self._q.get()
-        if item is _PREFETCH_STOP:
+        if self._unbatched:
+            item, sd = self._unbatched.pop(0)
+            self._last_state = sd
+            return item
+        payload, sd_info, is_prestacked = self._q.get()
+        if payload is _PREFETCH_STOP:
             raise StopIteration
-        if item is _PREFETCH_ERR:
-            raise sd
-        self._last_state = sd
-        return item
+        if payload is _PREFETCH_ERR:
+            raise sd_info
+        if is_prestacked:
+            for i, sd_i in enumerate(sd_info):
+                self._unbatched.append(({k: v[i] for k, v in payload.items()}, sd_i))
+            item, sd = self._unbatched.pop(0)
+            self._last_state = sd
+            return item
+        self._last_state = sd_info
+        return payload
+
+    def next_batch(self, mb: int) -> tuple[Any, bool]:
+        """Return `(prestacked_dict, True)` when a matching pre-stacked batch is ready, else `(items, False)`."""
+        if mb > 1 and mb == self._batch_size and not self._unbatched:
+            payload, sd_info, is_prestacked = self._q.get()
+            if payload is _PREFETCH_STOP:
+                raise StopIteration
+            if payload is _PREFETCH_ERR:
+                raise sd_info
+            if is_prestacked and len(sd_info) == mb:
+                self._last_state = sd_info[-1]
+                return payload, True
+            if is_prestacked:
+                for i, sd_i in enumerate(sd_info):
+                    self._unbatched.append(({k: v[i] for k, v in payload.items()}, sd_i))
+            else:
+                self._unbatched.append((payload, sd_info))
+        return [self.next_item() for _ in range(mb)], False
 
     def state_dict(self) -> Any:
-        return copy.deepcopy(self._last_state) if self._last_state is not None else None
+        if self._last_state is None:
+            return None
+        if self._fast_state and callable(self._materialize_state):
+            return self._materialize_state(self._last_state)
+        return copy.deepcopy(self._last_state)
 
     def close(self) -> None:
         if self._closed:
@@ -163,30 +318,110 @@ class _AsyncBatchPrefetcher:
 
 def _to_device(batch: list[dict[str, Any]], device: torch.device, pass_pos: bool) -> dict[str, torch.Tensor]:
     is_cuda = device.type == "cuda"
-    if len(batch) == 1:
-        ids_cpu = batch[0]["input_ids"].unsqueeze(0)
-        lbl_cpu = batch[0]["labels"].unsqueeze(0)
-    else:
-        ids_cpu = torch.stack([b["input_ids"] for b in batch])
-        lbl_cpu = torch.stack([b["labels"] for b in batch])
+    ids_cpu = _stack_maybe_pin([b["input_ids"] for b in batch], is_cuda)
+    lbl_cpu = _stack_maybe_pin([b["labels"] for b in batch], is_cuda)
+    out = {
+        "input_ids": ids_cpu.to(device, non_blocking=is_cuda),
+        "labels": lbl_cpu.to(device, non_blocking=is_cuda),
+    }
+    if pass_pos and "position_ids" in batch[0]:
+        pos_cpu = _stack_maybe_pin([b["position_ids"] for b in batch], is_cuda)
+        out["position_ids"] = pos_cpu.to(device, non_blocking=is_cuda)
+    return out
+
+
+def _to_device_prestacked(batch: dict[str, Any], device: torch.device, pass_pos: bool) -> dict[str, torch.Tensor]:
+    is_cuda = device.type == "cuda"
+    ids_cpu = batch["input_ids"]
+    lbl_cpu = batch["labels"]
     if is_cuda:
         if ids_cpu.device.type == "cpu" and not ids_cpu.is_pinned():
             ids_cpu = ids_cpu.pin_memory()
         if lbl_cpu.device.type == "cpu" and not lbl_cpu.is_pinned():
             lbl_cpu = lbl_cpu.pin_memory()
-    ids = ids_cpu.to(device, non_blocking=is_cuda)
-    labels = lbl_cpu.to(device, non_blocking=is_cuda)
-    out = {"input_ids": ids, "labels": labels}
-    if pass_pos and "position_ids" in batch[0]:
-        pos_cpu = (
-            batch[0]["position_ids"].unsqueeze(0)
-            if len(batch) == 1
-            else torch.stack([b["position_ids"] for b in batch])
-        )
+    out = {
+        "input_ids": ids_cpu.to(device, non_blocking=is_cuda),
+        "labels": lbl_cpu.to(device, non_blocking=is_cuda),
+    }
+    if pass_pos and "position_ids" in batch:
+        pos_cpu = batch["position_ids"]
         if is_cuda and pos_cpu.device.type == "cpu" and not pos_cpu.is_pinned():
             pos_cpu = pos_cpu.pin_memory()
         out["position_ids"] = pos_cpu.to(device, non_blocking=is_cuda)
     return out
+
+
+class _StepScalarAccumulator:
+    """Accumulates detached scalar loss/metric tensors on-device and flushes via one batched sync."""
+
+    def __init__(self) -> None:
+        self.loss_sums: dict[str, torch.Tensor] = {}
+        self.metric_sums: dict[str, torch.Tensor] = {}
+        self.metric_maxs: dict[str, torch.Tensor] = {}
+        self.ntok_int: int = 0
+        self.ntok_tensor: torch.Tensor | None = None
+
+    def add_loss(self, key: str, val: torch.Tensor, scale: float = 1.0) -> None:
+        t = val.detach().float()
+        if scale != 1.0:
+            t = t * scale
+        prev = self.loss_sums.get(key)
+        self.loss_sums[key] = t if prev is None else (prev + t)
+
+    def add_metric_sum(self, key: str, val: torch.Tensor, scale: float = 1.0) -> None:
+        t = val.detach().float()
+        if scale != 1.0:
+            t = t * scale
+        prev = self.metric_sums.get(key)
+        self.metric_sums[key] = t if prev is None else (prev + t)
+
+    def add_metric_max(self, key: str, val: torch.Tensor) -> None:
+        t = val.detach().float()
+        prev = self.metric_maxs.get(key)
+        self.metric_maxs[key] = t if prev is None else torch.maximum(prev, t)
+
+    def add_ntok(self, ntok: torch.Tensor | int) -> None:
+        if isinstance(ntok, int):
+            self.ntok_int += ntok
+        else:
+            t = ntok.detach().to(torch.long)
+            self.ntok_tensor = t if self.ntok_tensor is None else (self.ntok_tensor + t)
+
+    def flush_into(self, losses: dict[str, float], step_metrics: dict[str, float]) -> int:
+        tensors: list[torch.Tensor] = []
+        tags: list[tuple[str, str]] = []
+        for k, v in self.loss_sums.items():
+            tags.append(("loss", k))
+            tensors.append(v)
+        for k, v in self.metric_sums.items():
+            tags.append(("msum", k))
+            tensors.append(v)
+        for k, v in self.metric_maxs.items():
+            tags.append(("mmax", k))
+            tensors.append(v)
+        if tensors:
+            dev0 = tensors[0].device
+            if all(t.device == dev0 for t in tensors):
+                vals = torch.stack(tensors).tolist()
+            else:
+                vals = [float(t.item()) for t in tensors]
+            for (kind, k), val in zip(tags, vals):
+                fval = float(val)
+                if kind == "loss":
+                    losses[k] = losses.get(k, 0.0) + fval
+                elif kind == "msum":
+                    step_metrics[k] = step_metrics.get(k, 0.0) + fval
+                elif kind == "mmax":
+                    step_metrics[k] = max(step_metrics.get(k, 0.0), fval)
+        ntok_out = self.ntok_int
+        if self.ntok_tensor is not None:
+            ntok_out += int(self.ntok_tensor.item())
+        self.loss_sums.clear()
+        self.metric_sums.clear()
+        self.metric_maxs.clear()
+        self.ntok_int = 0
+        self.ntok_tensor = None
+        return ntok_out
 
 
 class LMTrainer:
@@ -230,6 +465,7 @@ class LMTrainer:
         self._stop = False
         self.stream: Any = None
         self._prefetcher: _AsyncBatchPrefetcher | None = None
+        self._decontam_cache: dict[tuple[Any, ...], Any] = {}
         self.eval_batches: list[dict[str, Any]] = []
         self.ood_eval_batches: list[dict[str, Any]] = []
         self.shared_teacher: SharedBackboneTeacher | None = None
@@ -239,15 +475,44 @@ class LMTrainer:
             return self._prefetcher.next_item()
         return next(self.stream)
 
+    def _next_batch_on_device(self, mb: int, pass_pos: bool) -> dict[str, torch.Tensor]:
+        if self._prefetcher is not None:
+            payload, is_prestacked = self._prefetcher.next_batch(mb)
+            if is_prestacked:
+                return _to_device_prestacked(payload, self.stack.device, pass_pos)
+            return _to_device(payload, self.stack.device, pass_pos)
+        return _to_device([next(self.stream) for _ in range(mb)], self.stack.device, pass_pos)
+
     def _start_prefetcher(self) -> None:
-        prefetch_n = int(self.tcfg.get("prefetch_batches", 2))
+        if self._prefetcher is not None and self._prefetcher._closed:
+            self._prefetcher = None
+        prefetch_n = int(self.tcfg.get("prefetch_batches", 16))
         if prefetch_n > 0 and self.stream is not None and self._prefetcher is None:
             pin_mem = bool(self.stack.device.type == "cuda")
-            self._prefetcher = _AsyncBatchPrefetcher(self.stream, maxsize=prefetch_n, pin_memory=pin_mem)
+            mb = max(1, int(self.tcfg.get("micro_batch", 1)))
+            pass_pos = bool(self.tcfg.get("pass_position_ids", False))
+            self._prefetcher = _AsyncBatchPrefetcher(
+                self.stream,
+                maxsize=prefetch_n,
+                pin_memory=pin_mem,
+                batch_size=mb,
+                pass_pos=pass_pos,
+            )
 
     def _stop_prefetcher(self) -> None:
         if self._prefetcher is not None:
             self._prefetcher.close()
+
+    @staticmethod
+    def _decontam_cache_key(dcfg: dict[str, Any]) -> tuple[Any, ...] | None:
+        dc = dcfg.get("decontaminate") or {}
+        if not dc.get("enabled", False):
+            return None
+        return (
+            tuple(dc.get("groups") or []),
+            int(dc.get("ngram", 13)),
+            str(dc.get("on_missing", "error")),
+        )
 
     # ------------------------------------------------------------------ data
     def _holdout_cfg(self) -> tuple[int, int, bool, bool]:
@@ -316,14 +581,21 @@ class LMTrainer:
             active=active,
             explicit_holdout=explicit_holdout,
         )
-        return build_train_stream(
+        dc_key = self._decontam_cache_key(stream_cfg)
+        cached_dc = self._decontam_cache.get(dc_key) if dc_key is not None else None
+        dc_kw: dict[str, Any] = {"decontaminator": cached_dc} if cached_dc is not None else {}
+        stream = build_train_stream(
             stream_cfg,
             self.stack.tokenizer,
             seed=self.seed,
             split_role=eff_role,
             holdout_mod=h_mod,
             holdout_eval_buckets=h_eval,
+            **dc_kw,
         )
+        if dc_key is not None and stream.decontam is not None:
+            self._decontam_cache[dc_key] = stream.decontam
+        return stream
 
     @staticmethod
     def _collect_eval_batches(
@@ -384,6 +656,9 @@ class LMTrainer:
             active=active,
             explicit_holdout=explicit_holdout,
         )
+        dc_key = self._decontam_cache_key(eval_cfg)
+        cached_dc = self._decontam_cache.get(dc_key) if dc_key is not None else None
+        dc_kw: dict[str, Any] = {"decontaminator": cached_dc} if cached_dc is not None else {}
         stream = build_train_stream(
             eval_cfg,
             self.stack.tokenizer,
@@ -393,7 +668,10 @@ class LMTrainer:
             holdout_eval_buckets=h_eval,
             single_pass=True,
             skip_empty_sources=True,
+            **dc_kw,
         )
+        if dc_key is not None and stream.decontam is not None:
+            self._decontam_cache[dc_key] = stream.decontam
         return self._collect_eval_batches(
             stream,
             n,
@@ -440,6 +718,9 @@ class LMTrainer:
             patched.append(s)
         dcfg["sources"] = patched
         eff_role = "eval" if any_eval else str(ecfg.get("ood_split_role", "all"))
+        dc_key = self._decontam_cache_key(dcfg)
+        cached_dc = self._decontam_cache.get(dc_key) if dc_key is not None else None
+        dc_kw: dict[str, Any] = {"decontaminator": cached_dc} if cached_dc is not None else {}
         stream = build_train_stream(
             dcfg,
             self.stack.tokenizer,
@@ -449,7 +730,10 @@ class LMTrainer:
             holdout_eval_buckets=h_eval,
             single_pass=True,
             skip_empty_sources=True,
+            **dc_kw,
         )
+        if dc_key is not None and stream.decontam is not None:
+            self._decontam_cache[dc_key] = stream.decontam
         return self._collect_eval_batches(
             stream,
             n,
@@ -654,7 +938,7 @@ class LMTrainer:
 
         if self.step < distill_cfg.layerwise_warmup_steps:
             for k in range(accum):
-                batch = _to_device([self._next_stream_item() for _ in range(mb)], st.device, pass_pos)
+                batch = self._next_batch_on_device(mb, pass_pos)
                 self.opt.set_boundary(k == accum - 1)
                 w_stats = run_layerwise_warmup_microstep(
                     st,
@@ -682,7 +966,7 @@ class LMTrainer:
             losses["hssd_blend"] = float(st.hssd.step_blend(blend_step))
 
         for k in range(accum):
-            batch = _to_device([self._next_stream_item() for _ in range(mb)], st.device, pass_pos)
+            batch = self._next_batch_on_device(mb, pass_pos)
             self.opt.set_boundary(k == accum - 1)
             dout = compute_shared_distill_loss(
                 st,
@@ -826,6 +1110,78 @@ class LMTrainer:
                 st.loop.ctx = prev_ctx
         return st.hidden(batch["input_ids"], batch.get("position_ids"))
 
+    @staticmethod
+    def _per_row_surprisal_weights(
+        ce_d1: torch.Tensor,
+        valid: torch.Tensor,
+        idx: torch.Tensor,
+        clamp: tuple[float, float],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Normalize per-token d=1 CE by each sample row's own valid-token mean (`dim=1`).
+
+        Preserves exact `B == 1` behavior while guaranteeing `micro_batch > 1` yields identical
+        token weights to `micro_batch == 1` regardless of batch packing.
+        """
+        lo, hi = clamp
+        bsz = int(valid.shape[0])
+        if bsz == 1:
+            ce_d1_mean = ce_d1.mean()
+            w_tok = (ce_d1 / ce_d1_mean.clamp_min(1e-6)).clamp(lo, hi).detach()
+            return w_tok, ce_d1_mean
+        t_len = int(valid.shape[1])
+        ce_grid = torch.zeros(bsz * t_len, dtype=ce_d1.dtype, device=ce_d1.device)
+        ce_grid.index_copy_(0, idx, ce_d1)
+        row_counts = valid.sum(dim=1).clamp_min(1).to(ce_d1.dtype)
+        row_means = ce_grid.view(bsz, t_len).sum(dim=1) / row_counts
+        row_idx = torch.div(idx, t_len, rounding_mode="floor")
+        tok_row_mean = row_means.index_select(0, row_idx)
+        w_tok = (ce_d1 / tok_row_mean.clamp_min(1e-6)).clamp(lo, hi).detach()
+        return w_tok, ce_d1.mean()
+
+    def _surprisal_weighted_ce_core(
+        self,
+        h: torch.Tensor,
+        batch: dict[str, torch.Tensor],
+        *,
+        clamp: tuple[float, float],
+        chunk_size: int = 4096,
+        h_direct: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, int, torch.Tensor, torch.Tensor]:
+        st = self.stack
+        labels = batch["labels"]
+        h_shift = h[:, :-1]
+        y_shift = labels[:, 1:]
+        valid = y_shift != -100
+        idx = valid.reshape(-1).nonzero(as_tuple=True)[0]
+        n_valid = int(idx.numel())
+        if n_valid == 0:
+            zero = h_shift.float().sum() * 0.0
+            zero_dir = (h_direct[:, :-1].float().sum() * 0.0) if h_direct is not None else None
+            one_t = torch.ones((), dtype=torch.float32, device=h.device)
+            zero_t = torch.zeros((), dtype=torch.float32, device=h.device)
+            return zero, zero_dir, 0, one_t, zero_t
+        yv = y_shift.reshape(-1).index_select(0, idx)
+        with torch.no_grad():
+            h_d1 = self._d1_hidden_for_surprisal(batch)
+            h1_flat = h_d1[:, :-1].reshape(-1, h_d1.shape[-1]).index_select(0, idx)
+            ce_d1 = -token_logprobs(h1_flat, st.lm_head_weight, yv, chunk_size=chunk_size)
+            w_tok, ce_d1_mean = self._per_row_surprisal_weights(ce_d1, valid, idx, clamp)
+            w_max_t = w_tok.max()
+        h2_flat = h_shift.reshape(-1, h_shift.shape[-1]).index_select(0, idx)
+        if h_direct is not None:
+            # Fuse ce_d2 + direct_h2_coda into ONE token_logprobs call (halves 248K-vocab lm_head reads).
+            h_dir_flat = h_direct[:, :-1].reshape(-1, h_direct.shape[-1]).index_select(0, idx)
+            h_cat = torch.cat([h2_flat, h_dir_flat], dim=0)
+            y_cat = torch.cat([yv, yv], dim=0)
+            ce_cat = -token_logprobs(h_cat, st.lm_head_weight, y_cat, chunk_size=chunk_size)
+            ce_d2, ce_dir = ce_cat.split(n_valid, dim=0)
+            loss_d2 = (ce_d2 * w_tok.to(ce_d2.dtype)).mean()
+            loss_dir = ce_dir.mean()
+            return loss_d2, loss_dir, n_valid, w_max_t, ce_d1_mean
+        ce_d2 = -token_logprobs(h2_flat, st.lm_head_weight, yv, chunk_size=chunk_size)
+        loss_d2 = (ce_d2 * w_tok.to(ce_d2.dtype)).mean()
+        return loss_d2, None, n_valid, w_max_t, ce_d1_mean
+
     def _surprisal_weighted_ce(
         self,
         h: torch.Tensor,
@@ -834,30 +1190,12 @@ class LMTrainer:
         clamp: tuple[float, float],
         chunk_size: int = 4096,
     ) -> tuple[torch.Tensor, torch.Tensor, float, float]:
-        st = self.stack
-        labels = batch["labels"]
-        h_shift = h[:, :-1]
-        y_shift = labels[:, 1:]
-        valid = y_shift != -100
-        ntok = valid.sum()
-        idx = valid.reshape(-1).nonzero(as_tuple=True)[0]
-        if idx.numel() == 0:
-            zero = h_shift.float().sum() * 0.0
-            return zero, ntok, 1.0, 0.0
-        yv = y_shift.reshape(-1).index_select(0, idx)
-        with torch.no_grad():
-            h_d1 = self._d1_hidden_for_surprisal(batch)
-            h1_flat = h_d1[:, :-1].reshape(-1, h_d1.shape[-1]).index_select(0, idx)
-            ce_d1 = -token_logprobs(h1_flat, st.lm_head_weight, yv, chunk_size=chunk_size)
-            ce_d1_mean = ce_d1.mean()
-            lo, hi = clamp
-            w_tok = (ce_d1 / ce_d1_mean.clamp_min(1e-6)).clamp(lo, hi).detach()
-            w_max = float(w_tok.max())
-            ce_d1_val = float(ce_d1_mean)
-        h2_flat = h_shift.reshape(-1, h_shift.shape[-1]).index_select(0, idx)
-        ce_d2 = -token_logprobs(h2_flat, st.lm_head_weight, yv, chunk_size=chunk_size)
-        loss = (ce_d2 * w_tok.to(ce_d2.dtype)).mean()
-        return loss, ntok, w_max, ce_d1_val
+        loss, _, n_valid, w_max_t, ce_d1_t = self._surprisal_weighted_ce_core(
+            h, batch, clamp=clamp, chunk_size=chunk_size, h_direct=None
+        )
+        ntok = torch.tensor(n_valid, dtype=torch.long)
+        vals = torch.stack([w_max_t.float(), ce_d1_t.float()]).tolist()
+        return loss, ntok, float(vals[0]), float(vals[1])
 
     def _run_lm_microstep(
         self,
@@ -872,53 +1210,72 @@ class LMTrainer:
         surprisal_clamp: tuple[float, float] = (0.25, 4.0),
         losses: dict[str, float],
         step_metrics: dict[str, float],
+        scalar_acc: _StepScalarAccumulator | None = None,
     ) -> int:
         st = self.stack
         ce_chunk_size = int(self.tcfg.get("loss_chunk_size", 4096))
+        inv_accum = 1.0 / float(max(1, accum))
+        acc = scalar_acc if scalar_acc is not None else _StepScalarAccumulator()
         try:
             h = st.hidden(batch["input_ids"], batch.get("position_ids"))
             # Collect backbone/loop aux losses before auxiliary coda passes so queues stay isolated.
             aux_items = st.aux_losses()
-            if surprisal_on and depth >= 2:
-                loss, ntok, w_max, ce_d1_val = self._surprisal_weighted_ce(
-                    h, batch, clamp=surprisal_clamp, chunk_size=ce_chunk_size
-                )
-                step_metrics["train/surprisal_w_max"] = max(
-                    step_metrics.get("train/surprisal_w_max", 0.0), w_max
-                )
-                step_metrics["train/surprisal_ce_d1"] = (
-                    step_metrics.get("train/surprisal_ce_d1", 0.0) + ce_d1_val / accum
-                )
-            else:
-                loss, ntok = lm_loss(h, st.lm_head_weight, batch["labels"], impl=impl)
-
-            total = loss
-            if (
+            use_direct = (
                 direct_h2_coda_w > 0.0
                 and st.loop is not None
                 and depth >= 2
                 and 2 in st.loop.ctx.pass_raw_h
-            ):
-                h_direct = st.loop.forward_coda_from_core(st.loop.ctx.pass_raw_h[2])
-                loss_direct, _ = lm_loss(h_direct, st.lm_head_weight, batch["labels"], impl=impl)
-                total = total + float(direct_h2_coda_w) * loss_direct
-                losses["direct_h2_coda"] = (
-                    losses.get("direct_h2_coda", 0.0) + float(loss_direct.detach()) / accum
+            )
+            if surprisal_on and depth >= 2:
+                h_direct = (
+                    st.loop.forward_coda_from_core(st.loop.ctx.pass_raw_h[2])
+                    if use_direct
+                    else None
                 )
-                step_metrics["train/direct_h2_coda_w"] = float(direct_h2_coda_w)
+                loss, loss_direct, ntok, w_max_t, ce_d1_t = self._surprisal_weighted_ce_core(
+                    h,
+                    batch,
+                    clamp=surprisal_clamp,
+                    chunk_size=ce_chunk_size,
+                    h_direct=h_direct,
+                )
+                acc.add_metric_max("train/surprisal_w_max", w_max_t)
+                acc.add_metric_sum("train/surprisal_ce_d1", ce_d1_t, inv_accum)
+                total = loss
+                if loss_direct is not None:
+                    total = total + float(direct_h2_coda_w) * loss_direct
+                    acc.add_loss("direct_h2_coda", loss_direct, inv_accum)
+                    step_metrics["train/direct_h2_coda_w"] = float(direct_h2_coda_w)
+            else:
+                loss, ntok = lm_loss(h, st.lm_head_weight, batch["labels"], impl=impl)
+                total = loss
+                if use_direct:
+                    assert st.loop is not None
+                    h_direct = st.loop.forward_coda_from_core(st.loop.ctx.pass_raw_h[2])
+                    loss_direct, _ = lm_loss(h_direct, st.lm_head_weight, batch["labels"], impl=impl)
+                    total = total + float(direct_h2_coda_w) * loss_direct
+                    acc.add_loss("direct_h2_coda", loss_direct, inv_accum)
+                    step_metrics["train/direct_h2_coda_w"] = float(direct_h2_coda_w)
 
-            aux_total = 0.0
+            aux_total_t: torch.Tensor | None = None
             for name, a in aux_items.items():
                 w_a = float(aux_w.get(name, 1.0))
                 total = total + w_a * a
-                a_val = float(a.detach())
-                losses[name] = losses.get(name, 0.0) + a_val / accum
-                aux_total += w_a * a_val
+                a_det = a.detach().float()
+                acc.add_loss(name, a_det, inv_accum)
+                term = a_det * w_a
+                aux_total_t = term if aux_total_t is None else (aux_total_t + term)
 
             (total / accum).backward()
-            losses["lm"] = losses.get("lm", 0.0) + float(loss.detach()) / accum
-            losses["aux"] = losses.get("aux", 0.0) + aux_total / accum
-            return int(ntok)
+            acc.add_loss("lm", loss, inv_accum)
+            if aux_total_t is not None:
+                acc.add_loss("aux", aux_total_t, inv_accum)
+            else:
+                losses.setdefault("aux", 0.0)
+            acc.add_ntok(ntok)
+            if scalar_acc is None:
+                return acc.flush_into(losses, step_metrics)
+            return int(ntok) if isinstance(ntok, int) else 0
         finally:
             if st.loop is not None and callable(getattr(st.loop, "release_graph", None)):
                 st.loop.release_graph()
@@ -993,8 +1350,7 @@ class LMTrainer:
                             h_d1 = self._d1_hidden_for_surprisal({"input_ids": seg_ids, "labels": seg_targets})
                         h1_flat = h_d1[:, :t_tgt].reshape(-1, h_d1.shape[-1]).index_select(0, idx)
                         ce_d1 = -token_logprobs(h1_flat, st.lm_head_weight, yv, chunk_size=ce_chunk_size)
-                        ce_d1_mean = ce_d1.mean()
-                        w_tok = (ce_d1 / ce_d1_mean.clamp_min(1e-6)).clamp(s_clamp[0], s_clamp[1]).detach()
+                        w_tok, ce_d1_mean = self._per_row_surprisal_weights(ce_d1, valid, idx, s_clamp)
                         u1_surprisal_max.append(float(w_tok.max()))
                         u1_surprisal_ce.append(float(ce_d1_mean))
                     seg_ce = (ce_d2 * w_tok.to(ce_d2.dtype)).mean()
@@ -1141,35 +1497,36 @@ class LMTrainer:
         model_name = (self.cfg.get("model") or {}).get("name")
         check_step0 = max_step0_loss > 0.0 and model_name not in (None, "", "toy")
         has_any_eval = bool(self.eval_batches or self.ood_eval_batches)
-        if self.step == 0 and (eval_every or (check_step0 and has_any_eval)):
-            ev = self.quick_eval()
-            if eval_every or ev:
-                self.metrics.log(0, ev)
-            if check_step0 and ev:
-                loss_d1 = ev.get("eval/loss_d1")
-                if loss_d1 is None:
-                    d_vals = [
-                        float(v)
-                        for k, v in ev.items()
-                        if k.startswith("eval/loss_d") and isinstance(v, (int, float))
-                    ]
-                    if d_vals:
-                        loss_d1 = next((x for x in d_vals if not math.isfinite(x)), min(d_vals))
-                if loss_d1 is not None and (not math.isfinite(float(loss_d1)) or float(loss_d1) > max_step0_loss):
-                    loss_f = float(loss_d1)
-                    raise RuntimeError(
-                        f"Step-0 eval loss ({loss_f:.4f}) exceeds train.max_step0_loss={max_step0_loss:.2f} "
-                        "(uniform random vocab loss is ~12.42); base model weights appear corrupted, "
-                        "tokenizer vocabulary is mismatched, or an unsupported third-party quantizer altered scales. "
-                        "Verify model.name (default unsloth/Qwen3.6-35B-A3B-NVFP4) and cached safetensors shards, "
-                        "or set train.max_step0_loss=0 to disable this check."
-                    )
-        # Reset throughput timer AFTER step-0 quick_eval() so initial eval duration never pollutes step-1 tok/s.
-        t_log, tok_log = time.time(), 0
         last: dict[str, Any] = {}
-        self.opt.zero_grad(set_to_none=True)
+        # Start background prefetcher BEFORE step-0 quick_eval() so initial eval hides HF shuffle-buffer warmup.
         self._start_prefetcher()
         try:
+            if self.step == 0 and (eval_every or (check_step0 and has_any_eval)):
+                ev = self.quick_eval()
+                if eval_every or ev:
+                    self.metrics.log(0, ev)
+                if check_step0 and ev:
+                    loss_d1 = ev.get("eval/loss_d1")
+                    if loss_d1 is None:
+                        d_vals = [
+                            float(v)
+                            for k, v in ev.items()
+                            if k.startswith("eval/loss_d") and isinstance(v, (int, float))
+                        ]
+                        if d_vals:
+                            loss_d1 = next((x for x in d_vals if not math.isfinite(x)), min(d_vals))
+                    if loss_d1 is not None and (not math.isfinite(float(loss_d1)) or float(loss_d1) > max_step0_loss):
+                        loss_f = float(loss_d1)
+                        raise RuntimeError(
+                            f"Step-0 eval loss ({loss_f:.4f}) exceeds train.max_step0_loss={max_step0_loss:.2f} "
+                            "(uniform random vocab loss is ~12.42); base model weights appear corrupted, "
+                            "tokenizer vocabulary is mismatched, or an unsupported third-party quantizer "
+                            "altered scales. Verify model.name (default unsloth/Qwen3.6-35B-A3B-NVFP4) and "
+                            "cached safetensors shards, or set train.max_step0_loss=0 to disable this check."
+                        )
+            # Reset throughput timer AFTER step-0 quick_eval() so initial eval duration never pollutes step-1 tok/s.
+            t_log, tok_log = time.time(), 0
+            self.opt.zero_grad(set_to_none=True)
             while self.step < steps and not self._stop:
                 if st.lsa is not None and callable(getattr(st.lsa, "set_step", None)):
                     st.lsa.set_step(self.step)
@@ -1196,8 +1553,10 @@ class LMTrainer:
                     self.tokens_seen += step_toks
                     tok_log += step_toks
                 else:
+                    step_acc = _StepScalarAccumulator()
+                    bptt_toks = 0
                     for k in range(accum):
-                        batch = _to_device([self._next_stream_item() for _ in range(mb)], st.device, pass_pos)
+                        batch = self._next_batch_on_device(mb, pass_pos)
                         self.opt.set_boundary(k == accum - 1)
                         seq_len_cur = int(batch["input_ids"].shape[1])
                         if bptt_runner is not None and seq_len_cur >= bptt_min_seq_len:
@@ -1213,9 +1572,9 @@ class LMTrainer:
                             )
                             for bk, bv in b_stats.items():
                                 losses[bk] = losses.get(bk, 0.0) + bv / accum
-                            n = int(batch["input_ids"].numel())
+                            bptt_toks += int(batch["input_ids"].numel())
                         else:
-                            n = self._run_lm_microstep(
+                            self._run_lm_microstep(
                                 batch,
                                 accum=accum,
                                 aux_w=aux_w,
@@ -1226,17 +1585,19 @@ class LMTrainer:
                                 surprisal_clamp=surprisal_clamp,
                                 losses=losses,
                                 step_metrics=step_metrics,
+                                scalar_acc=step_acc,
                             )
                         if lcalib_on:
                             losses["long_calib_active"] = 0.0
                         self.tokens_seen += int(batch["input_ids"].numel())
                         tok_log += int(batch["input_ids"].numel())
-                        if (
-                            not math.isfinite(losses["lm"])
-                            or not math.isfinite(losses.get("aux", 0.0))
-                            or not math.isfinite(losses.get("direct_h2_coda", 0.0))
-                        ):
-                            raise FloatingPointError(f"non-finite LM loss at step {self.step} (micro {k}, {n} tokens)")
+                    step_ntok = step_acc.flush_into(losses, step_metrics) + bptt_toks
+                    if (
+                        not math.isfinite(losses["lm"])
+                        or not math.isfinite(losses.get("aux", 0.0))
+                        or not math.isfinite(losses.get("direct_h2_coda", 0.0))
+                    ):
+                        raise FloatingPointError(f"non-finite LM loss at step {self.step} ({step_ntok} tokens)")
 
                 ostats = self.opt.step()
                 self.opt.zero_grad(set_to_none=True)

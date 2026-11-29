@@ -326,6 +326,8 @@ def adapt_prompt_response(row: dict[str, Any], spec: DatasetSpec, idx: int) -> l
 
 
 def adapt_nemotron(row: dict[str, Any], spec: DatasetSpec, idx: int) -> list[Example]:
+    if spec.require_reasoning and str(row.get("reasoning", "")).strip().lower() == "off":
+        raise RowDrop("reasoning_empty", f"[{spec.name}] row {idx} has reasoning=off")
     inp = _maybe_json(row.get("input"))
     if not isinstance(inp, list):
         raise RowFormatError(spec.name, idx, "input", f"expected list of messages, got {describe(inp)}", row)

@@ -123,44 +123,66 @@ class _ChunkedLinearCE(torch.autograd.Function):
 
 
 class _ChunkedTokenLogprob(torch.autograd.Function):
-    """lp_i = z_i[t_i] - logsumexp(z_i),  z = softcap(h W^T) / temperature."""
+    """lp_i = z_i[t_i] - logsumexp(z_i),  z = softcap(h W^T) / temperature (0 for ignore_index)."""
 
     @staticmethod
     def forward(ctx: Any, h: torch.Tensor, w: torch.Tensor, targets: torch.Tensor, chunk_size: int,
-                temperature: float, softcap: float | None) -> torch.Tensor:
+                temperature: float, softcap: float | None, ignore_index: int = -100) -> torch.Tensor:
         acc = _acc_dtype(h)
         n = h.shape[0]
         lse = torch.empty(n, dtype=acc, device=h.device)
         out = torch.empty(n, dtype=acc, device=h.device)
         for s in range(0, n, chunk_size):
             e = min(s + chunk_size, n)
-            z = _softcap(_raw_logits(h[s:e], w, acc), softcap) / temperature
+            z = _raw_logits(h[s:e], w, acc)
+            if softcap is not None:
+                z.div_(softcap).tanh_().mul_(softcap)
+            if temperature != 1.0:
+                z.div_(temperature)
             lc = torch.logsumexp(z, dim=-1)
-            out[s:e] = z.gather(1, targets[s:e, None]).squeeze(1) - lc
+            tc = targets[s:e]
+            valid = tc != ignore_index
+            safe_tc = torch.where(valid, tc, torch.zeros_like(tc))
+            lp_c = z.gather(1, safe_tc[:, None]).squeeze(1) - lc
+            out[s:e] = torch.where(valid, lp_c, torch.zeros_like(lp_c))
             lse[s:e] = lc
         ctx.save_for_backward(h, w, targets, lse)
-        ctx.chunk_size, ctx.temperature, ctx.softcap = chunk_size, temperature, softcap
+        ctx.chunk_size, ctx.temperature, ctx.softcap, ctx.ignore_index = chunk_size, temperature, softcap, ignore_index
         return out
 
     @staticmethod
     def backward(ctx: Any, grad_out: torch.Tensor) -> Any:
         h, w, targets, lse = ctx.saved_tensors
-        cap, temp = ctx.softcap, ctx.temperature
+        cap, temp, ignore_index = ctx.softcap, ctx.temperature, ctx.ignore_index
         g = grad_out.to(lse.dtype)
 
         def dz_fn(s: int, e: int, raw: torch.Tensor) -> torch.Tensor:
-            zc = _softcap(raw, cap)
-            p = torch.exp(zc / temp - lse[s:e, None])
-            gc = g[s:e, None]
-            dz = -p * gc
-            rows = torch.arange(e - s, device=dz.device)
-            dz[rows, targets[s:e]] += g[s:e]
-            dz = dz / temp
-            sg = _softcap_grad(zc, cap)
-            return dz if sg is None else dz * sg
+            tc = targets[s:e]
+            valid = tc != ignore_index
+            gc = torch.where(valid, g[s:e], torch.zeros_like(g[s:e]))
+            safe_tc = torch.where(valid, tc, torch.zeros_like(tc))
+            rows = torch.arange(e - s, device=raw.device)
+            scale = (-gc / temp) if temp != 1.0 else (-gc)
+            if cap is None:
+                # In-place on `raw`: single [chunk, V] fp32 buffer total (~4x lower peak VRAM).
+                if temp != 1.0:
+                    raw.div_(temp)
+                raw.sub_(lse[s:e, None]).exp_()
+                raw[rows, safe_tc] -= 1.0
+                raw.mul_(scale[:, None])
+                return raw
+            # With softcap: keep u = tanh(raw / cap) in `raw`, compute p - one_hot in-place in `p`.
+            raw.div_(cap).tanh_()
+            p = raw.mul(cap / temp) if temp != 1.0 else raw.mul(cap)
+            p.sub_(lse[s:e, None]).exp_()
+            p[rows, safe_tc] -= 1.0
+            p.mul_(scale[:, None])
+            raw.mul_(raw).neg_().add_(1.0)
+            p.mul_(raw)
+            return p
 
         gh, gw = _chunk_backward(h, w, dz_fn, ctx.chunk_size, ctx.needs_input_grad[0], ctx.needs_input_grad[1])
-        return gh, gw, None, None, None, None
+        return gh, gw, None, None, None, None, None
 
 
 # ============================================================================ public API
@@ -282,12 +304,62 @@ def _lm_loss_cce(hidden: torch.Tensor, weight: torch.Tensor, labels: torch.Tenso
     return total / n_tok.clamp_min(1).to(total.dtype), n_tok
 
 
+def _can_use_cce_token_logprobs(
+    h: torch.Tensor,
+    w: torch.Tensor,
+    softcap: float | None,
+) -> bool:
+    """Return True iff `token_logprobs` can safely dispatch to Apple Cut Cross-Entropy."""
+    return (
+        cce_available()
+        and h.shape[0] > 0
+        and h.is_cuda
+        and h.dtype in (torch.bfloat16, torch.float16)
+        and softcap is None
+        and isinstance(w, torch.Tensor)
+        and w.dim() == 2
+        and w.is_cuda
+        and w.device == h.device
+        and w.is_floating_point()
+        and w.dtype not in FP8_DTYPES
+        and w.dtype not in _PACKED_WEIGHT_DTYPES
+    )
+
+
+def _token_logprobs_cce(
+    h: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    temperature: float = 1.0,
+    ignore_index: int = -100,
+) -> torch.Tensor:
+    """Apple CCE per-token log-probabilities (`-linear_cross_entropy(..., reduction='none')`)."""
+    from cut_cross_entropy import linear_cross_entropy
+
+    temp = float(temperature)
+    h_eff = h if temp == 1.0 else (h / temp).to(h.dtype)
+    if not h_eff.is_contiguous():
+        h_eff = h_eff.contiguous()
+    w_cce = weight if weight.dtype == h_eff.dtype else weight.to(h_eff.dtype)
+    y = targets if targets.is_contiguous() else targets.contiguous()
+    nll = linear_cross_entropy(
+        h_eff,
+        w_cce,
+        y,
+        ignore_index=ignore_index,
+        reduction="none",
+    )
+    return (-nll).float()
+
+
 def token_logprobs(hidden: torch.Tensor, weight: torch.Tensor | nn.Module, target_ids: torch.Tensor,
                    chunk_size: int = 4096, temperature: float = 1.0,
-                   softcap: float | None = None) -> torch.Tensor:
+                   softcap: float | None = None, ignore_index: int = -100) -> torch.Tensor:
     """log softmax(softcap(h W^T) / temperature)[target], differentiable w.r.t. hidden (and weight
     if it requires grad) without materialising [N, V] in the graph. hidden [..., H], target_ids
-    [...]; returns fp32 (fp64 for fp64 input) with target_ids' shape ([N] for 2D input)."""
+    [...]; returns fp32 (fp64 for fp64 input) with target_ids' shape ([N] for 2D input).
+    Positions where `target_ids == ignore_index` return 0 with zero gradient."""
     w = _resolve_vocab_weight(weight, hidden)
     _check_vocab(w, hidden)
     require(tuple(target_ids.shape) == tuple(hidden.shape[:-1]), "target_ids must match hidden[..., :-1]",
@@ -295,7 +367,10 @@ def token_logprobs(hidden: torch.Tensor, weight: torch.Tensor | nn.Module, targe
     require(temperature > 0, "temperature must be > 0", temperature=temperature)
     h = hidden.reshape(-1, hidden.shape[-1])
     y = target_ids.reshape(-1).long()
-    out = _ChunkedTokenLogprob.apply(h, w, y, int(chunk_size), float(temperature), softcap)
+    if _can_use_cce_token_logprobs(h, w, softcap):
+        out = _token_logprobs_cce(h, w, y, temperature=float(temperature), ignore_index=int(ignore_index))
+    else:
+        out = _ChunkedTokenLogprob.apply(h, w, y, int(chunk_size), float(temperature), softcap, int(ignore_index))
     return out.view(target_ids.shape)
 
 

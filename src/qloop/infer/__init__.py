@@ -20,6 +20,12 @@ from .hf_custom_modeling import (
     save_safetensors_file,
     write_standalone_hf_modeling_files,
 )
+from .loopspec import (
+    LoopSpecConfig,
+    LoopSpecEngine,
+    LoopSpecMetrics,
+    LoopSpecResult,
+)
 
 __all__ = [
     "AUTO_MAP",
@@ -29,6 +35,10 @@ __all__ = [
     "GenerationMetrics",
     "GenerationResult",
     "InferenceConfig",
+    "LoopSpecConfig",
+    "LoopSpecEngine",
+    "LoopSpecMetrics",
+    "LoopSpecResult",
     "OptimizedLoopInferenceEngine",
     "QuantizedHybridCache",
     "Qwen36LoopHSSDConfig",

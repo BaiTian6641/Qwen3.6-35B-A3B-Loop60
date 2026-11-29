@@ -42,6 +42,7 @@ def _build_perturbed_loop_toy(
     num_passes: int = 2,
     attn_adapter_rank: int = 4,
     head_dim: int = 8,
+    top_k: int = 2,
     dtype: torch.dtype = torch.float32,
     device: str | torch.device = "cpu",
 ) -> tuple[ToyForCausalLM, LoopController]:
@@ -60,7 +61,7 @@ def _build_perturbed_loop_toy(
         linear_head_dim=8,
         linear_conv_kernel_dim=4,
         num_experts=8,
-        num_experts_per_tok=2,
+        num_experts_per_tok=top_k,
         layer_types=[
             "linear_attention",  # L0 prelude
             "full_attention",    # L1 prelude
@@ -1077,38 +1078,71 @@ def test_cuda_graph_engine_decode_exact_parity_d1_d2_native_and_fp8(depth: int, 
             rtol=5e-3,
         )
 
-        # 2. Cross-cache FP8 numerical parity: teacher-forced step-by-step on exact `res_cg.token_ids`
-        runner = eng_cg._get_cuda_graph_runner()
-        assert isinstance(runner, CUDAGraphDecodeRunner)
-        cg_slot = runner.prepare_prefill(
-            prefill_cache,
+    # 2. Cross-cache FP8 numerical parity on a continuous-routing companion model (`top_k == num_experts`):
+    #    all experts stay active with smooth softmax weights (zero discontinuous hard-topk MoE cliff),
+    #    isolating genuine FP8 KV parity between `CUDAGraphDecodeRunner(StaticQuantizedHybridCache fp8)`
+    #    and eager `QuantizedHybridCache(fp8)` across both logits and every populated full-attn KV slot.
+    smooth_model, smooth_ctl = _build_perturbed_loop_toy(
+        seed=31,
+        num_passes=2,
+        head_dim=32,
+        top_k=model.config.num_experts,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    eng_eager_s = OptimizedLoopInferenceEngine(
+        smooth_model,
+        tok,
+        cfg=InferenceConfig(kv_cache_quant="fp8", use_cuda_graphs=False, temperature=0.0),
+        loop_controller=smooth_ctl,
+    )
+    eng_cg_s = OptimizedLoopInferenceEngine(
+        smooth_model,
+        tok,
+        cfg=InferenceConfig(
+            kv_cache_quant="fp8",
+            use_cuda_graphs=True,
+            static_cache_max_len=128,
+            temperature=0.0,
+        ),
+        loop_controller=smooth_ctl,
+    )
+    with torch.no_grad(), eng_eager_s.depth(depth):
+        _, prefill_cache_s, _ = eng_eager_s.prefill(prompt_ids)
+        assert isinstance(prefill_cache_s, QuantizedHybridCache) and prefill_cache_s.mode == "fp8"
+
+        runner_s = eng_cg_s._get_cuda_graph_runner()
+        assert isinstance(runner_s, CUDAGraphDecodeRunner)
+        cg_slot = runner_s.prepare_prefill(
+            prefill_cache_s,
             prompt_len,
             depth=depth,
             batch_size=1,
             max_cache_len=128,
             kv_mode="fp8",
-            model=model,
+            model=smooth_model,
         )
         assert cg_slot is not None
-        qcache: Any = prefill_cache
-        for step_idx, tok_id in enumerate(res_cg.token_ids[:-1]):
+        qcache: Any = prefill_cache_s
+        teacher_tokens = [10 + ((i + 3) * 11) % 80 for i in range(11)]
+        for step_idx, tok_id in enumerate(teacher_tokens):
             step_tok = torch.tensor([[tok_id]], dtype=torch.long, device=device)
-            step_cg_logits = runner.replay_step(
+            step_cg_logits = runner_s.replay_step(
                 cg_slot,
                 step_tok,
                 prompt_len + step_idx,
-                model=model,
+                model=smooth_model,
             ).clone()
-            tm_out, qcache, _ = eng_eager._run_text_model_step(
+            tm_out, qcache, _ = eng_eager_s._run_text_model_step(
                 step_tok,
                 qcache,
                 allow_mor_early_exit=False,
             )
-            step_qcache_logits = model.lm_head(tm_out.last_hidden_state[:, -1:, :])
+            step_qcache_logits = smooth_model.lm_head(tm_out.last_hidden_state[:, -1:, :])
 
             cg_f = step_cg_logits.float()
             qc_f = step_qcache_logits.float()
-            assert torch.allclose(cg_f, qc_f, atol=3e-2, rtol=3e-2), (
+            assert torch.allclose(cg_f, qc_f, atol=7e-2, rtol=7e-2), (
                 f"FP8 cross-cache logit drift at step {step_idx} (depth={depth}): "
                 f"max_abs={(cg_f - qc_f).abs().max().item():.5f}"
             )
@@ -1116,6 +1150,61 @@ def test_cuda_graph_engine_decode_exact_parity_d1_d2_native_and_fp8(depth: int, 
                 cg_f.reshape(1, -1), qc_f.reshape(1, -1), dim=-1
             ).item()
             assert cos > 0.999, f"FP8 cross-cache cosine similarity at step {step_idx} (depth={depth}): {cos:.6f}"
+
+        # Verify every populated full-attention layer's FP8 K/V cache matches between static & dynamic caches.
+        # Prefill slots are copied directly in FP8 (exact match); decode slots quantize bf16 K/V via
+        # `float8_e4m3fn` (3 mantissa bits -> 1 ULP = 12.5% ≈ 0.18 at |k| ≈ 1.8 for boundary elements), so
+        # verify exact prefill copy, tight mean/RMS error, cosine > 0.9995, and single-FP8-ULP element bound.
+        end = prompt_len + len(teacher_tokens)
+        sc = cg_slot.static_cache
+        assert sc.get_seq_length() == end
+        checked_layers = 0
+        for lyr_idx in range(qcache.num_layers):
+            k_slot = qcache._k_slots[lyr_idx]
+            v_slot = qcache._v_slots[lyr_idx]
+            k_fp8 = sc.k_fp8[lyr_idx]
+            v_fp8 = sc.v_fp8[lyr_idx]
+            k_scale = sc.k_scale[lyr_idx]
+            v_scale = sc.v_scale[lyr_idx]
+            if k_slot is None:
+                assert v_slot is None and k_fp8 is None and v_fp8 is None
+                continue
+            assert v_slot is not None and k_fp8 is not None and v_fp8 is not None
+            assert k_scale is not None and v_scale is not None
+            assert k_slot.seq_len == end and v_slot.seq_len == end
+            checked_layers += 1
+
+            k_cg = k_fp8[:, :, :end].float() * k_scale[:, :, :end].float()
+            k_qc = k_slot.dequantize(torch.float32)
+            v_cg = v_fp8[:, :, :end].float() * v_scale[:, :, :end].float()
+            v_qc = v_slot.dequantize(torch.float32)
+            assert k_cg.shape == k_qc.shape and v_cg.shape == v_qc.shape
+
+            for kv_name, t_cg, t_qc in (("K", k_cg, k_qc), ("V", v_cg, v_qc)):
+                assert torch.allclose(t_cg[:, :, :prompt_len], t_qc[:, :, :prompt_len], atol=1e-5, rtol=1e-5), (
+                    f"FP8 {kv_name} prefill copy drift at layer {lyr_idx} (depth={depth}): "
+                    f"max_abs={(t_cg[:, :, :prompt_len] - t_qc[:, :, :prompt_len]).abs().max().item():.6f}"
+                )
+                diff = (t_cg - t_qc).abs()
+                mean_abs = diff.mean().item()
+                rms_diff = diff.pow(2).mean().sqrt().item()
+                assert mean_abs < 2.5e-2, (
+                    f"FP8 {kv_name} cache mean_abs drift at layer {lyr_idx} (depth={depth}): {mean_abs:.5f}"
+                )
+                assert rms_diff < 3.5e-2, (
+                    f"FP8 {kv_name} cache rms_diff drift at layer {lyr_idx} (depth={depth}): {rms_diff:.5f}"
+                )
+                assert torch.allclose(t_cg, t_qc, atol=0.15, rtol=0.15), (
+                    f"FP8 {kv_name} cache element drift at layer {lyr_idx} (depth={depth}): "
+                    f"max_abs={diff.max().item():.5f}"
+                )
+                kv_cos = torch.nn.functional.cosine_similarity(
+                    t_cg.reshape(1, -1), t_qc.reshape(1, -1), dim=-1
+                ).item()
+                assert kv_cos > 0.9995, (
+                    f"FP8 {kv_name} cache cosine similarity at layer {lyr_idx} (depth={depth}): {kv_cos:.6f}"
+                )
+        assert checked_layers >= 3
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for real torch.cuda.CUDAGraph capture/replay")

@@ -389,7 +389,7 @@ class LSAIndexer(nn.Module):
         self._cache: OrderedDict[tuple[Any, ...], _CacheEntry] = OrderedDict()
         self._active_pkv: tuple[weakref.ReferenceType[Any] | None, int | None, bool] = (None, None, False)
         self.pending: list[torch.Tensor] = []
-        self.last_stats: dict[str, float] = {}
+        self.last_stats: dict[str, float | torch.Tensor] = {}
         self.last_selected_buckets: dict[int, torch.Tensor] = {}
         self._step: int = 0
         self._last_recall_step: int = -1
@@ -1342,7 +1342,7 @@ def _sparse_chunk(
 
     kb = vb = None
     per_head = cfg.per_head_select or (qz.shape[1] == g * hg and hg > 1)
-    n_sel = 0
+    m_sel_final: torch.Tensor | None = None
     n_hist_bound = max(0, (q_bounds[1] - w + 1) - ns) if q_bounds is not None else tk
     need_buckets = index is not None and (n_hist_bound > 0 or record_stats)
     if need_buckets:
@@ -1401,13 +1401,13 @@ def _sparse_chunk(
                         mem_allow = allow_g.expand(b, g, c, tk).gather(-1, mem_safe)
                         m_b = m_b & mem_allow
 
-                # Skip GPU->CPU host syncs (`valid_per_q.max()` / `m_final.sum()`) on intermediate chunks
-                # when `record_stats=False` — padded entries stay masked (`-inf`), keeping attention exact!
-                pack_sync_free = sync_free or (not record_stats)
-                packed = _pack_valid_members(mem, m_b, tk=tk, eff_cap=eff_cap, sync_free=pack_sync_free)
+                # Always pack sync-free (zero `valid_per_q.max()` / `m_final.sum()` host syncs);
+                # padded entries stay masked (`-inf`), keeping attention & stats exact!
+                packed = _pack_valid_members(mem, m_b, tk=tk, eff_cap=eff_cap, sync_free=True)
 
         if packed is not None:
-            mem_final, m_final, n_sel = packed
+            mem_final, m_final, _ = packed
+            m_sel_final = m_final
             l_pack = mem_final.shape[-1]
             if per_head:
                 gidx = mem_final.reshape(b, g, hg * c * l_pack, 1).expand(b, g, hg * c * l_pack, dh)
@@ -1473,11 +1473,13 @@ def _sparse_chunk(
             out = out + torch.einsum("bghck,bgckd->bghcd", parts[pi], vb)
 
     if record_stats and not sync_free and not _in_backward():
-        denom_q = b * (g * hg if per_head else g) * max(1, c)
-        per_q_bucket = n_sel / max(1, denom_q)
-        kpq = float(m_win.sum() + m_sink.sum()) / max(1, c) + per_q_bucket
-        idx.last_stats["keys_per_query"] = kpq
-        idx.last_stats[f"keys_per_query_p{cur_pass}"] = kpq
+        kpq_t = (m_win.sum() + m_sink.sum()).to(torch.float32) / float(max(1, c))
+        if m_sel_final is not None:
+            denom_q = b * (g * hg if per_head else g) * max(1, c)
+            kpq_t = kpq_t + m_sel_final.sum().to(torch.float32) / float(max(1, denom_q))
+        kpq_det = kpq_t.detach()
+        idx.last_stats["keys_per_query"] = kpq_det
+        idx.last_stats[f"keys_per_query_p{cur_pass}"] = kpq_det
     return out
 
 
@@ -2714,9 +2716,9 @@ def _build_sparse_mem_table(
             ns_t = min(cfg.sinks, hi_t)
             spos_t = torch.arange(ns_t, device=dev)
             m_sink_t = (spos_t[None] < win_lo_t[:, None]) & (spos_t[None] <= qp_t[:, None])
-            kpq = float(m_win_t.sum() + m_sink_t.sum()) / max(1, t_tail)
-            idx.last_stats["keys_per_query"] = kpq
-            idx.last_stats[f"keys_per_query_p{cur_pass}"] = kpq
+            kpq_det = ((m_win_t.sum() + m_sink_t.sum()).to(torch.float32) / float(max(1, t_tail))).detach()
+            idx.last_stats["keys_per_query"] = kpq_det
+            idx.last_stats[f"keys_per_query_p{cur_pass}"] = kpq_det
         return torch.empty((b, g, t_span, 0), device=dev, dtype=torch.int32)
 
     s_slots = index.centroids.shape[2]
@@ -2783,10 +2785,13 @@ def _build_sparse_mem_table(
         ns_t = min(cfg.sinks, hi_t)
         spos_t = torch.arange(ns_t, device=dev)
         m_sink_t = (spos_t[None] < win_lo_t[:, None]) & (spos_t[None] <= qp_t[:, None])
-        n_sel_t = int((mem_signed[:, :, -t_tail:, :] >= 0).sum()) if l_pack_max > 0 else 0
-        kpq = float(m_win_t.sum() + m_sink_t.sum()) / max(1, t_tail) + n_sel_t / max(1, b * g * t_tail)
-        idx.last_stats["keys_per_query"] = kpq
-        idx.last_stats[f"keys_per_query_p{cur_pass}"] = kpq
+        kpq_t = (m_win_t.sum() + m_sink_t.sum()).to(torch.float32) / float(max(1, t_tail))
+        if l_pack_max > 0:
+            n_sel_t = (mem_signed[:, :, -t_tail:, :] >= 0).sum().to(torch.float32)
+            kpq_t = kpq_t + n_sel_t / float(max(1, b * g * t_tail))
+        kpq_det = kpq_t.detach()
+        idx.last_stats["keys_per_query"] = kpq_det
+        idx.last_stats[f"keys_per_query_p{cur_pass}"] = kpq_det
 
     return mem_signed
 
@@ -3079,7 +3084,10 @@ def _run_detached_distill_kl(
                                 g_cent_sum = g_cent_sum + torch.matmul(d_logits.transpose(-1, -2), qz_c)
 
         sync_free = _is_sync_restricted()
-        if not sync_free:
+        use_tensor_stats = sync_free or (caller_allow is None)
+        loss_val: float = 0.0
+        loss_val_t: torch.Tensor | None = None
+        if not use_tensor_stats:
             n_ok_f, loss_sum_f = torch.stack([n_chunks_ok_t, loss_sum_t]).tolist()
             if n_ok_f <= 0.0:
                 return
@@ -3138,7 +3146,11 @@ def _run_detached_distill_kl(
             g_wk_avg = g_wk_acc
             del g_cent_avg
 
-        surrogate = active_wq.new_tensor(loss_val) if not sync_free else loss_val_t.to(active_wq.dtype)
+        surrogate = (
+            loss_val_t.to(active_wq.dtype)
+            if (use_tensor_stats and loss_val_t is not None)
+            else active_wq.new_tensor(loss_val)
+        )
         if need_wq and g_wq_avg is not None:
             term_q = (active_wq * g_wq_avg.to(active_wq.dtype)).sum()
             surrogate = surrogate + (term_q - term_q.detach())
@@ -3147,7 +3159,9 @@ def _run_detached_distill_kl(
             surrogate = surrogate + (term_k - term_k.detach())
         idx.pending.append(cfg.distill_weight * surrogate)
         if not sync_free:
-            idx.last_stats["distill_kl"] = loss_val
+            idx.last_stats["distill_kl"] = (
+                loss_val_t.detach() if (use_tensor_stats and loss_val_t is not None) else loss_val
+            )
 
 
 def _maybe_sample_recall(
@@ -3601,7 +3615,7 @@ def lsa_attention(
                 if kls and not _in_backward():
                     loss = torch.stack(kls).mean()
                     idx.pending.append(cfg.distill_weight * loss)
-                    idx.last_stats["distill_kl"] = float(loss.detach())
+                    idx.last_stats["distill_kl"] = loss.detach()
 
     if not sparse:
         if not _in_backward():
@@ -3935,9 +3949,19 @@ class LSAManager:
             "lsa/last_recall": float(self.last_recall),
             "lsa/recall_ready": 1.0 if self.recall_ready else 0.0,
         }
+        pending_by_dev: dict[torch.device, list[tuple[str, torch.Tensor]]] = {}
         for lid, ix in self.indexers.items():
             for k, v in ix.last_stats.items():
-                out[f"lsa/{k}/L{lid}"] = v
+                key = f"lsa/{k}/L{lid}"
+                if isinstance(v, torch.Tensor):
+                    t_scalar = v.detach().reshape(())
+                    pending_by_dev.setdefault(t_scalar.device, []).append((key, t_scalar))
+                else:
+                    out[key] = float(v)
+        for entries in pending_by_dev.values():
+            vals = torch.stack([t.to(torch.float64) for _k, t in entries]).tolist()
+            for (key, _t), val in zip(entries, vals):
+                out[key] = float(val)
         return out
 
     def uninstall(self) -> None:

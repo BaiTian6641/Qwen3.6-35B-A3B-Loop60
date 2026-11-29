@@ -44,6 +44,7 @@ Why GDN-2-1M + Bounded QED + Soft Neg-Eigval upgrades stock Gated DeltaNet clean
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
 import math
 import sys
@@ -978,10 +979,752 @@ def qed_dplr_prep(
     )
 
 
+# ========================================================================= fused GDN-2 gate epilogue (Triton + PyTorch)
+
+def _gdn2_gate_epilogue_split_pytorch(
+    e_raw: torch.Tensor,
+    w_raw: torch.Tensor,
+    d_raw: torch.Tensor,
+    g_base: torch.Tensor,
+    beta_base: torch.Tensor,
+    *,
+    b_scale: torch.Tensor | None = None,
+    cap_g: float = 8.0,
+    cap_min: float = -1.0,
+    cap_max: float = 1.0,
+    use_asym_decay: bool = False,
+    out_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact PyTorch GDN-2 gate epilogue supporting arbitrary `d_k != d_v` and `fp64`/`fp32`/`bf16`/`fp16`."""
+    dst_dt = e_raw.dtype if out_dtype is None else out_dtype
+    acc_dt = torch.float64 if torch.float64 in (e_raw.dtype, g_base.dtype, dst_dt) else torch.float32
+    ef = e_raw.to(acc_dt)
+    wf = w_raw.to(acc_dt)
+    df = d_raw.to(acc_dt)
+    d_erase = float(cap_g) * torch.tanh(ef)
+    d_write = float(cap_g) * torch.tanh(wf)
+    d_decay = asymmetric_tanh_bound(df, cap_min, cap_max) if use_asym_decay else float(cap_max) * torch.tanh(df)
+
+    beta_f = beta_base.to(acc_dt).clamp(0.0, 1.0).unsqueeze(-1)
+    b_gate = logistic_shift(beta_f, d_erase)
+    if b_scale is not None:
+        hv = int(e_raw.shape[2])
+        b_gate = b_gate * b_scale.to(dtype=acc_dt, device=b_gate.device).view(1, 1, hv, 1)
+    w_gate = logistic_shift(beta_f, d_write)
+    g_vec = g_base.to(acc_dt).clamp(max=0.0).unsqueeze(-1) * d_decay.exp()
+    return g_vec, b_gate.to(dst_dt), w_gate.to(dst_dt)
+
+
+def _gdn2_gate_epilogue_pytorch(
+    d_raw_3x: torch.Tensor,
+    g_base: torch.Tensor,
+    beta_base: torch.Tensor,
+    *,
+    b_scale: torch.Tensor | None = None,
+    cap_g: float = 8.0,
+    cap_min: float = -1.0,
+    cap_max: float = 1.0,
+    use_asym_decay: bool = False,
+    out_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact PyTorch GDN-2 gate epilogue on fused `[B, T, 3, H_v, K]` logits."""
+    e_raw, w_raw, d_raw = d_raw_3x.unbind(dim=2)
+    return _gdn2_gate_epilogue_split_pytorch(
+        e_raw,
+        w_raw,
+        d_raw,
+        g_base,
+        beta_base,
+        b_scale=b_scale,
+        cap_g=cap_g,
+        cap_min=cap_min,
+        cap_max=cap_max,
+        use_asym_decay=use_asym_decay,
+        out_dtype=out_dtype,
+    )
+
+
+def _gdn2_gate_epilogue_bwd_math(
+    d_raw_3x: torch.Tensor,
+    g_base: torch.Tensor,
+    beta_base: torch.Tensor,
+    b_scale: torch.Tensor | None,
+    dg_vec: torch.Tensor | None,
+    db_gate: torch.Tensor | None,
+    dw_gate: torch.Tensor | None,
+    *,
+    cap_g: float = 8.0,
+    cap_min: float = -1.0,
+    cap_max: float = 1.0,
+    use_asym_decay: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Exact analytical backward for `_GDN2GateEpilogueFn` (mirrors the Triton backward kernel line-for-line)."""
+    acc_dt = torch.float64 if d_raw_3x.dtype == torch.float64 else torch.float32
+    r_e, r_w, r_d = (t.to(acc_dt) for t in d_raw_3x.unbind(dim=2))
+    g_b = g_base.to(acc_dt).unsqueeze(-1)
+    beta_b = beta_base.to(acc_dt).unsqueeze(-1)
+    hv = int(d_raw_3x.shape[3])
+    b_sc = None if b_scale is None else b_scale.to(dtype=acc_dt, device=d_raw_3x.device).view(1, 1, hv, 1)
+
+    dg_v = torch.zeros_like(r_d) if dg_vec is None else dg_vec.to(acc_dt)
+    db_o = torch.zeros_like(r_e) if db_gate is None else db_gate.to(acc_dt)
+    dw_o = torch.zeros_like(r_w) if dw_gate is None else dw_gate.to(acc_dt)
+
+    # Decay branch: g_vec = clamp(g_base, max=0) * exp(d_decay)
+    g_le0 = g_b <= 0.0
+    g_clamped = torch.where(g_le0, g_b, torch.zeros_like(g_b))
+    if use_asym_decay:
+        pos_span = float(cap_max)
+        neg_span = -float(cap_min)
+        span = torch.where(r_d >= 0.0, torch.full_like(r_d, pos_span), torch.full_like(r_d, neg_span))
+        t_d = torch.tanh(r_d / span)
+        d_decay = span * t_d
+        dd_dr = 1.0 - t_d * t_d
+    else:
+        cap_d = float(cap_max)
+        t_d = torch.tanh(r_d)
+        d_decay = cap_d * t_d
+        dd_dr = cap_d * (1.0 - t_d * t_d)
+    e_dec = torch.exp(d_decay)
+    g_vec = g_clamped * e_dec
+    dg_base_full = torch.where(g_le0, (dg_v * e_dec).sum(dim=-1, keepdim=True), torch.zeros_like(g_b)).squeeze(-1)
+    dr_d = (dg_v * g_vec) * dd_dr
+
+    # Erase & write branches: logistic_shift(clamp(beta_base, 0, 1), cap_g * tanh(r))
+    beta_in = (beta_b >= 0.0) & (beta_b <= 1.0)
+    beta_f = beta_b.clamp(0.0, 1.0)
+    two_b_m1 = 2.0 * beta_f - 1.0
+    two_b_1mb = 2.0 * beta_f * (1.0 - beta_f)
+
+    def _logistic_branch_bwd(
+        r: torch.Tensor, dy: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        u = torch.tanh(r)
+        delta = float(cap_g) * u
+        s = torch.tanh(0.5 * delta)
+        denom_raw = 1.0 + two_b_m1 * s
+        denom_ok = denom_raw >= 1e-12
+        denom = torch.where(denom_ok, denom_raw, torch.full_like(denom_raw, 1e-12))
+        y_raw = beta_f + (two_b_1mb * s) / denom
+        y_ok = (y_raw >= 0.0) & (y_raw <= 1.0)
+        y = y_raw.clamp(0.0, 1.0)
+        dy_raw = torch.where(y_ok, dy, torch.zeros_like(dy))
+        inv_d = 1.0 / denom
+        inv_d2 = inv_d * inv_d
+        dy_ds = torch.where(denom_ok, two_b_1mb * inv_d2, two_b_1mb * inv_d)
+        dy_db = torch.where(denom_ok, (1.0 - s * s) * inv_d2, 1.0 - (2.0 * two_b_m1 * s) * inv_d)
+        dr = dy_raw * dy_ds * (0.5 * (1.0 - s * s)) * (float(cap_g) * (1.0 - u * u))
+        db_k = dy_raw * dy_db
+        return y, dr, db_k
+
+    db_shift_in = db_o * b_sc if b_sc is not None else db_o
+    b_shift, dr_e, dbeta_e = _logistic_branch_bwd(r_e, db_shift_in)
+    _, dr_w, dbeta_w = _logistic_branch_bwd(r_w, dw_o)
+
+    dbeta_sum = (dbeta_e + dbeta_w).sum(dim=-1, keepdim=True)
+    dbeta_base = torch.where(beta_in, dbeta_sum, torch.zeros_like(beta_b)).squeeze(-1)
+    dr_3x = torch.stack((dr_e, dr_w, dr_d), dim=2)
+
+    db_scale: torch.Tensor | None = None
+    if b_scale is not None:
+        db_scale = (db_o * b_shift).sum(dim=(0, 1, 3)).to(b_scale.dtype).reshape(b_scale.shape)
+    return (
+        dr_3x.to(d_raw_3x.dtype),
+        dg_base_full.to(g_base.dtype),
+        dbeta_base.to(beta_base.dtype),
+        db_scale,
+    )
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _gdn2_gate_epilogue_fwd_kernel(
+        RAW_ptr,
+        GBASE_ptr,
+        BETA_ptr,
+        BSCALE_ptr,
+        GVEC_ptr,
+        BGATE_ptr,
+        WGATE_ptr,
+        CAP_G: tl.constexpr,
+        CAP_MIN: tl.constexpr,
+        CAP_MAX: tl.constexpr,
+        H_V: tl.constexpr,
+        DK: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        USE_ASYM_DECAY: tl.constexpr,
+        HAS_B_SCALE: tl.constexpr,
+    ):
+        pid_bt = tl.program_id(0).to(tl.int64)
+        pid_h = tl.program_id(1).to(tl.int64)
+        offs_k = tl.arange(0, BLOCK_K).to(tl.int64)
+        mask_k = offs_k < DK
+
+        base_hb = pid_bt * H_V + pid_h
+        base_out = base_hb * DK
+        base_e = ((pid_bt * 3 + 0) * H_V + pid_h) * DK
+        base_w = ((pid_bt * 3 + 1) * H_V + pid_h) * DK
+        base_d = ((pid_bt * 3 + 2) * H_V + pid_h) * DK
+
+        r_e = tl.load(RAW_ptr + base_e + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+        r_w = tl.load(RAW_ptr + base_w + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+        r_d = tl.load(RAW_ptr + base_d + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+        g_b = tl.load(GBASE_ptr + base_hb).to(tl.float32)
+        beta_b = tl.load(BETA_ptr + base_hb).to(tl.float32)
+
+        beta_f = tl.minimum(tl.maximum(beta_b, 0.0), 1.0)
+        two_b_m1 = 2.0 * beta_f - 1.0
+        two_b_1mb = 2.0 * beta_f * (1.0 - beta_f)
+
+        # Erase branch: u_e = tanh(r_e), s_e = tanh(0.5 * cap_g * u_e)
+        ae = tl.abs(r_e)
+        ee = tl.exp(-2.0 * ae)
+        ae2 = ae * ae
+        te_abs = tl.where(ae < 1e-2, ae * (1.0 - ae2 * (1.0 / 3.0 - ae2 * (2.0 / 15.0))), (1.0 - ee) / (1.0 + ee))
+        u_e = tl.where(r_e >= 0.0, te_abs, -te_abs)
+        he = 0.5 * CAP_G * u_e
+        ahe = tl.abs(he)
+        ehe = tl.exp(-2.0 * ahe)
+        ahe2 = ahe * ahe
+        se_abs = tl.where(
+            ahe < 1e-2, ahe * (1.0 - ahe2 * (1.0 / 3.0 - ahe2 * (2.0 / 15.0))), (1.0 - ehe) / (1.0 + ehe)
+        )
+        s_e = tl.where(he >= 0.0, se_abs, -se_abs)
+        denom_e = tl.maximum(1.0 + two_b_m1 * s_e, 1e-12)
+        b_shift = tl.minimum(tl.maximum(beta_f + (two_b_1mb * s_e) / denom_e, 0.0), 1.0)
+        if HAS_B_SCALE:
+            b_sc = tl.load(BSCALE_ptr + pid_h).to(tl.float32)
+            b_out = b_shift * b_sc
+        else:
+            b_out = b_shift
+
+        # Write branch: u_w = tanh(r_w), s_w = tanh(0.5 * cap_g * u_w)
+        aw = tl.abs(r_w)
+        ew = tl.exp(-2.0 * aw)
+        aw2 = aw * aw
+        tw_abs = tl.where(aw < 1e-2, aw * (1.0 - aw2 * (1.0 / 3.0 - aw2 * (2.0 / 15.0))), (1.0 - ew) / (1.0 + ew))
+        u_w = tl.where(r_w >= 0.0, tw_abs, -tw_abs)
+        hw = 0.5 * CAP_G * u_w
+        ahw = tl.abs(hw)
+        ehw = tl.exp(-2.0 * ahw)
+        ahw2 = ahw * ahw
+        sw_abs = tl.where(
+            ahw < 1e-2, ahw * (1.0 - ahw2 * (1.0 / 3.0 - ahw2 * (2.0 / 15.0))), (1.0 - ehw) / (1.0 + ehw)
+        )
+        s_w = tl.where(hw >= 0.0, sw_abs, -sw_abs)
+        denom_w = tl.maximum(1.0 + two_b_m1 * s_w, 1e-12)
+        w_out = tl.minimum(tl.maximum(beta_f + (two_b_1mb * s_w) / denom_w, 0.0), 1.0)
+
+        # Decay branch
+        if USE_ASYM_DECAY:
+            span = tl.where(r_d >= 0.0, CAP_MAX, -CAP_MIN)
+            xd = r_d / span
+            ad = tl.abs(xd)
+            ed = tl.exp(-2.0 * ad)
+            ad2 = ad * ad
+            td_abs = tl.where(
+                ad < 1e-2, ad * (1.0 - ad2 * (1.0 / 3.0 - ad2 * (2.0 / 15.0))), (1.0 - ed) / (1.0 + ed)
+            )
+            t_d = tl.where(xd >= 0.0, td_abs, -td_abs)
+            d_decay = span * t_d
+        else:
+            ad = tl.abs(r_d)
+            ed = tl.exp(-2.0 * ad)
+            ad2 = ad * ad
+            td_abs = tl.where(
+                ad < 1e-2, ad * (1.0 - ad2 * (1.0 / 3.0 - ad2 * (2.0 / 15.0))), (1.0 - ed) / (1.0 + ed)
+            )
+            t_d = tl.where(r_d >= 0.0, td_abs, -td_abs)
+            d_decay = CAP_MAX * t_d
+
+        g_clamped = tl.minimum(g_b, 0.0)
+        g_out = g_clamped * tl.exp(d_decay)
+
+        tl.store(GVEC_ptr + base_out + offs_k, g_out.to(GVEC_ptr.dtype.element_ty), mask=mask_k)
+        tl.store(BGATE_ptr + base_out + offs_k, b_out.to(BGATE_ptr.dtype.element_ty), mask=mask_k)
+        tl.store(WGATE_ptr + base_out + offs_k, w_out.to(WGATE_ptr.dtype.element_ty), mask=mask_k)
+
+    @triton.jit
+    def _gdn2_gate_epilogue_bwd_kernel(
+        RAW_ptr,
+        GBASE_ptr,
+        BETA_ptr,
+        BSCALE_ptr,
+        DGVEC_ptr,
+        DBGATE_ptr,
+        DWGATE_ptr,
+        DRAW_ptr,
+        DGBASE_ptr,
+        DBETA_ptr,
+        DBSCALE_BUF_ptr,
+        CAP_G: tl.constexpr,
+        CAP_MIN: tl.constexpr,
+        CAP_MAX: tl.constexpr,
+        H_V: tl.constexpr,
+        DK: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        USE_ASYM_DECAY: tl.constexpr,
+        HAS_B_SCALE: tl.constexpr,
+        HAS_DGVEC: tl.constexpr,
+        HAS_DBGATE: tl.constexpr,
+        HAS_DWGATE: tl.constexpr,
+        NEED_DRAW: tl.constexpr,
+        NEED_DGBASE: tl.constexpr,
+        NEED_DBETA: tl.constexpr,
+        NEED_DBSCALE: tl.constexpr,
+    ):
+        pid_bt = tl.program_id(0).to(tl.int64)
+        pid_h = tl.program_id(1).to(tl.int64)
+        offs_k = tl.arange(0, BLOCK_K).to(tl.int64)
+        mask_k = offs_k < DK
+
+        base_hb = pid_bt * H_V + pid_h
+        base_out = base_hb * DK
+        base_e = ((pid_bt * 3 + 0) * H_V + pid_h) * DK
+        base_w = ((pid_bt * 3 + 1) * H_V + pid_h) * DK
+        base_d = ((pid_bt * 3 + 2) * H_V + pid_h) * DK
+
+        r_e = tl.load(RAW_ptr + base_e + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+        r_w = tl.load(RAW_ptr + base_w + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+        r_d = tl.load(RAW_ptr + base_d + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+        g_b = tl.load(GBASE_ptr + base_hb).to(tl.float32)
+        beta_b = tl.load(BETA_ptr + base_hb).to(tl.float32)
+
+        if HAS_DGVEC:
+            dg_v = tl.load(DGVEC_ptr + base_out + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+        else:
+            dg_v = tl.zeros([BLOCK_K], dtype=tl.float32)
+        if HAS_DBGATE:
+            db_o = tl.load(DBGATE_ptr + base_out + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+        else:
+            db_o = tl.zeros([BLOCK_K], dtype=tl.float32)
+        if HAS_DWGATE:
+            dw_o = tl.load(DWGATE_ptr + base_out + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+        else:
+            dw_o = tl.zeros([BLOCK_K], dtype=tl.float32)
+
+        # Decay branch backward
+        g_le0 = g_b <= 0.0
+        g_clamped = tl.where(g_le0, g_b, 0.0)
+        if USE_ASYM_DECAY:
+            span = tl.where(r_d >= 0.0, CAP_MAX, -CAP_MIN)
+            xd = r_d / span
+            ad = tl.abs(xd)
+            ed = tl.exp(-2.0 * ad)
+            ad2 = ad * ad
+            td_abs = tl.where(
+                ad < 1e-2, ad * (1.0 - ad2 * (1.0 / 3.0 - ad2 * (2.0 / 15.0))), (1.0 - ed) / (1.0 + ed)
+            )
+            t_d = tl.where(xd >= 0.0, td_abs, -td_abs)
+            d_decay = span * t_d
+            dd_dr = 1.0 - t_d * t_d
+        else:
+            ad = tl.abs(r_d)
+            ed = tl.exp(-2.0 * ad)
+            ad2 = ad * ad
+            td_abs = tl.where(
+                ad < 1e-2, ad * (1.0 - ad2 * (1.0 / 3.0 - ad2 * (2.0 / 15.0))), (1.0 - ed) / (1.0 + ed)
+            )
+            t_d = tl.where(r_d >= 0.0, td_abs, -td_abs)
+            d_decay = CAP_MAX * t_d
+            dd_dr = CAP_MAX * (1.0 - t_d * t_d)
+        e_dec = tl.exp(d_decay)
+        g_vec = g_clamped * e_dec
+        dr_d = (dg_v * g_vec) * dd_dr
+        if NEED_DGBASE:
+            dg_sum = tl.sum(tl.where(mask_k, dg_v * e_dec, 0.0), axis=0)
+            dg_b = tl.where(g_le0, dg_sum, 0.0)
+            tl.store(DGBASE_ptr + base_hb, dg_b.to(DGBASE_ptr.dtype.element_ty))
+
+        # Erase & write branches backward
+        beta_in = (beta_b >= 0.0) & (beta_b <= 1.0)
+        beta_f = tl.minimum(tl.maximum(beta_b, 0.0), 1.0)
+        two_b_m1 = 2.0 * beta_f - 1.0
+        two_b_1mb = 2.0 * beta_f * (1.0 - beta_f)
+
+        if HAS_B_SCALE:
+            b_sc = tl.load(BSCALE_ptr + pid_h).to(tl.float32)
+            db_sh = db_o * b_sc
+        else:
+            db_sh = db_o
+
+        # Erase
+        ae = tl.abs(r_e)
+        ee = tl.exp(-2.0 * ae)
+        ae2 = ae * ae
+        te_abs = tl.where(ae < 1e-2, ae * (1.0 - ae2 * (1.0 / 3.0 - ae2 * (2.0 / 15.0))), (1.0 - ee) / (1.0 + ee))
+        u_e = tl.where(r_e >= 0.0, te_abs, -te_abs)
+        he = 0.5 * CAP_G * u_e
+        ahe = tl.abs(he)
+        ehe = tl.exp(-2.0 * ahe)
+        ahe2 = ahe * ahe
+        se_abs = tl.where(
+            ahe < 1e-2, ahe * (1.0 - ahe2 * (1.0 / 3.0 - ahe2 * (2.0 / 15.0))), (1.0 - ehe) / (1.0 + ehe)
+        )
+        s_e = tl.where(he >= 0.0, se_abs, -se_abs)
+        denom_e_raw = 1.0 + two_b_m1 * s_e
+        denom_e_ok = denom_e_raw >= 1e-12
+        denom_e = tl.where(denom_e_ok, denom_e_raw, 1e-12)
+        y_e_raw = beta_f + (two_b_1mb * s_e) / denom_e
+        y_e_ok = (y_e_raw >= 0.0) & (y_e_raw <= 1.0)
+        b_shift = tl.minimum(tl.maximum(y_e_raw, 0.0), 1.0)
+        dye_raw = tl.where(y_e_ok, db_sh, 0.0)
+        inv_de = 1.0 / denom_e
+        inv_de2 = inv_de * inv_de
+        dye_ds = tl.where(denom_e_ok, two_b_1mb * inv_de2, two_b_1mb * inv_de)
+        dye_db = tl.where(denom_e_ok, (1.0 - s_e * s_e) * inv_de2, 1.0 - (2.0 * two_b_m1 * s_e) * inv_de)
+        dr_e = dye_raw * dye_ds * (0.5 * (1.0 - s_e * s_e)) * (CAP_G * (1.0 - u_e * u_e))
+        dbeta_e = dye_raw * dye_db
+
+        # Write
+        aw = tl.abs(r_w)
+        ew = tl.exp(-2.0 * aw)
+        aw2 = aw * aw
+        tw_abs = tl.where(aw < 1e-2, aw * (1.0 - aw2 * (1.0 / 3.0 - aw2 * (2.0 / 15.0))), (1.0 - ew) / (1.0 + ew))
+        u_w = tl.where(r_w >= 0.0, tw_abs, -tw_abs)
+        hw = 0.5 * CAP_G * u_w
+        ahw = tl.abs(hw)
+        ehw = tl.exp(-2.0 * ahw)
+        ahw2 = ahw * ahw
+        sw_abs = tl.where(
+            ahw < 1e-2, ahw * (1.0 - ahw2 * (1.0 / 3.0 - ahw2 * (2.0 / 15.0))), (1.0 - ehw) / (1.0 + ehw)
+        )
+        s_w = tl.where(hw >= 0.0, sw_abs, -sw_abs)
+        denom_w_raw = 1.0 + two_b_m1 * s_w
+        denom_w_ok = denom_w_raw >= 1e-12
+        denom_w = tl.where(denom_w_ok, denom_w_raw, 1e-12)
+        y_w_raw = beta_f + (two_b_1mb * s_w) / denom_w
+        y_w_ok = (y_w_raw >= 0.0) & (y_w_raw <= 1.0)
+        dyw_raw = tl.where(y_w_ok, dw_o, 0.0)
+        inv_dw = 1.0 / denom_w
+        inv_dw2 = inv_dw * inv_dw
+        dyw_ds = tl.where(denom_w_ok, two_b_1mb * inv_dw2, two_b_1mb * inv_dw)
+        dyw_db = tl.where(denom_w_ok, (1.0 - s_w * s_w) * inv_dw2, 1.0 - (2.0 * two_b_m1 * s_w) * inv_dw)
+        dr_w = dyw_raw * dyw_ds * (0.5 * (1.0 - s_w * s_w)) * (CAP_G * (1.0 - u_w * u_w))
+        dbeta_w = dyw_raw * dyw_db
+
+        if NEED_DRAW:
+            tl.store(DRAW_ptr + base_e + offs_k, dr_e.to(DRAW_ptr.dtype.element_ty), mask=mask_k)
+            tl.store(DRAW_ptr + base_w + offs_k, dr_w.to(DRAW_ptr.dtype.element_ty), mask=mask_k)
+            tl.store(DRAW_ptr + base_d + offs_k, dr_d.to(DRAW_ptr.dtype.element_ty), mask=mask_k)
+        if NEED_DBETA:
+            dbeta_sum = tl.sum(tl.where(mask_k, dbeta_e + dbeta_w, 0.0), axis=0)
+            dbeta_val = tl.where(beta_in, dbeta_sum, 0.0)
+            tl.store(DBETA_ptr + base_hb, dbeta_val.to(DBETA_ptr.dtype.element_ty))
+        if NEED_DBSCALE:
+            dbsc_tok = tl.sum(tl.where(mask_k, db_o * b_shift, 0.0), axis=0)
+            tl.store(DBSCALE_BUF_ptr + base_hb, dbsc_tok)
+
+
+def _can_use_triton_gate_epilogue(
+    d_raw_3x: torch.Tensor,
+    g_base: torch.Tensor,
+    beta_base: torch.Tensor,
+    b_scale: torch.Tensor | None,
+    out_dtype: torch.dtype,
+) -> bool:
+    if not _HAS_TRITON or _is_compiling() or not d_raw_3x.is_cuda:
+        return False
+    ok_dts = (torch.bfloat16, torch.float16, torch.float32)
+    if out_dtype not in ok_dts:
+        return False
+    if d_raw_3x.ndim != 5 or d_raw_3x.shape[2] != 3:
+        return False
+    bsz, seq_len, _, hv, dk = d_raw_3x.shape
+    if bsz <= 0 or seq_len <= 0 or hv <= 0 or dk <= 0 or dk > 1024:
+        return False
+    dev = d_raw_3x.device
+    for t in (d_raw_3x, g_base, beta_base):
+        if not t.is_cuda or t.device != dev or t.dtype not in ok_dts:
+            return False
+    if g_base.shape != (bsz, seq_len, hv) or beta_base.shape != (bsz, seq_len, hv):
+        return False
+    if b_scale is not None:
+        if not b_scale.is_cuda or b_scale.device != dev or b_scale.dtype not in ok_dts:
+            return False
+        if b_scale.ndim != 1 or int(b_scale.shape[0]) != hv:
+            return False
+    return True
+
+
+def _launch_gdn2_gate_epilogue_fwd(
+    d_raw_3x: torch.Tensor,
+    g_base: torch.Tensor,
+    beta_base: torch.Tensor,
+    b_scale: torch.Tensor | None,
+    *,
+    cap_g: float,
+    cap_min: float,
+    cap_max: float,
+    use_asym_decay: bool,
+    out_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    bsz, seq_len, _, hv, dk = d_raw_3x.shape
+    dev = d_raw_3x.device
+    g_vec = torch.empty((bsz, seq_len, hv, dk), device=dev, dtype=torch.float32)
+    b_gate = torch.empty((bsz, seq_len, hv, dk), device=dev, dtype=out_dtype)
+    w_gate = torch.empty((bsz, seq_len, hv, dk), device=dev, dtype=out_dtype)
+    has_b_scale = b_scale is not None
+    b_sc_arg = b_scale.to(torch.float32).contiguous() if has_b_scale else d_raw_3x.new_empty(1, dtype=torch.float32)
+    block_k = max(16, triton.next_power_of_2(dk))
+    num_warps = 4 if block_k <= 256 else 8
+    _gdn2_gate_epilogue_fwd_kernel[(bsz * seq_len, hv)](
+        d_raw_3x,
+        g_base,
+        beta_base,
+        b_sc_arg,
+        g_vec,
+        b_gate,
+        w_gate,
+        CAP_G=float(cap_g),
+        CAP_MIN=float(cap_min),
+        CAP_MAX=float(cap_max),
+        H_V=hv,
+        DK=dk,
+        BLOCK_K=block_k,
+        USE_ASYM_DECAY=bool(use_asym_decay),
+        HAS_B_SCALE=has_b_scale,
+        num_warps=num_warps,
+        num_stages=1,
+    )
+    return g_vec, b_gate, w_gate
+
+
+class _GDN2GateEpilogueFn(torch.autograd.Function):
+    """Fused 1-pass GDN-2 gate epilogue (`(d_raw_3x, g_base, beta_base, b_scale) -> (g_vec, b_gate, w_gate)`).
+
+    Uses single-pass Triton forward + exact analytical backward on CUDA when Triton is available,
+    and falls back cleanly to exact PyTorch forward + analytical backward on CPU / `fp64`.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        d_raw_3x: torch.Tensor,
+        g_base: torch.Tensor,
+        beta_base: torch.Tensor,
+        b_scale: torch.Tensor | None,
+        cap_g: float,
+        cap_min: float,
+        cap_max: float,
+        use_asym_decay: bool,
+        out_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
+        use_triton = _can_use_triton_gate_epilogue(d_raw_3x, g_base, beta_base, b_scale, out_dtype)
+        raw_c = d_raw_3x.contiguous()
+        gb_c = g_base.contiguous()
+        bt_c = beta_base.contiguous()
+        bs_c = b_scale.contiguous() if b_scale is not None else None
+        if use_triton:
+            g_vec, b_gate, w_gate = _launch_gdn2_gate_epilogue_fwd(
+                raw_c,
+                gb_c,
+                bt_c,
+                bs_c,
+                cap_g=float(cap_g),
+                cap_min=float(cap_min),
+                cap_max=float(cap_max),
+                use_asym_decay=bool(use_asym_decay),
+                out_dtype=out_dtype,
+            )
+        else:
+            g_vec, b_gate, w_gate = _gdn2_gate_epilogue_pytorch(
+                raw_c,
+                gb_c,
+                bt_c,
+                b_scale=bs_c,
+                cap_g=float(cap_g),
+                cap_min=float(cap_min),
+                cap_max=float(cap_max),
+                use_asym_decay=bool(use_asym_decay),
+                out_dtype=out_dtype,
+            )
+        ctx.save_for_backward(raw_c, gb_c, bt_c, bs_c)
+        ctx.cap_g = float(cap_g)
+        ctx.cap_min = float(cap_min)
+        ctx.cap_max = float(cap_max)
+        ctx.use_asym_decay = bool(use_asym_decay)
+        ctx.used_triton = bool(use_triton)
+        return g_vec, b_gate, w_gate
+
+    @staticmethod
+    def backward(
+        ctx: Any,
+        dg_vec: torch.Tensor | None,
+        db_gate: torch.Tensor | None,
+        dw_gate: torch.Tensor | None,
+    ) -> tuple[Any, ...]:
+        need_draw, need_dg, need_dbeta, need_dbscale = ctx.needs_input_grad[:4]
+        if not any((need_draw, need_dg, need_dbeta, need_dbscale)):
+            return (None,) * 9
+
+        raw_c, gb_c, bt_c, bs_c = ctx.saved_tensors
+        has_b_scale = bs_c is not None
+        need_dbscale = bool(need_dbscale and has_b_scale)
+
+        if not ctx.used_triton:
+            dr_3x, dg_b, dbeta_b, db_sc = _gdn2_gate_epilogue_bwd_math(
+                raw_c,
+                gb_c,
+                bt_c,
+                bs_c,
+                dg_vec,
+                db_gate,
+                dw_gate,
+                cap_g=ctx.cap_g,
+                cap_min=ctx.cap_min,
+                cap_max=ctx.cap_max,
+                use_asym_decay=ctx.use_asym_decay,
+            )
+            return (
+                dr_3x if need_draw else None,
+                dg_b if need_dg else None,
+                dbeta_b if need_dbeta else None,
+                db_sc if need_dbscale else None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+
+        bsz, seq_len, _, hv, dk = raw_c.shape
+        dummy = raw_c.new_empty(1, dtype=torch.float32)
+        b_sc_arg = bs_c.to(torch.float32).contiguous() if has_b_scale else dummy
+        dgv_c = dg_vec.contiguous() if dg_vec is not None else dummy
+        dbg_c = db_gate.contiguous() if db_gate is not None else dummy
+        dwg_c = dw_gate.contiguous() if dw_gate is not None else dummy
+
+        dr_out = torch.empty_like(raw_c) if need_draw else dummy
+        dg_out = torch.empty_like(gb_c) if need_dg else dummy
+        dbeta_out = torch.empty_like(bt_c) if need_dbeta else dummy
+        dbsc_buf = (
+            torch.empty((bsz, seq_len, hv), device=raw_c.device, dtype=torch.float32)
+            if need_dbscale
+            else dummy
+        )
+        block_k = max(16, triton.next_power_of_2(dk))
+        num_warps = 4 if block_k <= 256 else 8
+        _gdn2_gate_epilogue_bwd_kernel[(bsz * seq_len, hv)](
+            raw_c,
+            gb_c,
+            bt_c,
+            b_sc_arg,
+            dgv_c,
+            dbg_c,
+            dwg_c,
+            dr_out,
+            dg_out,
+            dbeta_out,
+            dbsc_buf,
+            CAP_G=float(ctx.cap_g),
+            CAP_MIN=float(ctx.cap_min),
+            CAP_MAX=float(ctx.cap_max),
+            H_V=hv,
+            DK=dk,
+            BLOCK_K=block_k,
+            USE_ASYM_DECAY=ctx.use_asym_decay,
+            HAS_B_SCALE=has_b_scale,
+            HAS_DGVEC=dg_vec is not None,
+            HAS_DBGATE=db_gate is not None,
+            HAS_DWGATE=dw_gate is not None,
+            NEED_DRAW=need_draw,
+            NEED_DGBASE=need_dg,
+            NEED_DBETA=need_dbeta,
+            NEED_DBSCALE=need_dbscale,
+            num_warps=num_warps,
+            num_stages=1,
+        )
+        dbsc_res = dbsc_buf.sum(dim=(0, 1)).to(bs_c.dtype).reshape(bs_c.shape) if need_dbscale else None
+        return (
+            dr_out if need_draw else None,
+            dg_out if need_dg else None,
+            dbeta_out if need_dbeta else None,
+            dbsc_res,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def gdn2_gate_epilogue(
+    d_raw_3x: torch.Tensor,
+    g_base: torch.Tensor,
+    beta_base: torch.Tensor,
+    *,
+    b_scale: torch.Tensor | None = None,
+    cap_g: float = 8.0,
+    cap_min: float = -1.0,
+    cap_max: float = 1.0,
+    use_asym_decay: bool = False,
+    out_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused 1-pass GDN-2 gate epilogue (`Triton` on CUDA, exact PyTorch fallback on CPU / `fp64`)."""
+    dst_dt = d_raw_3x.dtype if out_dtype is None else out_dtype
+    if _can_use_triton_gate_epilogue(d_raw_3x, g_base, beta_base, b_scale, dst_dt):
+        if not torch.is_grad_enabled():
+            return _launch_gdn2_gate_epilogue_fwd(
+                d_raw_3x.contiguous(),
+                g_base.contiguous(),
+                beta_base.contiguous(),
+                b_scale.contiguous() if b_scale is not None else None,
+                cap_g=float(cap_g),
+                cap_min=float(cap_min),
+                cap_max=float(cap_max),
+                use_asym_decay=bool(use_asym_decay),
+                out_dtype=dst_dt,
+            )
+        return _GDN2GateEpilogueFn.apply(
+            d_raw_3x,
+            g_base,
+            beta_base,
+            b_scale,
+            float(cap_g),
+            float(cap_min),
+            float(cap_max),
+            bool(use_asym_decay),
+            dst_dt,
+        )
+    return _gdn2_gate_epilogue_pytorch(
+        d_raw_3x,
+        g_base,
+        beta_base,
+        b_scale=b_scale,
+        cap_g=float(cap_g),
+        cap_min=float(cap_min),
+        cap_max=float(cap_max),
+        use_asym_decay=bool(use_asym_decay),
+        out_dtype=dst_dt,
+    )
+
+
 # ============================================================================ FLA backend resolution & dispatch
 
 _FLA_DPLR_CACHE: tuple[bool, Any, Any] | None = None
 _FLA_GDN2_CACHE: tuple[bool, Any, Any] | None = None
+_FLA_GDN2_GVA_SUPPORT: dict[int, bool] = {}
+
+
+def _fla_gdn2_supports_native_gva(fn: Callable[..., Any], *, is_recurrent: bool) -> bool:
+    """Detect whether a `fla.ops.gdn2` op supports native GVA (`H_q == H_k < H_v`) without `repeat_interleave`."""
+    cached = _FLA_GDN2_GVA_SUPPORT.get(id(fn))
+    if cached is not None:
+        return cached
+    explicit = getattr(fn, "_supports_gva", None)
+    if isinstance(explicit, bool):
+        return explicit
+    mod_name = str(getattr(fn, "__module__", ""))
+    if is_recurrent and mod_name.startswith("fla."):
+        try:
+            src = inspect.getsource(fn)
+        except (OSError, TypeError):
+            return True
+        return ("HV" in src) or ("num_v_heads" in src) or ("gva" in src.lower())
+    return False
 
 
 def _get_fla_dplr_ops() -> tuple[Callable[..., Any], Callable[..., Any]] | None:
@@ -1136,10 +1879,22 @@ def _run_fla_gdn2(
     k = key
     if q.shape[2] != hv:
         require(hv % q.shape[2] == 0, "num_v_heads must be divisible by num_q_heads", q=q, v=value)
-        q = q.repeat_interleave(hv // q.shape[2], dim=2)
     if k.shape[2] != hv:
         require(hv % k.shape[2] == 0, "num_v_heads must be divisible by num_k_heads", k=k, v=value)
-        k = k.repeat_interleave(hv // k.shape[2], dim=2)
+
+    use_rec = seq_len == 1 and not torch.is_grad_enabled()
+    target_fn = fla_rec if use_rec else fla_chunk
+    needs_expand = (q.shape[2] != hv) or (k.shape[2] != hv)
+    try_native_gva = (
+        needs_expand
+        and q.shape[2] == k.shape[2]
+        and _fla_gdn2_supports_native_gva(target_fn, is_recurrent=use_rec)
+    )
+    if needs_expand and not try_native_gva:
+        if q.shape[2] != hv:
+            q = q.repeat_interleave(hv // q.shape[2], dim=2)
+        if k.shape[2] != hv:
+            k = k.repeat_interleave(hv // k.shape[2], dim=2)
 
     state_dt = torch.float64 if init_dtype == torch.float64 else torch.float32
     q_c = q.to(init_dtype).contiguous()
@@ -1150,21 +1905,39 @@ def _run_fla_gdn2(
     w_c = w_gate.to(init_dtype).contiguous()
     init_st = initial_state.to(state_dt).contiguous() if initial_state is not None else None
 
-    if seq_len == 1 and not torch.is_grad_enabled():
-        out, final_state = fla_rec(
-            q=q_c,
-            k=k_c,
-            v=v_c,
-            g=g_c,
-            b=b_c,
-            w=w_c,
-            scale=sc,
-            initial_state=init_st,
-            output_final_state=output_final_state,
-            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-        )
+    if try_native_gva:
+        try:
+            out, final_state = target_fn(
+                q=q_c,
+                k=k_c,
+                v=v_c,
+                g=g_c,
+                b=b_c,
+                w=w_c,
+                scale=sc,
+                initial_state=init_st,
+                output_final_state=output_final_state,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            )
+            _FLA_GDN2_GVA_SUPPORT[id(target_fn)] = True
+        except (AssertionError, ValueError, RuntimeError, TypeError):
+            _FLA_GDN2_GVA_SUPPORT[id(target_fn)] = False
+            q_exp = q_c.repeat_interleave(hv // q_c.shape[2], dim=2).contiguous()
+            k_exp = k_c.repeat_interleave(hv // k_c.shape[2], dim=2).contiguous()
+            out, final_state = target_fn(
+                q=q_exp,
+                k=k_exp,
+                v=v_c,
+                g=g_c,
+                b=b_c,
+                w=w_c,
+                scale=sc,
+                initial_state=init_st,
+                output_final_state=output_final_state,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            )
     else:
-        out, final_state = fla_chunk(
+        out, final_state = target_fn(
             q=q_c,
             k=k_c,
             v=v_c,
@@ -1190,6 +1963,7 @@ def _run_fla_segmented(
     *,
     qed_lambda: torch.Tensor | None,
     seg_len: int,
+    checkpoint_segments: bool = True,
     initial_state: torch.Tensor | None,
     output_final_state: bool,
     use_qk_l2norm_in_kernel: bool,
@@ -1271,7 +2045,7 @@ def _run_fla_segmented(
                 )
             return (o_s, nxt_s) if _need_st else o_s
 
-        res = checkpoint(_ckpt_seg, *pos_args, use_reentrant=False)
+        res = checkpoint(_ckpt_seg, *pos_args, use_reentrant=False) if checkpoint_segments else _ckpt_seg(*pos_args)
         if need_state_next:
             o_seg, cur_state = res
         else:
@@ -1679,6 +2453,7 @@ class GDN2Adapter(nn.Module):
         self._last_stats: dict[str, float] = {}
         self._pending_stat_tensors: dict[str, torch.Tensor] = {}
         self._is_zero_cache: tuple[tuple[Any, ...], bool] | None = None
+        self.collect_stats: bool = True
 
     @property
     def last_stats(self) -> dict[str, float]:
@@ -1747,14 +2522,40 @@ class GDN2Adapter(nn.Module):
         """Map `(x_in [B,T,H_model], g_base [B,T,H_v], beta_base [B,T,H_v])` -> `(g_vec, b_gate, w_gate)`."""
         bsz, seq_len, _ = x_in.shape
         hv, dk, dv = self.num_v_heads, self.head_k_dim, self.head_v_dim
-        xf = upcast(x_in)
-        h = F.silu(F.linear(xf, upcast(self.down.weight)))
-        cap_g = float(self.cfg.gate_logit_cap)
+        state_dt = torch.float64 if x_in.dtype == torch.float64 else torch.float32
+        w_dt = x_in.dtype if (x_in.is_cuda and x_in.dtype in (torch.bfloat16, torch.float16)) else state_dt
 
-        d_erase = (cap_g * torch.tanh(F.linear(h, upcast(self.erase_up.weight)))).view(bsz, seq_len, hv, dk)
-        d_write = (cap_g * torch.tanh(F.linear(h, upcast(self.write_up.weight)))).view(bsz, seq_len, hv, dv)
-        d_raw = F.linear(h, upcast(self.decay_up.weight)).view(bsz, seq_len, hv, dk)
-        if self.cfg.decay_log_min is not None or self.cfg.decay_log_max is not None:
+        x_w = x_in if x_in.dtype == w_dt else x_in.to(w_dt)
+        w_down = self.down.weight if self.down.weight.dtype == w_dt else self.down.weight.to(w_dt)
+        b_down = (
+            None
+            if self.down.bias is None
+            else (self.down.bias if self.down.bias.dtype == w_dt else self.down.bias.to(w_dt))
+        )
+        z = F.silu(F.linear(x_w, w_down, b_down))
+
+        w_e = self.erase_up.weight if self.erase_up.weight.dtype == w_dt else self.erase_up.weight.to(w_dt)
+        w_w = self.write_up.weight if self.write_up.weight.dtype == w_dt else self.write_up.weight.to(w_dt)
+        w_d = self.decay_up.weight if self.decay_up.weight.dtype == w_dt else self.decay_up.weight.to(w_dt)
+        w_cat = torch.cat((w_e, w_w, w_d), dim=0)
+
+        biases = (self.erase_up.bias, self.write_up.bias, self.decay_up.bias)
+        if any(b is not None for b in biases):
+            b_cat: torch.Tensor | None = torch.cat(
+                [
+                    (b.to(w_dt) if b is not None else torch.zeros(w.shape[0], device=w.device, dtype=w_dt))
+                    for b, w in zip(biases, (w_e, w_w, w_d))
+                ],
+                dim=0,
+            )
+        else:
+            b_cat = None
+
+        raw_cat = F.linear(z, w_cat, b_cat)
+
+        cap_g = float(self.cfg.gate_logit_cap)
+        use_asym_decay = (self.cfg.decay_log_min is not None) or (self.cfg.decay_log_max is not None)
+        if use_asym_decay:
             cap_min = (
                 float(self.cfg.decay_log_min)
                 if self.cfg.decay_log_min is not None
@@ -1765,27 +2566,72 @@ class GDN2Adapter(nn.Module):
                 if self.cfg.decay_log_max is not None
                 else float(self.cfg.decay_log_cap)
             )
-            d_decay = asymmetric_tanh_bound(d_raw, cap_min, cap_max)
         else:
-            d_decay = float(self.cfg.decay_log_cap) * torch.tanh(d_raw)
+            cap_min = -float(self.cfg.decay_log_cap)
+            cap_max = float(self.cfg.decay_log_cap)
 
-        beta_f = upcast(beta_base).clamp(0.0, 1.0).unsqueeze(-1)
-        b_gate = logistic_shift(beta_f, d_erase)
         b_scale = self.neg_eigval_scale()
-        if b_scale is not None:
-            b_gate = b_gate * b_scale.to(dtype=b_gate.dtype, device=b_gate.device).view(1, 1, hv, 1)
-        w_gate = logistic_shift(beta_f, d_write)
-        g_vec = upcast(g_base).clamp(max=0.0).unsqueeze(-1) * d_decay.exp()
+        if b_scale is not None and b_scale.device != x_in.device:
+            b_scale = b_scale.to(device=x_in.device)
 
-        # Defer host syncs until `stats()` is read; skip extra stat kernels on no-grad T=1 decode.
-        if not _in_backward() and (seq_len > 1 or torch.is_grad_enabled()):
+        if dk == dv:
+            d_raw_3x = raw_cat.view(bsz, seq_len, 3, hv, dk)
+            g_vec, b_gate, w_gate = gdn2_gate_epilogue(
+                d_raw_3x,
+                g_base,
+                beta_base,
+                b_scale=b_scale,
+                cap_g=cap_g,
+                cap_min=cap_min,
+                cap_max=cap_max,
+                use_asym_decay=use_asym_decay,
+                out_dtype=w_dt,
+            )
+            r_d_stats = d_raw_3x[:, :, 2]
+        else:
+            e_raw, w_raw, d_raw = raw_cat.split((hv * dk, hv * dv, hv * dk), dim=-1)
+            e_raw = e_raw.view(bsz, seq_len, hv, dk)
+            w_raw = w_raw.view(bsz, seq_len, hv, dv)
+            d_raw = d_raw.view(bsz, seq_len, hv, dk)
+            g_vec, b_gate, w_gate = _gdn2_gate_epilogue_split_pytorch(
+                e_raw,
+                w_raw,
+                d_raw,
+                g_base,
+                beta_base,
+                b_scale=b_scale,
+                cap_g=cap_g,
+                cap_min=cap_min,
+                cap_max=cap_max,
+                use_asym_decay=use_asym_decay,
+                out_dtype=w_dt,
+            )
+            r_d_stats = d_raw
+
+        # Defer host syncs until `stats()` is read; skip all stat kernels in no_grad / eval / frozen-adapter paths.
+        if (
+            self.collect_stats
+            and not _in_backward()
+            and torch.is_grad_enabled()
+            and self.training
+            and any(p.requires_grad for p in self.parameters())
+        ):
             with torch.no_grad():
+                stride = 1 if seq_len <= 256 else max(1, seq_len // 256)
+                bg_s = b_gate.detach()[:, ::stride] if stride > 1 else b_gate.detach()
+                wg_s = w_gate.detach()[:, ::stride] if stride > 1 else w_gate.detach()
+                gv_s = g_vec.detach()[:, ::stride] if stride > 1 else g_vec.detach()
                 if dk == dv:
-                    ew_diff = (b_gate.detach() - w_gate.detach()).abs().mean()
+                    ew_diff = (bg_s.to(state_dt) - wg_s.to(state_dt)).abs().mean()
                 else:
-                    ew_diff = (b_gate.detach().mean(-1) - w_gate.detach().mean(-1)).abs().mean()
-                d_std = g_vec.detach().exp().std(dim=-1, unbiased=False).mean()
-                h_mult_max = (-d_decay.detach().min()).exp()
+                    ew_diff = (bg_s.to(state_dt).mean(-1) - wg_s.to(state_dt).mean(-1)).abs().mean()
+                d_std = gv_s.exp().std(dim=-1, unbiased=False).mean()
+                r_d_min = upcast(r_d_stats.detach().min())
+                if use_asym_decay:
+                    d_dec_min = asymmetric_tanh_bound(r_d_min, cap_min, cap_max)
+                else:
+                    d_dec_min = cap_max * torch.tanh(r_d_min)
+                h_mult_max = (-d_dec_min).exp()
                 self._pending_stat_tensors = {
                     "erase_write_l1": ew_diff,
                     "decay_spread": d_std,
@@ -1947,6 +2793,7 @@ def _run_adapter_fla_segmented(
     beta_base: torch.Tensor,
     *,
     seg_len: int,
+    checkpoint_segments: bool | None = None,
     initial_state: torch.Tensor | None,
     output_final_state: bool,
     use_qk_l2norm_in_kernel: bool,
@@ -1962,8 +2809,15 @@ def _run_adapter_fla_segmented(
     seq_len = int(query.shape[1])
     cur_state: torch.Tensor | None = initial_state
     seg_outs: list[torch.Tensor] = []
+    use_ckpt = bool(adapter.cfg.checkpoint_segments if checkpoint_segments is None else checkpoint_segments)
 
-    record_stats = not _in_backward()
+    record_stats = (
+        adapter.collect_stats
+        and not _in_backward()
+        and torch.is_grad_enabled()
+        and adapter.training
+        and any(p.requires_grad for p in adapter.parameters())
+    )
     ew_acc: torch.Tensor | None = None
     ds_acc: torch.Tensor | None = None
     hm_acc: torch.Tensor | None = None
@@ -2024,7 +2878,7 @@ def _run_adapter_fla_segmented(
 
         if record_stats:
             adapter._pending_stat_tensors = {}
-        res = checkpoint(_ckpt_seg, *pos_args, use_reentrant=False)
+        res = checkpoint(_ckpt_seg, *pos_args, use_reentrant=False) if use_ckpt else _ckpt_seg(*pos_args)
         if need_state_next:
             o_seg, cur_state = res
         else:
@@ -2381,8 +3235,10 @@ __all__ = [
     "GDN2Adapter",
     "GDN2Config",
     "GDN2Manager",
+    "_GDN2GateEpilogueFn",
     "asymmetric_tanh_bound",
     "chunk_gdn2",
+    "gdn2_gate_epilogue",
     "install_gdn2",
     "l2norm",
     "logistic_shift",

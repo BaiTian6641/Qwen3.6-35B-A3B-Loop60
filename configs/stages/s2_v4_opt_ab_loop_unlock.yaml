@@ -52,12 +52,16 @@ loop:
   mor: false
   write_mask: true
   checkpoint: true
+  checkpoint_every: 2
+  checkpoint_coda: false
   train_pass_probs: [0.0, 1.0]
 
 gdn2:
   enabled: true
   rank: 64
   chunk_size: 64
+  checkpoint_segments: false
+  fla_segment_len: 0
   decay_log_min: -3.0
   decay_log_max: 0.5
   qed_enabled: false
@@ -95,8 +99,9 @@ experts:
 train:
   init_from: runs/s3_opt_a_block_attn_calib
   steps: 500
-  micro_batch: 1
-  grad_accum: 8
+  micro_batch: 2
+  grad_accum: 4
+  prefetch_batches: 16
   log_every: 5
   ckpt_every: 25
   eval_every: 50

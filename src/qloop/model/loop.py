@@ -61,6 +61,13 @@ def _in_backward() -> bool:
     return fn is not None and fn() != -1
 
 
+def _is_cuda_graph_capturing() -> bool:
+    try:
+        return bool(torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+    except Exception:
+        return False
+
+
 _LOGIT_ROUTER_CLASS_NAMES: frozenset[str] = frozenset(
     {
         "Qwen3_5MoeTopKRouter",
@@ -541,7 +548,10 @@ class SharedKVView:
                 k_suf, v_suf = stash[lidx]
                 return cache.update(k_suf, v_suf, layer_idx, *args, **kwargs)
             return stash[lidx]
-        if type(cache).__name__ in ("QuantizedHybridCache", "_QuantizedKV"):
+        if getattr(cache, "is_static_hybrid_cache", False) or type(cache).__name__ in (
+            "QuantizedHybridCache",
+            "_QuantizedKV",
+        ):
             return cache.update(key_states[..., :0, :], value_states[..., :0, :], layer_idx, *args, **kwargs)
         inner_cache = getattr(cache, "cache", None)
         if inner_cache is None:
@@ -837,7 +847,7 @@ class VirtualLayer(nn.Module):
                 pkv_layers = getattr(pkv, "layers", None)
                 if isinstance(pkv_layers, (list, tuple, nn.ModuleList)) and 0 <= s.vidx < len(pkv_layers):
                     v_lyr = pkv_layers[s.vidx]
-                    if hasattr(v_lyr, "supports_early_init") and getattr(v_lyr, "keys", None) is None:
+                    if getattr(v_lyr, "supports_early_init", False) and getattr(v_lyr, "keys", None) is None:
                         v_lyr.supports_early_init = False
                 kwargs = dict(kwargs)
                 kwargs[pkv_key] = SharedKVView(pkv, stash=ctx.pkv_stash, record=False)
@@ -1116,8 +1126,6 @@ class LoopController:
             if cur is None or cur[1] < 2:
                 return None
             p_idx = cur[1] - 2
-            if not torch.is_grad_enabled() and pa_mod.is_zero(phys, key, p_idx):
-                return None
             delta = pa_mod.delta(inp[0], phys, key, p_idx)
             return out + delta.to(out.dtype).view_as(out)
 
@@ -1148,7 +1156,10 @@ class LoopController:
             if full is None:
                 raise RuntimeError(f"per_pass_router: layer {phys} router output lacks [..., {e}] float tensor")
             if phys not in self._is_probs_cache:
-                self._is_probs_cache[phys] = isinstance(out, (tuple, list)) and _looks_like_probs(full)
+                if _is_cuda_graph_capturing():
+                    self._is_probs_cache[phys] = False
+                else:
+                    self._is_probs_cache[phys] = isinstance(out, (tuple, list)) and _looks_like_probs(full)
             is_probs = self._is_probs_cache[phys]
             idx = next((o for o in tensors if not o.is_floating_point() and o.shape[-1] == k), None)
             sc = next((o for o in tensors if o.is_floating_point() and o.shape[-1] == k and o is not full), None)
@@ -1159,29 +1170,29 @@ class LoopController:
             if cur is None or cur[1] < 1:
                 return None
             ctx, r = cur
+            capturing = _is_cuda_graph_capturing()
+            need_routing = bool(self.spec.collect_routing or div_w > 0)
             x_in = inp[0]
             flat_x = x_in.reshape(-1, x_in.shape[-1])
             full, sc, idx, is_probs = _extract_full_and_topk(out)
             if r == 1:
-                probs_1 = upcast(full.reshape(-1, e)) if is_probs else F.softmax(upcast(full.reshape(-1, e)), dim=-1)
-                top_1 = idx.detach().reshape(-1, k).long() if (idx is not None and k != e) else (
-                    probs_1.detach().topk(k, dim=-1).indices
-                )
-                if not _in_backward():
-                    ctx.routing[(phys, 1)] = top_1
-                    if div_w > 0:
-                        ctx.router_probs[(phys, 1)] = probs_1.detach()
+                need_p1_top = need_routing or (self.active_passes > 1)
+                if not capturing or need_p1_top:
+                    probs_1 = (
+                        upcast(full.reshape(-1, e)) if is_probs else F.softmax(upcast(full.reshape(-1, e)), dim=-1)
+                    )
+                    top_1 = idx.detach().reshape(-1, k).long() if (idx is not None and k != e) else (
+                        probs_1.detach().topk(k, dim=-1).indices
+                    )
+                    if not _in_backward():
+                        ctx.routing[(phys, 1)] = top_1
+                        if div_w > 0:
+                            ctx.router_probs[(phys, 1)] = probs_1.detach()
                 return None
 
             # Pass r >= 2: compute pass-specific router logit shift + cross-pass expert repulsion
             p_idx = r - 2
-            if not torch.is_grad_enabled() and pr_mod.is_zero(p_idx, core_idx):
-                probs_r = upcast(full.reshape(-1, e)) if is_probs else F.softmax(upcast(full.reshape(-1, e)), dim=-1)
-                top_r = idx.detach().reshape(-1, k).long() if (idx is not None and k != e) else (
-                    probs_r.detach().topk(k, dim=-1).indices
-                )
-                ctx.routing[(phys, r)] = top_r
-                return None
+            need_pr_top = need_routing or (r < self.active_passes)
 
             prev_mask: torch.Tensor | None = None
             for pr in range(1, r):
@@ -1198,13 +1209,18 @@ class LoopController:
                     base_l = upcast(out.reshape(-1, e)).clamp_min(1e-30).log()
                     probs_r = F.softmax(base_l + delta.to(base_l.dtype), dim=-1)
                     new_out = probs_r.to(out.dtype).view_as(out)
+                    if not _in_backward() and (not capturing or need_pr_top):
+                        ctx.routing[(phys, r)] = probs_r.detach().topk(k, dim=-1).indices
+                        if div_w > 0:
+                            ctx.router_probs[(phys, r)] = probs_r.detach()
                 else:
                     new_out = out + delta.to(out.dtype).view_as(out)
-                    probs_r = F.softmax(upcast(new_out.reshape(-1, e)), dim=-1)
-                if not _in_backward():
-                    ctx.routing[(phys, r)] = probs_r.detach().topk(k, dim=-1).indices
-                    if div_w > 0:
-                        ctx.router_probs[(phys, r)] = probs_r.detach()
+                    if not capturing or need_pr_top or div_w > 0:
+                        probs_r = F.softmax(upcast(new_out.reshape(-1, e)), dim=-1)
+                        if not _in_backward() and (not capturing or need_pr_top):
+                            ctx.routing[(phys, r)] = probs_r.detach().topk(k, dim=-1).indices
+                            if div_w > 0:
+                                ctx.router_probs[(phys, r)] = probs_r.detach()
                 if div_w > 0:
                     for pr in range(1, r):
                         p_prev = ctx.router_probs.get((phys, pr))
@@ -1258,7 +1274,7 @@ class LoopController:
             top_w, top_idx = probs_r.topk(k, dim=-1)
             if norm_topk:
                 top_w = top_w / top_w.sum(-1, keepdim=True)
-            if not _in_backward():
+            if not _in_backward() and (not capturing or need_pr_top):
                 ctx.routing[(phys, r)] = top_idx.detach()
                 if div_w > 0:
                     ctx.router_probs[(phys, r)] = probs_r.detach()
@@ -1291,6 +1307,9 @@ class LoopController:
             cur = self._cur
             if cur is None:
                 return None
+            capturing = _is_cuda_graph_capturing()
+            if capturing and not self.spec.collect_routing and div_w <= 0:
+                return None
             ctx, r = cur
             outs = out if isinstance(out, (tuple, list)) else (out,)
             full = next((o for o in outs if isinstance(o, torch.Tensor) and o.is_floating_point() and
@@ -1298,7 +1317,10 @@ class LoopController:
             if full is not None:
                 e = full.shape[-1]
                 if phys not in self._is_probs_cache:
-                    self._is_probs_cache[phys] = isinstance(out, (tuple, list)) and _looks_like_probs(full)
+                    if capturing:
+                        self._is_probs_cache[phys] = False
+                    else:
+                        self._is_probs_cache[phys] = isinstance(out, (tuple, list)) and _looks_like_probs(full)
                 is_probs = self._is_probs_cache[phys]
                 probs = upcast(full.reshape(-1, e)) if is_probs else F.softmax(upcast(full.reshape(-1, e)), dim=-1)
                 if not _in_backward():
@@ -1360,7 +1382,10 @@ class LoopController:
         kwargs: dict[str, Any] | None = None,
     ) -> None:
         self.ctx = LoopContext()
-        self.ctx.prefix_frozen = self._compute_prefix_frozen(hidden_states, kwargs)
+        if not torch.is_grad_enabled() or _is_cuda_graph_capturing():
+            self.ctx.prefix_frozen = True
+        else:
+            self.ctx.prefix_frozen = self._compute_prefix_frozen(hidden_states, kwargs)
 
     def release_graph(self, *, clear_routing: bool = False) -> None:
         """Release live autograd tensors held in `self.ctx` after backward or when skipping backward."""
@@ -1377,7 +1402,8 @@ class LoopController:
             ctx.keep[r] = keep
             ctx.coef[r] = (keep * (1.0 + soft - soft.detach())).unsqueeze(-1)  # value=keep, grad via soft
         exp_depth = (p * torch.arange(1, p.shape[-1] + 1, device=p.device, dtype=p.dtype)).sum(-1)
-        ctx.stats["mor/mean_depth_hard"] = float(depth.clamp(max=self.active_passes).float().mean())
+        if not _is_cuda_graph_capturing():
+            ctx.stats["mor/mean_depth_hard"] = float(depth.clamp(max=self.active_passes).float().mean())
         if self.spec.mor_target_depth is not None:
             ctx.aux["mor_depth"] = self.spec.mor_aux_weight * (exp_depth.mean() - self.spec.mor_target_depth) ** 2
 

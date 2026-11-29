@@ -18,10 +18,15 @@ Supports both `ToyForCausalLM` and `Qwen3.6-35B-A6B-LoopHSSD` Whole Model Packs 
 """
 from __future__ import annotations
 
+import contextlib
+import inspect
+import logging
 import math
 import os
 import time
-from collections.abc import Sequence
+import types
+from collections import OrderedDict
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -42,6 +47,8 @@ from .hf_custom_modeling import Qwen36LoopHSSDForCausalLM, _DepthContext
 if TYPE_CHECKING:
     from ..export_pack import LoadedModelPack
 
+log = logging.getLogger("qloop")
+
 try:
     from transformers.cache_utils import Cache as _HFCacheBase  # type: ignore[import-not-found]
 except ImportError:
@@ -51,6 +58,11 @@ try:
     from transformers.cache_utils import CacheLayerMixin as _HFCacheLayerBase  # type: ignore[import-not-found]
 except ImportError:
     _HFCacheLayerBase = object  # type: ignore[assignment,misc]
+
+
+def _env_cuda_graphs_enabled() -> bool:
+    raw = os.environ.get("QLOOP_W3_CUDA_GRAPHS", "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
 
 
 # ============================================================================ configs & telemetry
@@ -66,6 +78,8 @@ class InferenceConfig:
     compile_decode: bool = False
     compile_backend: str | None = None        # None -> "inductor" on CUDA, "aot_eager" on CPU/MPS
     compile_mode: str = "default"
+    use_cuda_graphs: bool | None = None       # None -> env QLOOP_W3_CUDA_GRAPHS (default False)
+    static_cache_max_len: int | None = None
     mor_early_exit: bool = False
     mor_confidence_threshold: float = 0.95
     collect_expert_stats: bool = False        # per-token routing stats (False = sync-free decode, sample once at end)
@@ -83,9 +97,15 @@ class InferenceConfig:
             self.kv_cache_quant = "native"
         elif self.fp8_kv_cache is None:
             self.fp8_kv_cache = self.kv_cache_quant == "fp8"
+        if self.use_cuda_graphs is None:
+            self.use_cuda_graphs = _env_cuda_graphs_enabled()
+        else:
+            self.use_cuda_graphs = bool(self.use_cuda_graphs)
 
     def validate(self) -> None:
         require(int(self.prefill_chunk_size) >= 1, "prefill_chunk_size must be >= 1")
+        if self.static_cache_max_len is not None:
+            require(int(self.static_cache_max_len) >= 1, "static_cache_max_len must be >= 1")
         valid_q = {"native", "bf16", "fp16", "fp32", "fp8", "hadamard_int4"}
         require(
             self.kv_cache_quant in valid_q,
@@ -117,6 +137,8 @@ class GenerationMetrics:
     prefill_chunks: int = 1
     kv_cache_quant: str = "native"
     compiled_decode: bool = False
+    cuda_graph_decode: bool = False
+    static_cache_max_len: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -551,12 +573,17 @@ class _QuantizedCacheLayer(_HFCacheLayerBase):  # type: ignore[misc]
         self._cache = cache
         self._layer_idx = int(layer_idx)
         self.layer_type = str(layer_type)
-        self.supports_early_init = self.layer_type == "full_attention"
+        is_static = bool(getattr(cache, "is_static_hybrid_cache", False))
+        self.is_compileable = bool(getattr(cache, "is_compileable", False))
+        self.supports_early_init = False if is_static else (self.layer_type == "full_attention")
         if _HFCacheLayerBase is not object:
             try:
                 super().__init__()
             except (TypeError, ValueError):
                 pass
+        if is_static:
+            self.supports_early_init = False
+            self.is_compileable = True
 
     @property
     def is_croppable(self) -> bool:
@@ -586,12 +613,15 @@ class _QuantizedCacheLayer(_HFCacheLayerBase):  # type: ignore[misc]
             self._cache._v_dtypes[self._layer_idx] = value_states.dtype
 
     def get_max_length(self) -> int:
-        return -1
+        mx = self._cache.get_max_cache_shape(self._layer_idx)
+        return -1 if mx is None else int(mx)
 
     @property
     def keys(self) -> torch.Tensor | None:
         c = self._cache
         idx = self._layer_idx
+        if getattr(c, "is_static_hybrid_cache", False):
+            return c._get_static_kv_layer_tensor(idx, is_key=True)  # type: ignore[attr-defined]
         if c.mode in ("fp8", "hadamard_int4"):
             sl = c._k_slots[idx]
             return None if sl is None else sl.dequantize(c._k_dtypes[idx])
@@ -601,6 +631,11 @@ class _QuantizedCacheLayer(_HFCacheLayerBase):  # type: ignore[misc]
     def keys(self, val: torch.Tensor | None) -> None:
         c = self._cache
         idx = self._layer_idx
+        if getattr(c, "is_static_hybrid_cache", False):
+            if val is None:
+                return
+            c._set_static_kv_layer_tensor(idx, val, is_key=True)  # type: ignore[attr-defined]
+            return
         if val is None:
             c._k_slots[idx] = None
             c.key_cache[idx] = None
@@ -615,6 +650,8 @@ class _QuantizedCacheLayer(_HFCacheLayerBase):  # type: ignore[misc]
     def values(self) -> torch.Tensor | None:
         c = self._cache
         idx = self._layer_idx
+        if getattr(c, "is_static_hybrid_cache", False):
+            return c._get_static_kv_layer_tensor(idx, is_key=False)  # type: ignore[attr-defined]
         if c.mode in ("fp8", "hadamard_int4"):
             sl = c._v_slots[idx]
             return None if sl is None else sl.dequantize(c._v_dtypes[idx])
@@ -624,6 +661,11 @@ class _QuantizedCacheLayer(_HFCacheLayerBase):  # type: ignore[misc]
     def values(self, val: torch.Tensor | None) -> None:
         c = self._cache
         idx = self._layer_idx
+        if getattr(c, "is_static_hybrid_cache", False):
+            if val is None:
+                return
+            c._set_static_kv_layer_tensor(idx, val, is_key=False)  # type: ignore[attr-defined]
+            return
         if val is None:
             c._v_slots[idx] = None
             c.value_cache[idx] = None
@@ -1216,6 +1258,1708 @@ def _measure_any_cache_bytes(cache: Any) -> tuple[int, int]:
     return kv_b, rec_b
 
 
+# ============================================================================ Static Hybrid Cache & CUDA Graph Decode
+
+
+def _index_copy_kv_inplace(dst: torch.Tensor, pos: torch.Tensor, src: torch.Tensor) -> None:
+    """In-place `index_copy_(2, pos, src)` supporting `float8_e4m3fn` via zero-copy `uint8` view."""
+    if dst.dtype == _FP8_DTYPE and _FP8_DTYPE is not torch.int8:
+        dst.view(torch.uint8).index_copy_(2, pos, src.view(torch.uint8))
+    else:
+        dst.index_copy_(2, pos, src)
+
+
+def _index_select_kv(src: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+    """`index_select(2, idx)` supporting `float8_e4m3fn` via zero-copy `uint8` view."""
+    if src.dtype == _FP8_DTYPE and _FP8_DTYPE is not torch.int8:
+        return src.view(torch.uint8).index_select(2, idx).view(src.dtype)
+    return src.index_select(2, idx)
+
+
+def _pytorch_static_kv_write_inplace(
+    k_new: torch.Tensor,
+    v_new: torch.Tensor,
+    k_buf: torch.Tensor,
+    v_buf: torch.Tensor,
+    cache_pos: torch.Tensor,
+    *,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
+) -> None:
+    """Graph-safe pure-PyTorch single-token in-place static KV write (native + FP8)."""
+    pos_1d = cache_pos.reshape(1).to(device=k_buf.device, dtype=torch.long)
+    if k_scale is not None and v_scale is not None:
+        kf = k_new.float()
+        ks = (kf.abs().amax(dim=-1, keepdim=True) / _FP8_MAX).clamp_min(1e-8)
+        kq = (kf / ks).clamp(-_FP8_MAX, _FP8_MAX)
+        kq_t = (
+            kq.to(k_buf.dtype)
+            if hasattr(torch, "float8_e4m3fn") and k_buf.dtype == torch.float8_e4m3fn
+            else kq.round().to(k_buf.dtype)
+        )
+        vf = v_new.float()
+        vs = (vf.abs().amax(dim=-1, keepdim=True) / _FP8_MAX).clamp_min(1e-8)
+        vq = (vf / vs).clamp(-_FP8_MAX, _FP8_MAX)
+        vq_t = (
+            vq.to(v_buf.dtype)
+            if hasattr(torch, "float8_e4m3fn") and v_buf.dtype == torch.float8_e4m3fn
+            else vq.round().to(v_buf.dtype)
+        )
+        _index_copy_kv_inplace(k_buf, pos_1d, kq_t)
+        _index_copy_kv_inplace(v_buf, pos_1d, vq_t)
+        k_scale.index_copy_(2, pos_1d, ks.to(k_scale.dtype))
+        v_scale.index_copy_(2, pos_1d, vs.to(v_scale.dtype))
+    else:
+        _index_copy_kv_inplace(k_buf, pos_1d, k_new.to(k_buf.dtype))
+        _index_copy_kv_inplace(v_buf, pos_1d, v_new.to(v_buf.dtype))
+
+
+def _pytorch_static_kv_decode_attention(
+    query: torch.Tensor,
+    k_buf: torch.Tensor,
+    v_buf: torch.Tensor,
+    valid_len: torch.Tensor,
+    *,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
+    scaling: float | None = None,
+    mem_idx: torch.Tensor | None = None,
+    window: int | None = None,
+    sinks: int = 0,
+) -> torch.Tensor:
+    """Graph-safe pure-PyTorch `T=1` dense static-KV decode attention fallback (`[B, 1, H, D]`)."""
+    del mem_idx, window, sinks
+    h = int(query.shape[1])
+    g = int(k_buf.shape[1])
+    max_len = int(k_buf.shape[2])
+    if k_scale is not None and v_scale is not None:
+        k = _FP8Slot._dequant_pair(k_buf, k_scale, query.dtype)
+        v = _FP8Slot._dequant_pair(v_buf, v_scale, query.dtype)
+    else:
+        k = k_buf if k_buf.dtype == query.dtype else k_buf.to(query.dtype)
+        v = v_buf if v_buf.dtype == query.dtype else v_buf.to(query.dtype)
+    if h != g:
+        k = k.repeat_interleave(h // g, dim=1)
+        v = v.repeat_interleave(h // g, dim=1)
+    vlen = valid_len.reshape(1).to(device=query.device)
+    k_pos = torch.arange(max_len, device=query.device, dtype=vlen.dtype)
+    mask = (k_pos < vlen).view(1, 1, 1, max_len)
+    o = F.scaled_dot_product_attention(query, k, v, attn_mask=mask, scale=scaling)
+    return o.transpose(1, 2)
+
+
+def _resolve_static_kv_write_fn() -> Callable[..., None]:
+    try:
+        from ..model.lsa import static_kv_write_inplace  # type: ignore[attr-defined]
+
+        if callable(static_kv_write_inplace):
+            return static_kv_write_inplace
+    except ImportError:
+        pass
+    return _pytorch_static_kv_write_inplace
+
+
+def _resolve_static_kv_decode_attn_fn() -> Callable[..., torch.Tensor]:
+    try:
+        from ..model.lsa import static_kv_decode_attention  # type: ignore[attr-defined]
+
+        if callable(static_kv_decode_attention):
+            return static_kv_decode_attention
+    except ImportError:
+        pass
+    return _pytorch_static_kv_decode_attention
+
+
+def _resolve_static_lsa_buffer_cls() -> Any | None:
+    try:
+        from ..model.lsa import StaticLSABucketBuffer  # type: ignore[attr-defined]
+
+        return StaticLSABucketBuffer
+    except ImportError:
+        return None
+
+
+def _has_static_kv_decode_attention_kernel() -> bool:
+    try:
+        from ..model.lsa import static_kv_decode_attention  # type: ignore[attr-defined]
+
+        return callable(static_kv_decode_attention)
+    except ImportError:
+        return False
+
+
+def _model_has_lsa_attention(model: nn.Module | None) -> bool:
+    if model is None:
+        return False
+    tm = find_text_model(model)
+    cfg = getattr(tm, "config", None)
+    return getattr(cfg, "_attn_implementation", None) == "lsa"
+
+
+def _model_supports_fused_fp8_static_kv(
+    model: nn.Module | None,
+    *,
+    max_cache_len: int | None = None,
+) -> bool:
+    """Return True iff active `lsa_attention` will handle every full-attn layer on its static-KV fast path."""
+    if not _has_static_kv_decode_attention_kernel() or not _model_has_lsa_attention(model):
+        return False
+    assert model is not None
+    tm = find_text_model(model)
+    has_lsa_buf_cls = _resolve_static_lsa_buffer_cls() is not None
+    for mod in tm.modules():
+        ix = getattr(mod, "lsa_indexer", None)
+        if ix is None:
+            continue
+        ix_cfg = getattr(ix, "cfg", None)
+        mode = getattr(ix_cfg, "mode", None)
+        if mode in ("off", "dense", "distill"):
+            continue
+        if mode == "sparse":
+            per_head = bool(getattr(ix_cfg, "per_head_select", False))
+            if not per_head and has_lsa_buf_cls:
+                continue
+            if max_cache_len is not None:
+                res_win_fn = getattr(ix_cfg, "resolved_window", None)
+                win = int(res_win_fn()) if callable(res_win_fn) else int(getattr(ix_cfg, "window", 0) or 0)
+                if int(max_cache_len) <= win:
+                    continue
+            return False
+        # e.g. `mode == "hybrid"` or unknown modes fall through in `lsa_attention()`
+        return False
+    return True
+
+
+def _discover_sparse_lsa_indexers(model: nn.Module | None) -> list[tuple[int, Any]]:
+    """Return sorted `(virtual_cache_idx, LSAIndexer)` pairs for active sparse D-LSA layers."""
+    if model is None:
+        return []
+    tm = find_text_model(model)
+    layers = getattr(tm, "layers", None)
+    if not isinstance(layers, (list, tuple, nn.ModuleList)):
+        return []
+    found: dict[int, Any] = {}
+    for vidx, lyr in enumerate(layers):
+        slot = getattr(lyr, "slot", None)
+        inner = getattr(lyr, "inner", lyr)
+        cidx = int(slot.cache_idx) if slot is not None else int(vidx)
+        if cidx in found:
+            continue
+        attn = getattr(inner, "self_attn", None)
+        ix = getattr(attn, "lsa_indexer", None) if attn is not None else None
+        if ix is None:
+            continue
+        ix_cfg = getattr(ix, "cfg", None)
+        mode = getattr(ix_cfg, "mode", None)
+        per_head = bool(getattr(ix_cfg, "per_head_select", False))
+        if mode == "sparse" and not per_head:
+            found[cidx] = ix
+    return sorted(found.items())
+
+
+def _copy_tensor_inplace_safe(dst: torch.Tensor, src: torch.Tensor) -> None:
+    if dst is src:
+        return
+    if dst.untyped_storage().data_ptr() == src.untyped_storage().data_ptr():
+        if dst.data_ptr() == src.data_ptr() and dst.stride() == src.stride():
+            return
+        dst.copy_(src.clone())
+        return
+    dst.copy_(src)
+
+
+def _object_state_field_names(obj: Any) -> list[str]:
+    names: list[str] = []
+    seen: set[str] = set()
+    dc_fields = getattr(obj, "__dataclass_fields__", None)
+    if isinstance(dc_fields, dict):
+        for fn in dc_fields:
+            if fn not in seen and hasattr(obj, fn):
+                seen.add(fn)
+                names.append(fn)
+    if hasattr(obj, "__dict__"):
+        for k in vars(obj):
+            if k not in seen:
+                seen.add(k)
+                names.append(k)
+    cls_slots = getattr(type(obj), "__slots__", None)
+    if isinstance(cls_slots, str):
+        cls_slots = (cls_slots,)
+    if isinstance(cls_slots, (tuple, list)):
+        for s in cls_slots:
+            if s not in seen and hasattr(obj, s):
+                seen.add(s)
+                names.append(s)
+    return names
+
+
+def _can_copy_state_inplace(dst: Any, src: Any, _seen: set[tuple[int, int]] | None = None) -> tuple[bool, bool]:
+    """Return `(compatible, has_tensor)` checking whether `src` can be copied in-place into `dst`."""
+    if dst is src:
+        return True, isinstance(dst, torch.Tensor)
+    if dst is None or src is None:
+        return (dst is None and src is None), False
+    if isinstance(dst, torch.Tensor) or isinstance(src, torch.Tensor):
+        if not (isinstance(dst, torch.Tensor) and isinstance(src, torch.Tensor)):
+            return False, False
+        ok = dst.shape == src.shape and dst.dtype == src.dtype and dst.device == src.device
+        return ok, ok
+    if type(dst) is not type(src):
+        return False, False
+    if isinstance(dst, (int, float, bool, str, bytes)):
+        return True, False
+    if _seen is None:
+        _seen = set()
+    pair = (id(dst), id(src))
+    if pair in _seen:
+        return True, False
+    _seen.add(pair)
+    if isinstance(dst, (list, tuple)):
+        if len(dst) != len(src):
+            return False, False
+        any_t = False
+        for a, b in zip(dst, src):
+            ok, ht = _can_copy_state_inplace(a, b, _seen)
+            if not ok:
+                return False, False
+            any_t = any_t or ht
+        return True, any_t
+    if isinstance(dst, dict):
+        if set(dst.keys()) != set(src.keys()):
+            return False, False
+        any_t = False
+        for k in dst:
+            ok, ht = _can_copy_state_inplace(dst[k], src[k], _seen)
+            if not ok:
+                return False, False
+            any_t = any_t or ht
+        return True, any_t
+    if isinstance(dst, nn.Module):
+        return False, False
+    fnames = _object_state_field_names(dst)
+    if not fnames:
+        return False, False
+    any_t = False
+    for fn in fnames:
+        if not hasattr(src, fn):
+            return False, False
+        a = getattr(dst, fn)
+        b = getattr(src, fn)
+        # Allow optional scalar/None cache metadata (e.g. `_cached_mid_ring`, `_uniform_step`, `_all_swa_valid`)
+        if (a is None or isinstance(a, (int, float, bool, str))) and (
+            b is None or isinstance(b, (int, float, bool, str))
+        ):
+            continue
+        ok, ht = _can_copy_state_inplace(a, b, _seen)
+        if not ok:
+            return False, False
+        any_t = any_t or ht
+    return True, any_t
+
+
+def _do_copy_state_inplace(dst: Any, src: Any, _seen: set[tuple[int, int]] | None = None) -> None:
+    if dst is src or dst is None or src is None:
+        return
+    if isinstance(dst, torch.Tensor) and isinstance(src, torch.Tensor):
+        _copy_tensor_inplace_safe(dst, src)
+        return
+    if _seen is None:
+        _seen = set()
+    pair = (id(dst), id(src))
+    if pair in _seen:
+        return
+    _seen.add(pair)
+    if isinstance(dst, (list, tuple)):
+        for a, b in zip(dst, src):
+            _do_copy_state_inplace(a, b, _seen)
+        return
+    if isinstance(dst, dict):
+        for k in dst:
+            _do_copy_state_inplace(dst[k], src[k], _seen)
+        return
+    for fn in _object_state_field_names(dst):
+        a = getattr(dst, fn)
+        b = getattr(src, fn)
+        if (a is None or isinstance(a, (int, float, bool, str))) and (
+            b is None or isinstance(b, (int, float, bool, str))
+        ):
+            if a != b:
+                try:
+                    setattr(dst, fn, b)
+                except (AttributeError, TypeError):
+                    pass
+        else:
+            _do_copy_state_inplace(a, b, _seen)
+
+
+def _copy_state_inplace(dst: Any, src: Any) -> bool:
+    """Copy `src` tensors into `dst` in-place preserving tensor GPU addresses. Returns True if copied."""
+    if dst is src:
+        return True
+    if isinstance(dst, torch.Tensor) and isinstance(src, torch.Tensor):
+        if dst.shape == src.shape and dst.dtype == src.dtype and dst.device == src.device:
+            _copy_tensor_inplace_safe(dst, src)
+            return True
+        return False
+    ok, has_t = _can_copy_state_inplace(dst, src)
+    if not ok or not has_t:
+        return False
+    _do_copy_state_inplace(dst, src)
+    return True
+
+
+def _clone_state_value(
+    val: Any,
+    *,
+    device: torch.device | None = None,
+    zero: bool = False,
+    _memo: dict[int, Any] | None = None,
+) -> Any:
+    """Deep-clone a tensor or custom recurrent state object onto `device` (optionally zero-initialized)."""
+    if val is None or isinstance(val, (int, float, bool, str, bytes)):
+        return val
+    if _memo is None:
+        _memo = {}
+    vid = id(val)
+    if vid in _memo:
+        return _memo[vid]
+    if isinstance(val, torch.Tensor):
+        dev = val.device if device is None else device
+        out = (
+            torch.zeros(val.shape, dtype=val.dtype, device=dev)
+            if zero
+            else val.detach().to(device=dev).clone().contiguous()
+        )
+        _memo[vid] = out
+        return out
+    if isinstance(val, list):
+        out_l: list[Any] = []
+        _memo[vid] = out_l
+        for item in val:
+            out_l.append(_clone_state_value(item, device=device, zero=zero, _memo=_memo))
+        return out_l
+    if isinstance(val, tuple):
+        out_t = tuple(_clone_state_value(item, device=device, zero=zero, _memo=_memo) for item in val)
+        _memo[vid] = out_t
+        return out_t
+    if isinstance(val, dict):
+        out_d: dict[Any, Any] = {}
+        _memo[vid] = out_d
+        for k, v in val.items():
+            out_d[k] = _clone_state_value(v, device=device, zero=zero, _memo=_memo)
+        return out_d
+    if isinstance(val, nn.Module):
+        return val
+    fnames = _object_state_field_names(val)
+    if not fnames:
+        return val
+    cls = type(val)
+    try:
+        dup = cls.__new__(cls)
+    except Exception:
+        return val
+    _memo[vid] = dup
+    for fn in fnames:
+        fv = getattr(val, fn)
+        cloned = _clone_state_value(fv, device=device, zero=zero, _memo=_memo)
+        try:
+            setattr(dup, fn, cloned)
+        except (AttributeError, TypeError):
+            pass
+    return dup
+
+
+def _zero_state_inplace(val: Any, _seen: set[int] | None = None) -> None:
+    """Zero all tensors inside `val` in-place while preserving tensor object identities/addresses."""
+    if val is None or isinstance(val, (int, float, bool, str, bytes, nn.Module)):
+        return
+    if _seen is None:
+        _seen = set()
+    vid = id(val)
+    if vid in _seen:
+        return
+    _seen.add(vid)
+    if isinstance(val, torch.Tensor):
+        val.zero_()
+        return
+    if isinstance(val, (list, tuple)):
+        for item in val:
+            _zero_state_inplace(item, _seen)
+        return
+    if isinstance(val, dict):
+        for v in val.values():
+            _zero_state_inplace(v, _seen)
+        return
+    for fn in _object_state_field_names(val):
+        _zero_state_inplace(getattr(val, fn), _seen)
+
+
+class _InPlaceTensorList(list):
+    """`list` subclass preserving pre-allocated tensor/state GPU addresses on item assignment.
+
+    Critical for CUDA-Graph capture safety: when HF `Qwen3_5GatedDeltaNet` or `ToyGatedDeltaNet`
+    executes `cache.conv_states[i] = new_tensor` or `cache.recurrent_states[i] = new_state`, this
+    copies matching tensors IN-PLACE into the pre-allocated slot buffer instead of rebinding the
+    list entry to a fresh temporary address.
+    """
+
+    def __setitem__(self, idx: Any, value: Any) -> None:
+        if isinstance(idx, slice):
+            super().__setitem__(idx, value)
+            return
+        i = int(idx)
+        n = len(self)
+        if i < 0:
+            i += n
+        if 0 <= i < n:
+            existing = list.__getitem__(self, i)
+            if existing is not None and value is not None and _copy_state_inplace(existing, value):
+                return
+        list.__setitem__(self, i, value)
+
+    def set_raw(self, idx: int, value: Any) -> None:
+        """Bind `self[idx]` directly without in-place copy (used for initial allocation/reset)."""
+        list.__setitem__(self, int(idx), value)
+
+
+def _extract_cache_kv_layer(
+    src_cache: Any,
+    idx: int,
+) -> tuple[str, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.dtype, torch.dtype] | None:
+    """Extract `(kind, k, v, k_scale, v_scale, k_dtype, v_dtype)` from any supported cache object."""
+    if src_cache is None:
+        return None
+    if isinstance(src_cache, StaticQuantizedHybridCache):
+        if 0 <= idx < src_cache.num_layers:
+            if src_cache.mode == "fp8" and src_cache.k_fp8[idx] is not None and src_cache.v_fp8[idx] is not None:
+                return (
+                    "fp8_static",
+                    src_cache.k_fp8[idx],  # type: ignore[return-value]
+                    src_cache.v_fp8[idx],  # type: ignore[return-value]
+                    src_cache.k_scale[idx],
+                    src_cache.v_scale[idx],
+                    src_cache._k_dtypes[idx],
+                    src_cache._v_dtypes[idx],
+                )
+            if src_cache.key_cache[idx] is not None and src_cache.value_cache[idx] is not None:
+                return (
+                    "tensor",
+                    src_cache.key_cache[idx],  # type: ignore[return-value]
+                    src_cache.value_cache[idx],  # type: ignore[return-value]
+                    None,
+                    None,
+                    src_cache._k_dtypes[idx],
+                    src_cache._v_dtypes[idx],
+                )
+        return None
+    if isinstance(src_cache, QuantizedHybridCache):
+        if 0 <= idx < src_cache.num_layers:
+            if src_cache.mode == "fp8":
+                ks = src_cache._k_slots[idx]
+                vs = src_cache._v_slots[idx]
+                if isinstance(ks, _FP8Slot) and isinstance(vs, _FP8Slot) and ks.seq_len > 0:
+                    return (
+                        "fp8_slot",
+                        ks.q_data,
+                        vs.q_data,
+                        ks.scale,
+                        vs.scale,
+                        src_cache._k_dtypes[idx],
+                        src_cache._v_dtypes[idx],
+                    )
+                return None
+            if src_cache.mode == "hadamard_int4":
+                ks = src_cache._k_slots[idx]
+                vs = src_cache._v_slots[idx]
+                if ks is not None and vs is not None and ks.seq_len > 0:
+                    k_dq = ks.dequantize(src_cache._k_dtypes[idx])
+                    v_dq = vs.dequantize(src_cache._v_dtypes[idx])
+                    return ("tensor", k_dq, v_dq, None, None, k_dq.dtype, v_dq.dtype)
+                return None
+            kc = src_cache.key_cache[idx]
+            vc = src_cache.value_cache[idx]
+            if isinstance(kc, torch.Tensor) and isinstance(vc, torch.Tensor) and kc.numel() > 0:
+                return ("tensor", kc, vc, None, None, src_cache._k_dtypes[idx], src_cache._v_dtypes[idx])
+        return None
+    if isinstance(src_cache, (tuple, list)):
+        if 0 <= idx < len(src_cache):
+            pair = src_cache[idx]
+            if (
+                isinstance(pair, (tuple, list))
+                and len(pair) >= 2
+                and isinstance(pair[0], torch.Tensor)
+                and isinstance(pair[1], torch.Tensor)
+                and pair[0].numel() > 0
+            ):
+                return ("tensor", pair[0], pair[1], None, None, pair[0].dtype, pair[1].dtype)
+        return None
+    kc_list = getattr(src_cache, "key_cache", None)
+    vc_list = getattr(src_cache, "value_cache", None)
+    if (
+        isinstance(kc_list, (list, tuple))
+        and isinstance(vc_list, (list, tuple))
+        and 0 <= idx < len(kc_list)
+        and 0 <= idx < len(vc_list)
+        and isinstance(kc_list[idx], torch.Tensor)
+        and isinstance(vc_list[idx], torch.Tensor)
+        and kc_list[idx].numel() > 0
+    ):
+        k_t = kc_list[idx]
+        v_t = vc_list[idx]
+        return ("tensor", k_t, v_t, None, None, k_t.dtype, v_t.dtype)
+    layers = getattr(src_cache, "layers", None)
+    if isinstance(layers, (list, tuple, nn.ModuleList)) and 0 <= idx < len(layers):
+        lyr = layers[idx]
+        k_t = getattr(lyr, "keys", None)
+        v_t = getattr(lyr, "values", None)
+        if isinstance(k_t, torch.Tensor) and isinstance(v_t, torch.Tensor) and k_t.numel() > 0:
+            return ("tensor", k_t, v_t, None, None, k_t.dtype, v_t.dtype)
+    return None
+
+
+def _unwrap_linear_state_container(val: Any) -> Any | None:
+    """Unwrap TF 5.24.1 `dict`-backed (`{0: tensor}` / `{0: None}`) or single-slot list linear-state containers."""
+    if val is None:
+        return None
+    if isinstance(val, Mapping):
+        v0 = val.get(0)
+        if v0 is not None:
+            return v0
+        for v in val.values():
+            if v is not None:
+                return v
+        return None
+    if isinstance(val, (list, tuple, _SingleSlotStateList)):
+        if len(val) > 0 and val[0] is not None:
+            return val[0]
+        return None
+    return val
+
+
+def _extract_cache_linear_state(src_cache: Any, idx: int, attr_plural: str, attr_single: str) -> Any | None:
+    if src_cache is None or isinstance(src_cache, (tuple, list)):
+        return None
+    top = getattr(src_cache, attr_plural, None)
+    if isinstance(top, (list, tuple)) and 0 <= idx < len(top) and top[idx] is not None:
+        unwrapped = _unwrap_linear_state_container(top[idx])
+        if unwrapped is not None:
+            return unwrapped
+    layers = getattr(src_cache, "layers", None)
+    if isinstance(layers, (list, tuple, nn.ModuleList)) and 0 <= idx < len(layers):
+        lyr = layers[idx]
+        for attr in (attr_plural, attr_single):
+            val = getattr(lyr, attr, None)
+            if val is not None:
+                unwrapped = _unwrap_linear_state_container(val)
+                if unwrapped is not None:
+                    return unwrapped
+    return None
+
+
+def _infer_cache_num_layers(src_cache: Any) -> int:
+    if isinstance(src_cache, (tuple, list)):
+        return len(src_cache)
+    nl = getattr(src_cache, "num_layers", None)
+    if isinstance(nl, int) and nl > 0:
+        return nl
+    best = 0
+    for attr in ("layers", "layer_types", "key_cache", "value_cache", "conv_states", "recurrent_states"):
+        seq = getattr(src_cache, attr, None)
+        if isinstance(seq, (list, tuple, nn.ModuleList)):
+            best = max(best, len(seq))
+    if best == 0 and hasattr(src_cache, "__len__"):
+        try:
+            best = len(src_cache)
+        except Exception:
+            pass
+    return best
+
+
+def _quantize_fp8_tensor(x: torch.Tensor, target_dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+    xf = x.float()
+    sc = (xf.abs().amax(dim=-1, keepdim=True) / _FP8_MAX).clamp_min(1e-8)
+    q = (xf / sc).clamp(-_FP8_MAX, _FP8_MAX)
+    q_t = (
+        q.to(target_dtype)
+        if hasattr(torch, "float8_e4m3fn") and target_dtype == torch.float8_e4m3fn
+        else q.round().to(target_dtype)
+    )
+    return q_t, sc
+
+
+_STATIC_VALID_MODES = frozenset({"native", "bf16", "fp16", "fp32", "fp8"})
+
+
+class StaticQuantizedHybridCache(QuantizedHybridCache):
+    """Fixed-address CUDA-Graph-safe hybrid KV + linear-state cache (native float + FP8 KV + SharedKV 1.0x).
+
+    Maintains pre-allocated `[B, G, max_cache_len, D]` KV buffers, `_InPlaceTensorList` slots for
+    `conv_states` and `recurrent_states` (preserving fixed GPU memory addresses across graph replays),
+    GPU-resident position counters (`cache_position: int64[1]`, `valid_len: int32[1]`), and optional
+    `StaticLSABucketBuffer` slots synchronized incrementally at `block_size` boundaries.
+    """
+
+    is_static_hybrid_cache: bool = True
+
+    def __init__(
+        self,
+        num_layers: int,
+        layer_types: Sequence[str],
+        *,
+        max_cache_len: int,
+        batch_size: int = 1,
+        mode: str = "native",
+        device: torch.device | str | None = None,
+        unpadded_decode: bool = True,
+        fused_fp8_return: bool = True,
+    ) -> None:
+        require(
+            mode in _STATIC_VALID_MODES,
+            f"StaticQuantizedHybridCache mode must be one of {sorted(_STATIC_VALID_MODES)}, got {mode!r}",
+        )
+        require(int(max_cache_len) >= 1, f"max_cache_len must be >= 1, got {max_cache_len}")
+        require(int(batch_size) >= 1, f"batch_size must be >= 1, got {batch_size}")
+        self.is_static_hybrid_cache = True
+        self.max_cache_len: int = int(max_cache_len)
+        self.batch_size: int = int(batch_size)
+        self.device: torch.device = torch.device(device) if device is not None else torch.device("cpu")
+        self.unpadded_decode: bool = bool(unpadded_decode)
+        self.fused_fp8_return: bool = bool(fused_fp8_return)
+        self._seq_len_py: int = 0
+        self._prefer_own_cache_position: bool = False
+        self.k_fp8: list[torch.Tensor | None] = [None] * int(num_layers)
+        self.v_fp8: list[torch.Tensor | None] = [None] * int(num_layers)
+        self.k_scale: list[torch.Tensor | None] = [None] * int(num_layers)
+        self.v_scale: list[torch.Tensor | None] = [None] * int(num_layers)
+        self._lsa_slots: dict[int, Any] = {}
+        self._lsa_indexers: dict[int, Any] = {}
+
+        super().__init__(num_layers=int(num_layers), layer_types=layer_types, mode=mode)
+
+        self.conv_states = _InPlaceTensorList([None] * self.num_layers)
+        self.recurrent_states = _InPlaceTensorList([None] * self.num_layers)
+        self.cache_position: torch.Tensor = torch.zeros((1,), dtype=torch.int64, device=self.device)
+        self.valid_len: torch.Tensor = torch.zeros((1,), dtype=torch.int32, device=self.device)
+
+        for lyr in self.layers:
+            lyr.supports_early_init = False
+            lyr.is_compileable = True
+
+    def _target_float_dtype(self, fallback: torch.dtype) -> torch.dtype:
+        if self.mode == "bf16":
+            return torch.bfloat16
+        if self.mode == "fp16":
+            return torch.float16
+        if self.mode == "fp32":
+            return torch.float32
+        return fallback
+
+    def _alloc_kv_layer(
+        self,
+        layer_idx: int,
+        *,
+        batch_size: int,
+        num_kv_heads: int,
+        head_dim: int,
+        k_dtype: torch.dtype,
+        v_dtype: torch.dtype,
+        device: torch.device,
+    ) -> None:
+        idx = int(layer_idx)
+        self._k_dtypes[idx] = k_dtype
+        self._v_dtypes[idx] = v_dtype
+        if self.device != device:
+            self.device = device
+            self.cache_position = self.cache_position.to(device=device)
+            self.valid_len = self.valid_len.to(device=device)
+        shape = (int(batch_size), int(num_kv_heads), self.max_cache_len, int(head_dim))
+        if self.mode == "fp8":
+            self.k_fp8[idx] = torch.zeros(shape, dtype=_FP8_DTYPE, device=device)
+            self.v_fp8[idx] = torch.zeros(shape, dtype=_FP8_DTYPE, device=device)
+            s_shape = (int(batch_size), int(num_kv_heads), self.max_cache_len, 1)
+            self.k_scale[idx] = torch.ones(s_shape, dtype=torch.float32, device=device)
+            self.v_scale[idx] = torch.ones(s_shape, dtype=torch.float32, device=device)
+            self.key_cache[idx] = None
+            self.value_cache[idx] = None
+        else:
+            k_dt = self._target_float_dtype(k_dtype)
+            v_dt = self._target_float_dtype(v_dtype)
+            self.key_cache[idx] = torch.zeros(shape, dtype=k_dt, device=device)
+            self.value_cache[idx] = torch.zeros(shape, dtype=v_dt, device=device)
+
+    @classmethod
+    def from_template_cache(
+        cls,
+        template_cache: Any,
+        *,
+        max_cache_len: int,
+        mode: str | None = None,
+        unpadded_decode: bool = True,
+        fused_fp8_return: bool = True,
+        num_layers: int | None = None,
+        layer_types: Sequence[str] | None = None,
+        device: torch.device | str | None = None,
+        model: nn.Module | None = None,
+    ) -> StaticQuantizedHybridCache:
+        """Allocate a `StaticQuantizedHybridCache` whose buffer shapes/dtypes match `template_cache`."""
+        n_layers = int(num_layers) if num_layers is not None else _infer_cache_num_layers(template_cache)
+        if n_layers <= 0 and model is not None:
+            tm = find_text_model(model)
+            n_layers = int(getattr(tm.config, "num_hidden_layers", len(getattr(tm, "layers", []))))
+        require(n_layers > 0, "cannot infer num_layers for StaticQuantizedHybridCache")
+
+        if layer_types is not None:
+            ltypes = [str(x) for x in layer_types]
+        elif isinstance(getattr(template_cache, "layer_types", None), (list, tuple)):
+            ltypes = [str(x) for x in template_cache.layer_types]
+        elif model is not None:
+            tm = find_text_model(model)
+            ltypes = [str(x) for x in getattr(tm.config, "layer_types", ["full_attention"] * n_layers)]
+        else:
+            ltypes = []
+            for i in range(n_layers):
+                has_lin = (
+                    _extract_cache_linear_state(template_cache, i, "conv_states", "conv_state") is not None
+                    or _extract_cache_linear_state(template_cache, i, "recurrent_states", "recurrent_state") is not None
+                )
+                ltypes.append("linear_attention" if has_lin else "full_attention")
+
+        resolved_mode = mode
+        if resolved_mode is None:
+            cand = getattr(template_cache, "mode", None)
+            resolved_mode = str(cand) if cand in _STATIC_VALID_MODES else "native"
+
+        # Infer batch_size and device from first populated KV or linear state tensor
+        inferred_b = 1
+        inferred_dev: torch.device | None = torch.device(device) if device is not None else None
+        kv_infos: dict[int, tuple[int, int, int, torch.dtype, torch.dtype, torch.device]] = {}
+        for i in range(n_layers):
+            info = _extract_cache_kv_layer(template_cache, i)
+            if info is not None:
+                _kind, k_t, _v_t, _ks, _vs, k_dt, v_dt = info
+                b, g, _t, d = int(k_t.shape[0]), int(k_t.shape[1]), int(k_t.shape[2]), int(k_t.shape[3])
+                inferred_b = b
+                dev_i = k_t.device if inferred_dev is None else inferred_dev
+                if inferred_dev is None:
+                    inferred_dev = dev_i
+                kv_infos[i] = (b, g, d, k_dt, v_dt, dev_i)
+
+        if inferred_dev is None:
+            for i in range(n_layers):
+                for ap, asg in (("conv_states", "conv_state"), ("recurrent_states", "recurrent_state")):
+                    st = _extract_cache_linear_state(template_cache, i, ap, asg)
+                    if isinstance(st, torch.Tensor):
+                        inferred_dev = st.device
+                        if st.ndim >= 1:
+                            inferred_b = int(st.shape[0])
+                        break
+                if inferred_dev is not None:
+                    break
+        if inferred_dev is None:
+            inferred_dev = torch.device("cpu")
+
+        cache = cls(
+            num_layers=n_layers,
+            layer_types=ltypes,
+            max_cache_len=int(max_cache_len),
+            batch_size=inferred_b,
+            mode=resolved_mode,
+            device=inferred_dev,
+            unpadded_decode=unpadded_decode,
+            fused_fp8_return=fused_fp8_return,
+        )
+
+        tpl_last_lin = getattr(template_cache, "last_linear_layer", None)
+        if isinstance(tpl_last_lin, int) and 0 <= tpl_last_lin < n_layers:
+            cache.last_linear_layer = tpl_last_lin
+
+        for i, (b, g, d, k_dt, v_dt, dev_i) in kv_infos.items():
+            cache._alloc_kv_layer(
+                i,
+                batch_size=b,
+                num_kv_heads=g,
+                head_dim=d,
+                k_dtype=k_dt,
+                v_dtype=v_dt,
+                device=dev_i,
+            )
+
+        for i in range(n_layers):
+            cs = _extract_cache_linear_state(template_cache, i, "conv_states", "conv_state")
+            if cs is not None:
+                cache.conv_states.set_raw(i, _clone_state_value(cs, device=inferred_dev, zero=True))
+            rs = _extract_cache_linear_state(template_cache, i, "recurrent_states", "recurrent_state")
+            if rs is not None:
+                cache.recurrent_states.set_raw(i, _clone_state_value(rs, device=inferred_dev, zero=True))
+
+        if model is not None:
+            cache._ensure_lsa_slots(model)
+
+        return cache
+
+    def _ensure_lsa_slots(self, model: nn.Module | None) -> None:
+        if model is None:
+            return
+        buf_cls = _resolve_static_lsa_buffer_cls()
+        if buf_cls is None:
+            return
+        for cidx, ix in _discover_sparse_lsa_indexers(model):
+            if not (0 <= cidx < self.num_layers):
+                continue
+            has_kv = (self.k_fp8[cidx] is not None) if self.mode == "fp8" else (self.key_cache[cidx] is not None)
+            if not has_kv:
+                continue
+            self._lsa_indexers[cidx] = ix
+            if cidx not in self._lsa_slots:
+                if hasattr(buf_cls, "from_indexer") and callable(buf_cls.from_indexer):
+                    self._lsa_slots[cidx] = buf_cls.from_indexer(
+                        ix, self.batch_size, self.max_cache_len, device=self.device
+                    )
+                else:
+                    self._lsa_slots[cidx] = buf_cls(
+                        ix, self.batch_size, self.max_cache_len, device=self.device
+                    )
+
+    @property
+    def is_compileable(self) -> bool:
+        return True
+
+    def get_max_cache_shape(self, layer_idx: int | None = None) -> int:
+        del layer_idx
+        return int(self.max_cache_len)
+
+    def get_mask_sizes(
+        self,
+        cache_position: torch.Tensor | int,
+        layer_idx: int = 0,
+        **extra_kwargs: Any,
+    ) -> tuple[int, int]:
+        del cache_position, layer_idx, extra_kwargs
+        return int(self.max_cache_len), 0
+
+    def get_seq_length(self, layer_idx: int | None = None, **extra_kwargs: Any) -> int:
+        del layer_idx, extra_kwargs
+        return int(self._seq_len_py)
+
+    def _kv_seq_len(self, layer_idx: int) -> int:
+        if not (0 <= layer_idx < self.num_layers):
+            return 0
+        allocated = (
+            (self.k_fp8[layer_idx] is not None) if self.mode == "fp8" else (self.key_cache[layer_idx] is not None)
+        )
+        return int(self._seq_len_py) if allocated else 0
+
+    def get_static_kv_buffers(
+        self,
+        layer_idx: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
+        """Return `(k_buf, v_buf, k_scale, v_scale, valid_len_tensor)` for `lsa_attention()` fast path."""
+        idx = int(layer_idx)
+        if self.mode == "fp8":
+            kb = self.k_fp8[idx]
+            vb = self.v_fp8[idx]
+            ks = self.k_scale[idx]
+            vs = self.v_scale[idx]
+            require(
+                kb is not None and vb is not None and ks is not None and vs is not None,
+                f"empty static FP8 KV buffer at layer {idx}",
+            )
+            assert kb is not None and vb is not None and ks is not None and vs is not None
+            return kb, vb, ks, vs, self.valid_len
+        kb = self.key_cache[idx]
+        vb = self.value_cache[idx]
+        require(kb is not None and vb is not None, f"empty static KV buffer at layer {idx}")
+        assert kb is not None and vb is not None
+        return kb, vb, None, None, self.valid_len
+
+    def get_static_lsa_slot(self, layer_idx: int) -> Any | None:
+        return self._lsa_slots.get(int(layer_idx))
+
+    def _get_static_kv_layer_tensor(self, layer_idx: int, *, is_key: bool) -> torch.Tensor | None:
+        idx = int(layer_idx)
+        if self.mode == "fp8":
+            buf = self.k_fp8[idx] if is_key else self.v_fp8[idx]
+            sc = self.k_scale[idx] if is_key else self.v_scale[idx]
+            if buf is None or sc is None:
+                return None
+            dt = self._k_dtypes[idx] if is_key else self._v_dtypes[idx]
+            return _FP8Slot._dequant_pair(buf, sc, dt)
+        return self.key_cache[idx] if is_key else self.value_cache[idx]
+
+    def _set_static_kv_layer_tensor(self, layer_idx: int, val: torch.Tensor, *, is_key: bool) -> None:
+        idx = int(layer_idx)
+        t_in = int(val.shape[-2])
+        require(t_in <= self.max_cache_len, f"static KV write len {t_in} > max_cache_len {self.max_cache_len}")
+        if is_key:
+            self._k_dtypes[idx] = val.dtype
+        else:
+            self._v_dtypes[idx] = val.dtype
+        if self.mode == "fp8":
+            if self.k_fp8[idx] is None:
+                self._alloc_kv_layer(
+                    idx,
+                    batch_size=int(val.shape[0]),
+                    num_kv_heads=int(val.shape[1]),
+                    head_dim=int(val.shape[3]),
+                    k_dtype=val.dtype,
+                    v_dtype=val.dtype,
+                    device=val.device,
+                )
+            q_t, sc = _quantize_fp8_tensor(val, _FP8_DTYPE)
+            buf = self.k_fp8[idx] if is_key else self.v_fp8[idx]
+            s_buf = self.k_scale[idx] if is_key else self.v_scale[idx]
+            assert buf is not None and s_buf is not None
+            buf[:, :, :t_in, :].copy_(q_t)
+            s_buf[:, :, :t_in, :].copy_(sc.to(s_buf.dtype))
+        else:
+            if self.key_cache[idx] is None:
+                self._alloc_kv_layer(
+                    idx,
+                    batch_size=int(val.shape[0]),
+                    num_kv_heads=int(val.shape[1]),
+                    head_dim=int(val.shape[3]),
+                    k_dtype=val.dtype,
+                    v_dtype=val.dtype,
+                    device=val.device,
+                )
+            buf = self.key_cache[idx] if is_key else self.value_cache[idx]
+            assert buf is not None
+            buf[:, :, :t_in, :].copy_(val.to(buf.dtype))
+
+    def _return_static_kv(
+        self,
+        layer_idx: int,
+        out_dt: torch.dtype,
+        v_dt: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        idx = int(layer_idx)
+        if self.mode == "fp8":
+            kb = self.k_fp8[idx]
+            vb = self.v_fp8[idx]
+            ks = self.k_scale[idx]
+            vs = self.v_scale[idx]
+            require(
+                kb is not None and vb is not None and ks is not None and vs is not None,
+                f"empty static FP8 KV buffer at layer {idx}",
+            )
+            assert kb is not None and vb is not None and ks is not None and vs is not None
+            if self.fused_fp8_return:
+                return kb, vb
+            return _FP8Slot._dequant_pair(kb, ks, out_dt), _FP8Slot._dequant_pair(vb, vs, v_dt)
+        kb = self.key_cache[idx]
+        vb = self.value_cache[idx]
+        require(kb is not None and vb is not None, f"empty static KV buffer at layer {idx}")
+        assert kb is not None and vb is not None
+        return (kb if kb.dtype == out_dt else kb.to(out_dt)), (vb if vb.dtype == v_dt else vb.to(v_dt))
+
+    def update(
+        self,
+        key_states: torch.Tensor,
+        value_states: torch.Tensor,
+        layer_idx: int,
+        cache_kwargs: dict[str, Any] | None = None,
+        **extra_kwargs: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """In-place static KV write (`T_new==1` graph-safe, `T_new==0` zero-write SharedKV read, `T_new>1` slice)."""
+        eff_kw = (
+            cache_kwargs
+            if cache_kwargs is not None
+            else (extra_kwargs.get("kwargs") if isinstance(extra_kwargs.get("kwargs"), dict) else None)
+        )
+        direct_cpos = extra_kwargs.get("cache_position")
+        idx = int(layer_idx)
+        out_dt = key_states.dtype
+        v_dt = value_states.dtype
+        self._k_dtypes[idx] = out_dt
+        self._v_dtypes[idx] = v_dt
+        t_new = int(key_states.shape[-2])
+
+        if t_new == 0:
+            return self._return_static_kv(idx, out_dt, v_dt)
+
+        has_buf = (self.k_fp8[idx] is not None) if self.mode == "fp8" else (self.key_cache[idx] is not None)
+        if not has_buf:
+            self._alloc_kv_layer(
+                idx,
+                batch_size=int(key_states.shape[0]),
+                num_kv_heads=int(key_states.shape[1]),
+                head_dim=int(key_states.shape[3]),
+                k_dtype=out_dt,
+                v_dtype=v_dt,
+                device=key_states.device,
+            )
+
+        if self.mode == "fp8":
+            k_buf = self.k_fp8[idx]
+            v_buf = self.v_fp8[idx]
+            k_sc = self.k_scale[idx]
+            v_sc = self.v_scale[idx]
+            assert k_buf is not None and v_buf is not None and k_sc is not None and v_sc is not None
+        else:
+            k_buf = self.key_cache[idx]
+            v_buf = self.value_cache[idx]
+            k_sc = None
+            v_sc = None
+            assert k_buf is not None and v_buf is not None
+
+        if t_new == 1:
+            if self._prefer_own_cache_position:
+                pos = self.cache_position
+            else:
+                kw_pos = (eff_kw or {}).get("cache_position", direct_cpos)
+                pos = self.cache_position if kw_pos is None else kw_pos
+            write_fn = _resolve_static_kv_write_fn()
+            write_fn(key_states, value_states, k_buf, v_buf, pos, k_scale=k_sc, v_scale=v_sc)
+            return self._return_static_kv(idx, out_dt, v_dt)
+
+        # t_new > 1: direct non-graph slice write (e.g. prefill / unit test)
+        kw_pos = (eff_kw or {}).get("cache_position", direct_cpos)
+        if isinstance(kw_pos, torch.Tensor) and kw_pos.numel() == t_new:
+            pos_idx = kw_pos.reshape(-1).to(device=k_buf.device, dtype=torch.long)
+            if self.mode == "fp8":
+                assert k_sc is not None and v_sc is not None
+                kq, ks = _quantize_fp8_tensor(key_states, k_buf.dtype)
+                vq, vs = _quantize_fp8_tensor(value_states, v_buf.dtype)
+                _index_copy_kv_inplace(k_buf, pos_idx, kq)
+                _index_copy_kv_inplace(v_buf, pos_idx, vq)
+                k_sc.index_copy_(2, pos_idx, ks.to(k_sc.dtype))
+                v_sc.index_copy_(2, pos_idx, vs.to(v_sc.dtype))
+            else:
+                _index_copy_kv_inplace(k_buf, pos_idx, key_states.to(k_buf.dtype))
+                _index_copy_kv_inplace(v_buf, pos_idx, value_states.to(v_buf.dtype))
+        else:
+            start = (
+                int(kw_pos.reshape(-1)[0].item())
+                if (isinstance(kw_pos, torch.Tensor) and kw_pos.numel() > 0)
+                else int(self._seq_len_py)
+            )
+            end = start + t_new
+            require(
+                end <= self.max_cache_len,
+                f"static KV slice [{start}:{end}] exceeds max_cache_len={self.max_cache_len}",
+            )
+            if self.mode == "fp8":
+                assert k_sc is not None and v_sc is not None
+                kq, ks = _quantize_fp8_tensor(key_states, k_buf.dtype)
+                vq, vs = _quantize_fp8_tensor(value_states, v_buf.dtype)
+                k_buf[:, :, start:end, :].copy_(kq)
+                v_buf[:, :, start:end, :].copy_(vq)
+                k_sc[:, :, start:end, :].copy_(ks.to(k_sc.dtype))
+                v_sc[:, :, start:end, :].copy_(vs.to(v_sc.dtype))
+            else:
+                k_buf[:, :, start:end, :].copy_(key_states.to(k_buf.dtype))
+                v_buf[:, :, start:end, :].copy_(value_states.to(v_buf.dtype))
+        return self._return_static_kv(idx, out_dt, v_dt)
+
+    def gather_kv(
+        self,
+        layer_idx: int,
+        token_indices: torch.Tensor,
+        *,
+        dtype: torch.dtype | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        idx = int(layer_idx)
+        k_dt = dtype if dtype is not None else self._k_dtypes[idx]
+        v_dt = dtype if dtype is not None else self._v_dtypes[idx]
+        k_buf, v_buf, k_sc, v_sc, _ = self.get_static_kv_buffers(idx)
+        t_idx = token_indices.to(device=k_buf.device, dtype=torch.long)
+        if self.mode == "fp8" and k_sc is not None and v_sc is not None:
+            kq = _index_select_kv(k_buf, t_idx)
+            ks = k_sc.index_select(2, t_idx)
+            vq = _index_select_kv(v_buf, t_idx)
+            vs = v_sc.index_select(2, t_idx)
+            return _FP8Slot._dequant_pair(kq, ks, k_dt), _FP8Slot._dequant_pair(vq, vs, v_dt)
+        return _index_select_kv(k_buf, t_idx).to(k_dt), _index_select_kv(v_buf, t_idx).to(v_dt)
+
+    def update_conv_state(
+        self,
+        conv_states: torch.Tensor,
+        layer_idx: int,
+        state_idx: int = 0,
+        conv_kernel_size: int | None = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        """Non-overlapping in-place short-conv rolling state update preserving fixed GPU addresses."""
+        del kwargs
+        require(int(state_idx) == 0, f"StaticQuantizedHybridCache only supports state_idx=0, got {state_idx}")
+        idx = int(layer_idx)
+        prev = self.conv_states[idx]
+        if prev is None:
+            full_conv = conv_states
+            if conv_kernel_size is not None and full_conv.shape[-1] < int(conv_kernel_size):
+                full_conv = F.pad(full_conv, (int(conv_kernel_size) - full_conv.shape[-1], 0), value=0)
+            keep_w = int(conv_kernel_size) if conv_kernel_size is not None else full_conv.shape[-1]
+            self.conv_states.set_raw(idx, full_conv[..., -keep_w:].contiguous())
+            return full_conv
+        # `torch.cat` creates a distinct buffer so copying `full_conv[..., -keep_w:]` into `prev` NEVER overlaps.
+        full_conv = torch.cat([prev, conv_states], dim=-1)
+        keep_w = int(conv_kernel_size) if conv_kernel_size is not None else prev.shape[-1]
+        tail = full_conv[..., -keep_w:]
+        if prev.shape == tail.shape and prev.dtype == tail.dtype and prev.device == tail.device:
+            prev.copy_(tail)
+        else:
+            self.conv_states.set_raw(idx, tail.contiguous())
+        return full_conv
+
+    def update_recurrent_state(
+        self,
+        recurrent_states: Any,
+        layer_idx: int,
+        state_idx: int = 0,
+        **kwargs: Any,
+    ) -> Any:
+        del kwargs
+        require(int(state_idx) == 0, f"StaticQuantizedHybridCache only supports state_idx=0, got {state_idx}")
+        idx = int(layer_idx)
+        self.recurrent_states[idx] = recurrent_states
+        return self.recurrent_states[idx]
+
+    @torch.no_grad()
+    def load_from_cache(
+        self,
+        src_cache: Any,
+        seq_len: int,
+        model: nn.Module | None = None,
+    ) -> None:
+        """Copy prefill KV (`0..seq_len-1`) and linear states from `src_cache` IN-PLACE into fixed buffers."""
+        n_copy = int(seq_len)
+        require(
+            0 <= n_copy <= self.max_cache_len,
+            f"seq_len={n_copy} out of range for max_cache_len={self.max_cache_len}",
+        )
+        for i in range(self.num_layers):
+            info = _extract_cache_kv_layer(src_cache, i)
+            if info is not None and n_copy > 0:
+                kind, k_src, v_src, ks_src, vs_src, k_dt, v_dt = info
+                self._k_dtypes[i] = k_dt
+                self._v_dtypes[i] = v_dt
+                has_buf = (self.k_fp8[i] is not None) if self.mode == "fp8" else (self.key_cache[i] is not None)
+                if not has_buf:
+                    self._alloc_kv_layer(
+                        i,
+                        batch_size=int(k_src.shape[0]),
+                        num_kv_heads=int(k_src.shape[1]),
+                        head_dim=int(k_src.shape[3]),
+                        k_dtype=k_dt,
+                        v_dtype=v_dt,
+                        device=self.device,
+                    )
+                k_sl = k_src[:, :, :n_copy, :]
+                v_sl = v_src[:, :, :n_copy, :]
+                if self.mode == "fp8":
+                    kb = self.k_fp8[i]
+                    vb = self.v_fp8[i]
+                    ks = self.k_scale[i]
+                    vs = self.v_scale[i]
+                    assert kb is not None and vb is not None and ks is not None and vs is not None
+                    if kind in ("fp8_slot", "fp8_static") and ks_src is not None and vs_src is not None:
+                        # Direct FP8 slot copy: zero dequant/requant round-trip!
+                        kb[:, :, :n_copy, :].copy_(k_sl.to(device=kb.device, dtype=kb.dtype))
+                        vb[:, :, :n_copy, :].copy_(v_sl.to(device=vb.device, dtype=vb.dtype))
+                        ks[:, :, :n_copy, :].copy_(ks_src[:, :, :n_copy, :].to(device=ks.device, dtype=ks.dtype))
+                        vs[:, :, :n_copy, :].copy_(vs_src[:, :, :n_copy, :].to(device=vs.device, dtype=vs.dtype))
+                    else:
+                        kq, ksc = _quantize_fp8_tensor(k_sl.to(device=kb.device), kb.dtype)
+                        vq, vsc = _quantize_fp8_tensor(v_sl.to(device=vb.device), vb.dtype)
+                        kb[:, :, :n_copy, :].copy_(kq)
+                        vb[:, :, :n_copy, :].copy_(vq)
+                        ks[:, :, :n_copy, :].copy_(ksc.to(ks.dtype))
+                        vs[:, :, :n_copy, :].copy_(vsc.to(vs.dtype))
+                else:
+                    kb = self.key_cache[i]
+                    vb = self.value_cache[i]
+                    assert kb is not None and vb is not None
+                    if kind in ("fp8_slot", "fp8_static") and ks_src is not None and vs_src is not None:
+                        k_dq = _FP8Slot._dequant_pair(
+                            k_sl.to(device=kb.device), ks_src[:, :, :n_copy, :].to(device=kb.device), kb.dtype
+                        )
+                        v_dq = _FP8Slot._dequant_pair(
+                            v_sl.to(device=vb.device), vs_src[:, :, :n_copy, :].to(device=vb.device), vb.dtype
+                        )
+                        kb[:, :, :n_copy, :].copy_(k_dq)
+                        vb[:, :, :n_copy, :].copy_(v_dq)
+                    else:
+                        kb[:, :, :n_copy, :].copy_(k_sl.to(device=kb.device, dtype=kb.dtype))
+                        vb[:, :, :n_copy, :].copy_(v_sl.to(device=vb.device, dtype=vb.dtype))
+
+            cs = _extract_cache_linear_state(src_cache, i, "conv_states", "conv_state")
+            if cs is not None:
+                existing_cs = self.conv_states[i]
+                if existing_cs is not None:
+                    if isinstance(cs, torch.Tensor) and isinstance(existing_cs, torch.Tensor):
+                        self.conv_states[i] = cs.to(device=existing_cs.device, dtype=existing_cs.dtype)
+                    else:
+                        self.conv_states[i] = cs.to(device=self.device) if isinstance(cs, torch.Tensor) else cs
+                else:
+                    self.conv_states.set_raw(i, _clone_state_value(cs, device=self.device, zero=False))
+
+            rs = _extract_cache_linear_state(src_cache, i, "recurrent_states", "recurrent_state")
+            if rs is not None:
+                existing_rs = self.recurrent_states[i]
+                if existing_rs is not None:
+                    if isinstance(rs, torch.Tensor) and isinstance(existing_rs, torch.Tensor):
+                        self.recurrent_states[i] = rs.to(device=existing_rs.device, dtype=existing_rs.dtype)
+                    elif isinstance(rs, torch.Tensor):
+                        self.recurrent_states[i] = rs.to(device=self.device)
+                    else:
+                        self.recurrent_states[i] = rs
+                else:
+                    self.recurrent_states.set_raw(i, _clone_state_value(rs, device=self.device, zero=False))
+
+        self.cache_position.fill_(n_copy)
+        self.valid_len.fill_(n_copy + 1)
+        self._seq_len_py = n_copy
+
+        if model is not None:
+            self._ensure_lsa_slots(model)
+        for cidx, lsa_buf in self._lsa_slots.items():
+            lsa_buf.reset()
+            ix = self._lsa_indexers.get(cidx)
+            if ix is not None and n_copy > 0:
+                k_buf, _v_buf, k_sc, _v_sc, _ = self.get_static_kv_buffers(cidx)
+                lsa_buf.sync_from_static_kv(ix, k_buf, k_sc, n_copy)
+
+    def advance_step(self, delta: int = 1) -> None:
+        """Advance GPU-resident position counters and Python mirror with ZERO host sync."""
+        d = int(delta)
+        self.cache_position.add_(d)
+        self.valid_len.add_(d)
+        self._seq_len_py += d
+
+    def sync_lsa_if_block_boundary(self, model: nn.Module | None = None) -> None:
+        """Incrementally sync newly completed D-LSA blocks ONLY when `self._seq_len_py % block_size == 0`."""
+        if not self._lsa_slots:
+            if model is not None:
+                self._ensure_lsa_slots(model)
+            if not self._lsa_slots:
+                return
+        seq_l = int(self._seq_len_py)
+        if seq_l <= 0:
+            return
+        for cidx, lsa_buf in self._lsa_slots.items():
+            ix = self._lsa_indexers.get(cidx)
+            if ix is None:
+                continue
+            bs = int(getattr(getattr(ix, "cfg", None), "block_size", 0) or 0)
+            if bs > 0 and (seq_l % bs) == 0:
+                k_buf, _v_buf, k_sc, _v_sc, _ = self.get_static_kv_buffers(cidx)
+                lsa_buf.sync_from_static_kv(ix, k_buf, k_sc, seq_l)
+
+    def zero_states_for_capture(self) -> None:
+        """Zero pre-allocated buffers IN-PLACE and set dummy capture position `t=1, valid_len=2`."""
+        for i in range(self.num_layers):
+            if self.mode == "fp8":
+                if self.k_fp8[i] is not None:
+                    self.k_fp8[i].zero_()  # type: ignore[union-attr]
+                if self.v_fp8[i] is not None:
+                    self.v_fp8[i].zero_()  # type: ignore[union-attr]
+                if self.k_scale[i] is not None:
+                    self.k_scale[i].fill_(1.0)  # type: ignore[union-attr]
+                if self.v_scale[i] is not None:
+                    self.v_scale[i].fill_(1.0)  # type: ignore[union-attr]
+            else:
+                if self.key_cache[i] is not None:
+                    self.key_cache[i].zero_()  # type: ignore[union-attr]
+                if self.value_cache[i] is not None:
+                    self.value_cache[i].zero_()  # type: ignore[union-attr]
+            if self.conv_states[i] is not None:
+                _zero_state_inplace(self.conv_states[i])
+            if self.recurrent_states[i] is not None:
+                _zero_state_inplace(self.recurrent_states[i])
+        for lsa_buf in self._lsa_slots.values():
+            lsa_buf.reset()
+        self.cache_position.fill_(1)
+        self.valid_len.fill_(2)
+        self._seq_len_py = 1
+
+    def reset(self) -> None:
+        """Zero all pre-allocated buffers in-place (preserving GPU addresses) and reset counters to 0."""
+        self.zero_states_for_capture()
+        self.cache_position.zero_()
+        self.valid_len.zero_()
+        self._seq_len_py = 0
+
+    def kv_bytes(self) -> int:
+        seen: set[int] = set()
+        if self.mode == "fp8":
+            return _tensor_tree_bytes((*self.k_fp8, *self.v_fp8, *self.k_scale, *self.v_scale), seen)
+        return _tensor_tree_bytes((*self.key_cache, *self.value_cache), seen)
+
+    def recurrent_bytes(self) -> int:
+        seen: set[int] = set()
+        return _tensor_tree_bytes((*self.conv_states, *self.recurrent_states), seen)
+
+
+def choose_static_cache_bucket(needed_len: int, configured_max_len: int | None = None) -> int:
+    """Choose static KV cache capacity: explicit `configured_max_len` if `>= needed_len`, else power-of-2 >= 1024."""
+    need = max(1, int(needed_len))
+    if configured_max_len is not None and int(configured_max_len) >= need:
+        return int(configured_max_len)
+    return max(1024, 1 << (need - 1).bit_length())
+
+
+def _toy_experts_graph_safe_forward(
+    self: nn.Module,
+    x: torch.Tensor,
+    top_idx: torch.Tensor,
+    top_w: torch.Tensor,
+) -> torch.Tensor:
+    """Zero-sync CUDA-Graph-safe equivalent of `ToyExperts.forward` (no `.nonzero()` host sync)."""
+    n_tok, h = int(x.shape[0]), int(x.shape[1])
+    k = int(top_idx.shape[1])
+    flat_e = top_idx.reshape(-1)
+    w_gu = self.gate_up_proj.index_select(0, flat_e)  # type: ignore[union-attr]
+    w_dn = self.down_proj.index_select(0, flat_e)  # type: ignore[union-attr]
+    x_rep = x.unsqueeze(1).expand(n_tok, k, h).reshape(n_tok * k, h, 1)
+    gu = torch.bmm(w_gu, x_rep).squeeze(-1)
+    gate, up = gu.chunk(2, dim=-1)
+    act = (F.silu(gate) * up).unsqueeze(-1)
+    y = torch.bmm(w_dn, act).squeeze(-1).view(n_tok, k, h)
+    return (y * top_w.unsqueeze(-1).to(x.dtype)).sum(dim=1)
+
+
+@contextlib.contextmanager
+def _toy_static_decode_context(
+    text_model: nn.Module | None,
+    static_cache: StaticQuantizedHybridCache,
+    static_position_ids: torch.Tensor | None = None,
+    *,
+    patch_experts: bool = False,
+) -> Iterator[None]:
+    """Scoped RoPE / static-KV attention / graph-safe `ToyExperts` bridge for `ToyTextModel`."""
+    if text_model is None or type(text_model).__name__ != "ToyTextModel":
+        yield
+        return
+
+    from ..model import toy as toy_mod
+
+    rot_handle: Any = None
+    if static_position_ids is not None:
+        rotary = getattr(text_model, "rotary_emb", None)
+        if rotary is not None:
+
+            def _rotary_pre(_mod: Any, args: tuple[Any, ...]) -> tuple[Any, ...] | None:
+                if len(args) >= 2:
+                    return (args[0], static_position_ids, *args[2:])
+                return None
+
+            rot_handle = rotary.register_forward_pre_hook(_rotary_pre)
+
+    impl = str(getattr(getattr(text_model, "config", None), "_attn_implementation", "eager"))
+    orig_attn = toy_mod.TOY_ATTENTION_FUNCTIONS.get(impl)
+    patched_attn = False
+    should_patch_attn = orig_attn is toy_mod.dense_causal_attention or (
+        impl != "lsa" and orig_attn is not None
+    )
+    if should_patch_attn:
+        decode_attn_fn = _resolve_static_kv_decode_attn_fn()
+
+        def _static_toy_attn(
+            module: Any,
+            query: torch.Tensor,
+            key: torch.Tensor,
+            value: torch.Tensor,
+            attention_mask: torch.Tensor | None = None,
+            scaling: float | None = None,
+            dropout: float = 0.0,
+            **kwargs: Any,
+        ) -> tuple[torch.Tensor, None]:
+            del key, value, attention_mask, dropout, kwargs
+            lidx = int(getattr(module, "layer_idx", 0))
+            k_buf, v_buf, k_sc, v_sc, vlen = static_cache.get_static_kv_buffers(lidx)
+            sc = query.shape[-1] ** -0.5 if scaling is None else float(scaling)
+            out = decode_attn_fn(
+                query,
+                k_buf,
+                v_buf,
+                vlen,
+                k_scale=k_sc,
+                v_scale=v_sc,
+                scaling=sc,
+            )
+            return out, None
+
+        toy_mod.TOY_ATTENTION_FUNCTIONS[impl] = _static_toy_attn
+        patched_attn = True
+
+    patched_experts: list[tuple[nn.Module, bool, Any]] = []
+    if patch_experts:
+        seen_exp: set[int] = set()
+        for mod in text_model.modules():
+            if id(mod) in seen_exp:
+                continue
+            if type(mod).__name__ == "ToyExperts":
+                seen_exp.add(id(mod))
+                had_inst = "forward" in mod.__dict__
+                orig_inst = mod.__dict__.get("forward")
+                mod.forward = types.MethodType(_toy_experts_graph_safe_forward, mod)  # type: ignore[method-assign]
+                patched_experts.append((mod, had_inst, orig_inst))
+
+    try:
+        yield
+    finally:
+        if rot_handle is not None:
+            rot_handle.remove()
+        if patched_attn and orig_attn is not None:
+            toy_mod.TOY_ATTENTION_FUNCTIONS[impl] = orig_attn
+        for mod, had_inst, orig_inst in reversed(patched_experts):
+            if had_inst:
+                mod.forward = orig_inst  # type: ignore[method-assign]
+            else:
+                mod.__dict__.pop("forward", None)
+
+
+@dataclass
+class _CapturedGraphSlot:
+    key: tuple[int, int, int, str]
+    graph: Any
+    static_cache: StaticQuantizedHybridCache
+    static_input_ids: torch.Tensor
+    static_position_ids: torch.Tensor
+    static_logits: torch.Tensor
+    max_cache_len: int
+
+
+class CUDAGraphDecodeRunner:
+    """Reusable CUDA-Graph `T=1` decode runner keyed by `(depth, batch_size, max_cache_len, kv_mode)`."""
+
+    def __init__(
+        self,
+        text_model: nn.Module | None = None,
+        lm_head: nn.Module | None = None,
+        *,
+        step_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor, StaticQuantizedHybridCache], torch.Tensor]
+        | None = None,
+        max_graphs: int = 8,
+    ) -> None:
+        require(
+            step_fn is not None or (text_model is not None and lm_head is not None),
+            "CUDAGraphDecodeRunner requires either (text_model, lm_head) or step_fn",
+        )
+        self.text_model = text_model
+        self.lm_head = lm_head
+        self.step_fn = step_fn
+        self.max_graphs = max(1, int(max_graphs))
+        self._slots: OrderedDict[tuple[int, int, int, str], _CapturedGraphSlot] = OrderedDict()
+        self._failed_keys: set[tuple[int, int, int, str]] = set()
+        self.capture_count: int = 0
+
+        self._cache_kw = cache_kwarg_name(text_model) if text_model is not None else "past_key_values"
+        self._accepts_position_ids = False
+        self._accepts_cache_position = False
+        self._accepts_attention_mask = False
+        if text_model is not None:
+            try:
+                sig = inspect.signature(text_model.forward)
+                explicit = {
+                    n
+                    for n, p in sig.parameters.items()
+                    if p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+                }
+                has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                self._accepts_position_ids = ("position_ids" in explicit) or has_varkw
+                self._accepts_cache_position = ("cache_position" in explicit) or has_varkw
+                self._accepts_attention_mask = ("attention_mask" in explicit) or has_varkw
+            except (TypeError, ValueError, AttributeError):
+                pass
+
+    def clear(self) -> None:
+        """Release all captured CUDA Graphs and cached failure records."""
+        self._slots.clear()
+        self._failed_keys.clear()
+
+    def _default_step(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        cache_position: torch.Tensor,
+        static_cache: StaticQuantizedHybridCache,
+    ) -> torch.Tensor:
+        assert self.text_model is not None and self.lm_head is not None
+        kw: dict[str, Any] = {
+            self._cache_kw: static_cache,
+            "use_cache": True,
+        }
+        if self._accepts_attention_mask:
+            kw["attention_mask"] = None
+        if self._accepts_position_ids:
+            kw["position_ids"] = position_ids
+        if self._accepts_cache_position:
+            kw["cache_position"] = cache_position
+        tm_out = self.text_model(input_ids=input_ids, **kw)
+        return self.lm_head(tm_out.last_hidden_state[:, -1:, :])
+
+    def _capture_slot(
+        self,
+        key: tuple[int, int, int, str],
+        template_cache: Any,
+        *,
+        batch_size: int,
+        max_cache_len: int,
+        kv_mode: str,
+        model: nn.Module | None = None,
+    ) -> _CapturedGraphSlot | None:
+        if not torch.cuda.is_available():
+            return None
+        dev: torch.device | None = None
+        if self.text_model is not None:
+            try:
+                dev = next(self.text_model.parameters()).device
+            except (StopIteration, AttributeError, TypeError):
+                dev = None
+        if dev is None and model is not None:
+            try:
+                dev = next(model.parameters()).device
+            except (StopIteration, AttributeError, TypeError):
+                dev = None
+        if dev is None or dev.type != "cuda":
+            return None
+
+        fused_fp8 = _model_supports_fused_fp8_static_kv(
+            model if model is not None else self.text_model,
+            max_cache_len=max_cache_len,
+        )
+        static_cache = StaticQuantizedHybridCache.from_template_cache(
+            template_cache,
+            max_cache_len=max_cache_len,
+            mode=kv_mode,
+            unpadded_decode=True,
+            fused_fp8_return=fused_fp8,
+            device=dev,
+            model=model if model is not None else self.text_model,
+        )
+        static_input_ids = torch.zeros((batch_size, 1), dtype=torch.int64, device=dev)
+        static_position_ids = torch.ones((batch_size, 1), dtype=torch.int64, device=dev)
+        fn = self.step_fn if self.step_fn is not None else self._default_step
+
+        tm_for_toy = self.text_model
+        if tm_for_toy is None and model is not None:
+            try:
+                tm_for_toy = find_text_model(model)
+            except Exception:
+                tm_for_toy = None
+
+        prev_prefer = static_cache._prefer_own_cache_position
+        static_cache._prefer_own_cache_position = True
+        capture_stream: torch.cuda.Stream | None = None
+        try:
+            with torch.no_grad(), _toy_static_decode_context(
+                tm_for_toy,
+                static_cache,
+                static_position_ids,
+                patch_experts=True,
+            ):
+                capture_stream = torch.cuda.Stream(device=dev)
+                capture_stream.wait_stream(torch.cuda.current_stream(dev))
+                with torch.cuda.stream(capture_stream):
+                    for _ in range(3):
+                        static_cache.zero_states_for_capture()
+                        static_input_ids.zero_()
+                        static_position_ids.fill_(1)
+                        _ = fn(static_input_ids, static_position_ids, static_cache.cache_position, static_cache)
+                    capture_stream.synchronize()
+
+                    static_cache.zero_states_for_capture()
+                    static_input_ids.zero_()
+                    static_position_ids.fill_(1)
+
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph, stream=capture_stream):
+                        static_logits = fn(
+                            static_input_ids,
+                            static_position_ids,
+                            static_cache.cache_position,
+                            static_cache,
+                        )
+        except Exception as exc:
+            log.warning(
+                "CUDAGraphDecodeRunner: capture failed for key=%s (%s: %s); falling back to eager decode",
+                key,
+                type(exc).__name__,
+                exc,
+            )
+            self._failed_keys.add(key)
+            return None
+        finally:
+            if capture_stream is not None:
+                torch.cuda.current_stream(dev).wait_stream(capture_stream)
+            static_cache._prefer_own_cache_position = prev_prefer
+
+        self.capture_count += 1
+        return _CapturedGraphSlot(
+            key=key,
+            graph=graph,
+            static_cache=static_cache,
+            static_input_ids=static_input_ids,
+            static_position_ids=static_position_ids,
+            static_logits=static_logits,
+            max_cache_len=int(max_cache_len),
+        )
+
+    def prepare_prefill(
+        self,
+        prefill_cache: Any,
+        prompt_len: int,
+        *,
+        depth: int,
+        batch_size: int,
+        max_cache_len: int,
+        kv_mode: str,
+        model: nn.Module | None = None,
+    ) -> _CapturedGraphSlot | None:
+        """Retrieve or capture the graph slot for `(depth, B, max_cache_len, kv_mode)` and load prefill state."""
+        if not torch.cuda.is_available() or prefill_cache is None:
+            return None
+        if kv_mode not in _STATIC_VALID_MODES:
+            return None
+        key = (int(depth), int(batch_size), int(max_cache_len), str(kv_mode))
+        if key in self._failed_keys:
+            return None
+
+        slot = self._slots.get(key)
+        if slot is not None:
+            self._slots.move_to_end(key)
+        else:
+            slot = self._capture_slot(
+                key,
+                prefill_cache,
+                batch_size=int(batch_size),
+                max_cache_len=int(max_cache_len),
+                kv_mode=str(kv_mode),
+                model=model,
+            )
+            if slot is None:
+                return None
+            while len(self._slots) >= self.max_graphs:
+                self._slots.popitem(last=False)
+            self._slots[key] = slot
+
+        slot.static_cache.load_from_cache(prefill_cache, seq_len=int(prompt_len), model=model)
+        return slot
+
+    def replay_step(
+        self,
+        slot: _CapturedGraphSlot,
+        token_ids_2d: torch.Tensor,
+        position: int,
+        *,
+        model: nn.Module | None = None,
+    ) -> torch.Tensor:
+        """Copy next token & position, replay captured CUDA Graph, advance counters & sync LSA block boundary."""
+        require(
+            0 <= slot.static_cache._seq_len_py < slot.max_cache_len,
+            f"StaticQuantizedHybridCache capacity exceeded: seq_len={slot.static_cache._seq_len_py} "
+            f"not in [0, {slot.max_cache_len})",
+        )
+        tok = token_ids_2d.unsqueeze(-1) if token_ids_2d.ndim == 1 else token_ids_2d
+        slot.static_input_ids.copy_(tok, non_blocking=tok.is_cuda)
+        slot.static_position_ids.fill_(int(position))
+        slot.graph.replay()
+        slot.static_cache.advance_step(1)
+        slot.static_cache.sync_lsa_if_block_boundary(model)
+        return slot.static_logits
+
+
 # ============================================================================ sampling helpers
 
 def _sample_next_token(
@@ -1299,6 +3043,17 @@ class OptimizedLoopInferenceEngine:
         self._compiled_lm_head: Any = None
         if self.cfg.compile_decode:
             self._ensure_compiled_decode()
+        self._cuda_graph_runner: CUDAGraphDecodeRunner | None = None
+
+    def _get_cuda_graph_runner(self) -> CUDAGraphDecodeRunner:
+        if self._cuda_graph_runner is None:
+            self._cuda_graph_runner = CUDAGraphDecodeRunner(self.text_model, self.lm_head)
+        return self._cuda_graph_runner
+
+    def clear_cuda_graphs(self) -> None:
+        """Release any captured CUDA Graphs held by this inference engine."""
+        if self._cuda_graph_runner is not None:
+            self._cuda_graph_runner.clear()
 
     @staticmethod
     def _detect_loop(backbone: nn.Module) -> LoopController | None:
@@ -1707,6 +3462,7 @@ class OptimizedLoopInferenceEngine:
             generated: list[int] = []
             finish_reason = "length"
             hit_stop_id: int | None = None
+            cg_slot: _CapturedGraphSlot | None = None
 
             if n_new > 0:
                 nxt_tok = _sample_next_token(
@@ -1723,16 +3479,55 @@ class OptimizedLoopInferenceEngine:
                     finish_reason = "stop"
                     hit_stop_id = tok_val
 
-                while len(generated) < n_new and finish_reason != "stop":
-                    tm_out, cache, exec_r = self._run_text_model_step(
-                        nxt_tok.to(self.device),
+                if (
+                    len(generated) < n_new
+                    and finish_reason != "stop"
+                    and bool(self.cfg.use_cuda_graphs)
+                    and self.device.type == "cuda"
+                    and not bool(self.cfg.mor_early_exit)
+                    and not track_experts
+                    and self.cfg.kv_cache_quant != "hadamard_int4"
+                    and n_new > 1
+                    and cache is not None
+                    and getattr(cache, "_pending_replay", None) is None
+                ):
+                    needed_len = prompt_len + n_new
+                    bucket_len = choose_static_cache_bucket(needed_len, self.cfg.static_cache_max_len)
+                    runner = self._get_cuda_graph_runner()
+                    cg_slot = runner.prepare_prefill(
                         cache,
-                        allow_mor_early_exit=bool(self.cfg.mor_early_exit),
+                        prompt_len,
+                        depth=self.active_passes,
+                        batch_size=1,
+                        max_cache_len=bucket_len,
+                        kv_mode=self.cfg.kv_cache_quant,
+                        model=self.backbone,
                     )
-                    h_last = tm_out.last_hidden_state[:, -1:, :]
-                    logits_last = self._project_last_logits(h_last, is_decode=True)
-                    del tm_out
+                    if cg_slot is not None:
+                        cache = cg_slot.static_cache
 
+                decode_step_idx = 0
+                while len(generated) < n_new and finish_reason != "stop":
+                    if cg_slot is not None:
+                        pos = prompt_len + decode_step_idx
+                        logits_last = self._get_cuda_graph_runner().replay_step(
+                            cg_slot,
+                            nxt_tok.to(self.device),
+                            pos,
+                            model=self.backbone,
+                        )
+                        exec_r = self.active_passes
+                    else:
+                        tm_out, cache, exec_r = self._run_text_model_step(
+                            nxt_tok.to(self.device),
+                            cache,
+                            allow_mor_early_exit=bool(self.cfg.mor_early_exit),
+                        )
+                        h_last = tm_out.last_hidden_state[:, -1:, :]
+                        logits_last = self._project_last_logits(h_last, is_decode=True)
+                        del tm_out
+
+                    decode_step_idx += 1
                     pass_counts.append(exec_r)
                     if track_experts:
                         expert_counts.append(self._unique_experts_last_step())
@@ -1793,6 +3588,8 @@ class OptimizedLoopInferenceEngine:
                 prefill_chunks=n_chunks,
                 kv_cache_quant=self.cfg.kv_cache_quant,
                 compiled_decode=bool(self.cfg.compile_decode),
+                cuda_graph_decode=cg_slot is not None,
+                static_cache_max_len=int(cg_slot.max_cache_len) if cg_slot is not None else 0,
             )
 
             text = ""
@@ -1850,7 +3647,7 @@ class OptimizedLoopInferenceEngine:
                     depth=r_int,
                     temperature=0.0,
                     ignore_eos=True,
-                    collect_expert_stats=True,
+                    collect_expert_stats=self.cfg.collect_expert_stats,
                 )
                 per_depth[r_int] = res.metrics.to_dict()
         finally:
@@ -1869,9 +3666,12 @@ class OptimizedLoopInferenceEngine:
 
 
 __all__ = [
+    "CUDAGraphDecodeRunner",
     "GenerationMetrics",
     "GenerationResult",
     "InferenceConfig",
     "OptimizedLoopInferenceEngine",
     "QuantizedHybridCache",
+    "StaticQuantizedHybridCache",
+    "choose_static_cache_bucket",
 ]

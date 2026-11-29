@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import math
+import os
 import weakref
 from collections import OrderedDict
 from collections.abc import Hashable, Iterator
@@ -1548,6 +1549,123 @@ def _distill_kl(
     return kl[ok].mean() if bool(ok.any()) else None
 
 
+# ============================================================================ Wave 2.3 D-LSA sm_120 helpers
+
+
+def _env_tri_mode(name: str, default: str = "auto") -> str:
+    """Parse tri-state env toggle (`'0'`, `'1'`, or `'auto'`)."""
+    raw = os.environ.get(name, default).strip().lower()
+    if raw in ("0", "false", "off", "no"):
+        return "0"
+    if raw in ("1", "true", "on", "yes"):
+        return "1"
+    return "auto"
+
+
+def _should_use_w2_dlsa_split(tq: int) -> bool:
+    """Decide whether `_TritonSparseGatherAttnFn` should run Wave 2.3 split WS + bucket kernels."""
+    mode = _env_tri_mode("QLOOP_W2_DLSA_SPLIT", default="auto")
+    if mode == "0":
+        return False
+    if mode == "1":
+        return tq >= 2
+    return tq >= 16
+
+
+def _compute_sparse_valid_lens(mc: torch.Tensor, tk: int) -> torch.Tensor:
+    """Compute per-query exclusive loop upper bound (`last_valid_idx + 1`, `0` if empty) with zero host syncs.
+
+    Works for both prefix-packed bucket tables and tables with interior `-1` holes (e.g. from deduplication)
+    so no valid key in `[0, tk)` is ever skipped.
+    """
+    l_pack = int(mc.shape[-1])
+    if l_pack == 0:
+        return torch.zeros(mc.shape[:-1], device=mc.device, dtype=torch.int32)
+    valid = (mc >= 0) & (mc < tk)
+    pos_p1 = torch.arange(1, l_pack + 1, device=mc.device, dtype=torch.int32)
+    zero = pos_p1.new_zeros(())
+    return torch.where(valid, pos_p1, zero).amax(dim=-1)
+
+
+def _build_pair_union_mem_table(mc: torch.Tensor, tk: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Merge consecutive query pairs `(2*p, 2*p+1)` into a compact bit-tagged union table with zero host syncs.
+
+    Each valid entry is bit-packed as `(key_idx << 2) | tag` (`tag & 1` => even query, `tag & 2` => odd query)
+    sorted ascending and tightly compacted to `[0 .. u_len - 1]` with `-1` trailing padding.
+    Requires deduplicated key indices per query row (guaranteed by `_build_sparse_mem_table`).
+    """
+    b, g, tq, l_pack = mc.shape
+    dev = mc.device
+    n_pairs = (tq + 1) // 2
+    if l_pack == 0 or tq == 0:
+        work_dt = torch.int32 if tk < (1 << 29) else torch.int64
+        return (
+            torch.empty((b, g, n_pairs, 2 * l_pack), device=dev, dtype=work_dt),
+            torch.zeros((b, g, n_pairs), device=dev, dtype=torch.int32),
+        )
+
+    mc_pad = F.pad(mc, (0, 0, 0, 1), value=-1) if (tq & 1) else mc
+    m0 = mc_pad[:, :, 0::2, :]
+    m1 = mc_pad[:, :, 1::2, :]
+    v0 = (m0 >= 0) & (m0 < tk)
+    v1 = (m1 >= 0) & (m1 < tk)
+
+    work_dt = torch.int32 if tk < (1 << 29) else torch.int64
+    sent = torch.full((), tk << 2, device=dev, dtype=work_dt)
+    p0 = torch.where(v0, (m0.to(work_dt) << 2) | 1, sent)
+    p1 = torch.where(v1, (m1.to(work_dt) << 2) | 2, sent)
+
+    packed_s = torch.cat([p0, p1], dim=-1).sort(dim=-1).values
+    ks = packed_s >> 2
+    ts = packed_s & 3
+    valid_s = ks < tk
+
+    same_next = valid_s[..., :-1] & (ks[..., :-1] == ks[..., 1:])
+    same_prev = F.pad(same_next, (1, 0), value=False)
+    same_next_pad = F.pad(same_next, (0, 1), value=False)
+    next_ts = F.pad(ts[..., 1:], (0, 1), value=0)
+    merged_ts = torch.where(same_next_pad, ts | next_ts, ts)
+
+    keep = valid_s & (~same_prev)
+    u_len = keep.sum(dim=-1, dtype=torch.int32)
+    l2 = 2 * l_pack
+    dst = torch.where(keep, keep.to(torch.int64).cumsum(dim=-1) - 1, l2)
+    neg_one = torch.full((), -1, device=dev, dtype=work_dt)
+    src = torch.where(keep, (ks << 2) | merged_ts, neg_one)
+
+    out_buf = torch.full((b, g, n_pairs, l2 + 1), -1, device=dev, dtype=work_dt)
+    out_buf.scatter_(-1, dst, src)
+    return out_buf[..., :l2].contiguous(), u_len.contiguous()
+
+
+def _exact_lse_merge(
+    o_a: torch.Tensor,
+    lse_a: torch.Tensor,
+    o_b: torch.Tensor,
+    lse_b: torch.Tensor,
+    *,
+    sentinel: float = -1e29,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact numerically stable LSE merge for disjoint key partitions `(o_a, lse_a)` and `(o_b, lse_b)`.
+
+    Handles empty partitions (`lse <= sentinel`) on either or both sides cleanly without NaN.
+    """
+    la = lse_a.float()
+    lb = lse_b.float()
+    has_a = la > sentinel
+    has_b = lb > sentinel
+    has_any = has_a | has_b
+    zero_l = torch.zeros_like(la)
+    m = torch.where(has_a & has_b, torch.maximum(la, lb), torch.where(has_a, la, torch.where(has_b, lb, zero_l)))
+    wa = torch.where(has_a, torch.exp(torch.where(has_a, la - m, zero_l)), zero_l)
+    wb = torch.where(has_b, torch.exp(torch.where(has_b, lb - m, zero_l)), zero_l)
+    denom = wa + wb
+    inv_denom = torch.where(denom > 0.0, 1.0 / denom.clamp_min(1e-30), zero_l)
+    o_tot = (o_a.float() * wa.unsqueeze(-1) + o_b.float() * wb.unsqueeze(-1)) * inv_denom.unsqueeze(-1)
+    lse_tot = torch.where(has_any & (denom > 0.0), m + torch.log(denom.clamp_min(1e-30)), torch.full_like(la, -1e30))
+    return o_tot.to(o_a.dtype), lse_tot
+
+
 # ============================================================================ Triton sparse & distill kernels
 
 
@@ -1559,6 +1677,7 @@ if _TRITON_AVAILABLE:
         K_ptr,
         V_ptr,
         MEM_ptr,
+        VLEN_ptr,
         O_ptr,
         LSE_ptr,
         sq_b,
@@ -1578,6 +1697,9 @@ if _TRITON_AVAILABLE:
         sm_g,
         sm_t,
         sm_l,
+        svl_b,
+        svl_g,
+        svl_t,
         so_b,
         so_g,
         so_h,
@@ -1600,6 +1722,7 @@ if _TRITON_AVAILABLE:
         BLOCK_H: tl.constexpr,
         BLOCK_K: tl.constexpr,
         HAS_BUCKETS: tl.constexpr,
+        USE_VALID_LEN: tl.constexpr,
     ):
         qi = tl.program_id(0)
         bg = tl.program_id(1)
@@ -1662,8 +1785,8 @@ if _TRITON_AVAILABLE:
             acc = acc * alpha[:, None] + tl.dot(p.to(v_tile.dtype), v_tile, out_dtype=tl.float32)
             m_i = m_new
 
-        # Phase 2: Sinks [0, min(NS, max(0, min(win_lo, qpos + 1))))
-        s_end = tl.minimum(NS, tl.maximum(0, tl.minimum(win_lo, qpos + 1)))
+        # Phase 2: Sinks [0, min(NS, TK, max(0, min(win_lo, qpos + 1))))
+        s_end = tl.minimum(tl.minimum(NS, TK), tl.maximum(0, tl.minimum(win_lo, qpos + 1)))
         for k0 in range(0, s_end, BLOCK_K):
             k_offs = k0 + offs_k
             k_valid = k_offs < s_end
@@ -1693,11 +1816,15 @@ if _TRITON_AVAILABLE:
         # Phase 3: Packed deduplicated bucket members (strictly disjoint from window & sinks)
         if HAS_BUCKETS:
             mem_base = MEM_ptr + b64 * sm_b + g64 * sm_g + qi64 * sm_t
-            for j0 in range(0, L_PACK, BLOCK_K):
+            if USE_VALID_LEN:  # noqa: SIM108 - Triton constexpr branch avoids dead tl.load
+                v_len = tl.load(VLEN_ptr + b64 * svl_b + g64 * svl_g + qi64 * svl_t)
+            else:
+                v_len = L_PACK
+            for j0 in range(0, v_len, BLOCK_K):
                 j_offs = j0 + offs_k
                 k_ids = tl.load(
                     mem_base + j_offs.to(tl.int64) * sm_l,
-                    mask=j_offs < L_PACK,
+                    mask=j_offs < v_len,
                     other=-1,
                 )
                 valid_b = (k_ids >= 0) & (k_ids < TK)
@@ -1725,7 +1852,7 @@ if _TRITON_AVAILABLE:
                     acc = acc * alpha[:, None] + tl.dot(p.to(v_tile.dtype), v_tile, out_dtype=tl.float32)
                     m_i = m_new
 
-        inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
+        inv_l = tl.where(l_i > 0.0, 1.0 / tl.where(l_i > 0.0, l_i, 1.0), 0.0)
         o_tile = (acc * inv_l[:, None]).to(q_tile.dtype)
         o_base = O_ptr + b64 * so_b + g64 * so_g + qi64 * so_t
         tl.store(
@@ -1736,6 +1863,452 @@ if _TRITON_AVAILABLE:
         lse_val = tl.where(l_i > 0.0, m_i + tl.log(tl.where(l_i > 0.0, l_i, 1.0)), -1e30)
         lse_base = LSE_ptr + b64 * sl_b + g64 * sl_g + qi64 * sl_t
         tl.store(lse_base + offs_h64 * sl_h, lse_val, mask=h_mask)
+
+    @triton.jit
+    def _lsa_structured_ws_fwd_kernel(
+        Q_ptr,
+        K_ptr,
+        V_ptr,
+        O_ptr,
+        LSE_ptr,
+        sq_b,
+        sq_g,
+        sq_h,
+        sq_t,
+        sq_d,
+        sk_b,
+        sk_g,
+        sk_t,
+        sk_d,
+        sv_b,
+        sv_g,
+        sv_t,
+        sv_d,
+        so_b,
+        so_g,
+        so_h,
+        so_t,
+        so_d,
+        sl_b,
+        sl_g,
+        sl_h,
+        sl_t,
+        G,
+        TQ,
+        TK,
+        Q_BASE,
+        WIN,
+        NS,
+        SCALE,
+        HG: tl.constexpr,
+        D_HEAD: tl.constexpr,
+        BLOCK_Q: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Wave 2.3 query-tiled structured `Window + Sinks` forward kernel (zero BLOCK_H padding, L2 GQA swizzle)."""
+        pid_qh = tl.program_id(0)
+        bg = tl.program_id(1)
+        h_idx = pid_qh % HG
+        pid_q = pid_qh // HG
+        b_idx = bg // G
+        g_idx = bg % G
+
+        b64 = b_idx.to(tl.int64)
+        g64 = g_idx.to(tl.int64)
+        h64 = h_idx.to(tl.int64)
+
+        q_start = pid_q * BLOCK_Q
+        offs_q = q_start + tl.arange(0, BLOCK_Q)
+        offs_d = tl.arange(0, D_HEAD)
+        offs_k = tl.arange(0, BLOCK_K)
+        q_valid = offs_q < TQ
+        q_safe = tl.minimum(offs_q, TQ - 1).to(tl.int64)
+        offs_d64 = offs_d.to(tl.int64)
+
+        q_base = Q_ptr + b64 * sq_b + g64 * sq_g + h64 * sq_h
+        q_tile = tl.load(
+            q_base + q_safe[:, None] * sq_t + offs_d64[None, :] * sq_d,
+            mask=q_valid[:, None],
+            other=0.0,
+        )
+        k_base = K_ptr + b64 * sk_b + g64 * sk_g
+        v_base = V_ptr + b64 * sv_b + g64 * sv_g
+
+        m_i = tl.full([BLOCK_Q], -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros([BLOCK_Q], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_Q, D_HEAD], dtype=tl.float32)
+
+        qpos = Q_BASE + offs_q
+        win_lo = qpos - WIN + 1
+        qpos_min = Q_BASE + q_start
+        qpos_max = Q_BASE + tl.minimum(TQ - 1, q_start + BLOCK_Q - 1)
+
+        # Phase 1: Local causal sliding window
+        w_start = tl.maximum(0, qpos_min - WIN + 1)
+        w_end = tl.minimum(TK, qpos_max + 1)
+        for k0 in range(w_start, w_end, BLOCK_K):
+            k_offs = k0 + offs_k
+            k_in = k_offs < w_end
+            k_safe = tl.where(k_in, k_offs, 0).to(tl.int64)
+            k_tile = tl.load(
+                k_base + k_safe[:, None] * sk_t + offs_d64[None, :] * sk_d,
+                mask=k_in[:, None],
+                other=0.0,
+            )
+            v_tile = tl.load(
+                v_base + k_safe[:, None] * sv_t + offs_d64[None, :] * sv_d,
+                mask=k_in[:, None],
+                other=0.0,
+            )
+            qk = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32) * SCALE
+            m_win = (
+                q_valid[:, None]
+                & k_in[None, :]
+                & (k_offs[None, :] <= qpos[:, None])
+                & (k_offs[None, :] >= win_lo[:, None])
+            )
+            qk = tl.where(m_win, qk, -float("inf"))
+            m_ij = tl.max(qk, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            safe_m_i = tl.where(m_i > -1e30, m_i, 0.0)
+            safe_m_new = tl.where(m_new > -1e30, m_new, 0.0)
+            alpha = tl.where(m_i > -1e30, tl.exp(safe_m_i - safe_m_new), 0.0)
+            p = tl.where(m_win, tl.exp(qk - safe_m_new[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None] + tl.dot(p.to(v_tile.dtype), v_tile, out_dtype=tl.float32)
+            m_i = m_new
+
+        # Phase 2: Disjoint sink prefix [0, min(NS, TK, max(0, min(win_lo_max, qpos_max + 1))))
+        win_lo_max = qpos_max - WIN + 1
+        s_end = tl.minimum(tl.minimum(NS, TK), tl.maximum(0, tl.minimum(win_lo_max, qpos_max + 1)))
+        for k0 in range(0, s_end, BLOCK_K):
+            k_offs = k0 + offs_k
+            k_in = k_offs < s_end
+            k_safe = tl.where(k_in, k_offs, 0).to(tl.int64)
+            k_tile = tl.load(
+                k_base + k_safe[:, None] * sk_t + offs_d64[None, :] * sk_d,
+                mask=k_in[:, None],
+                other=0.0,
+            )
+            v_tile = tl.load(
+                v_base + k_safe[:, None] * sv_t + offs_d64[None, :] * sv_d,
+                mask=k_in[:, None],
+                other=0.0,
+            )
+            qk = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32) * SCALE
+            m_sink = (
+                q_valid[:, None]
+                & k_in[None, :]
+                & (k_offs[None, :] < win_lo[:, None])
+                & (k_offs[None, :] <= qpos[:, None])
+            )
+            qk = tl.where(m_sink, qk, -float("inf"))
+            m_ij = tl.max(qk, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            safe_m_i = tl.where(m_i > -1e30, m_i, 0.0)
+            safe_m_new = tl.where(m_new > -1e30, m_new, 0.0)
+            alpha = tl.where(m_i > -1e30, tl.exp(safe_m_i - safe_m_new), 0.0)
+            p = tl.where(m_sink, tl.exp(qk - safe_m_new[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None] + tl.dot(p.to(v_tile.dtype), v_tile, out_dtype=tl.float32)
+            m_i = m_new
+
+        inv_l = tl.where(l_i > 0.0, 1.0 / tl.where(l_i > 0.0, l_i, 1.0), 0.0)
+        o_tile = (acc * inv_l[:, None]).to(q_tile.dtype)
+        o_base = O_ptr + b64 * so_b + g64 * so_g + h64 * so_h
+        tl.store(
+            o_base + q_safe[:, None] * so_t + offs_d64[None, :] * so_d,
+            o_tile,
+            mask=q_valid[:, None],
+        )
+        lse_val = tl.where(l_i > 0.0, m_i + tl.log(tl.where(l_i > 0.0, l_i, 1.0)), -1e30)
+        lse_base = LSE_ptr + b64 * sl_b + g64 * sl_g + h64 * sl_h
+        tl.store(lse_base + q_safe * sl_t, lse_val, mask=q_valid)
+
+    @triton.jit
+    def _lsa_bucket_only_fwd_2q_kernel(
+        Q_ptr,
+        K_ptr,
+        V_ptr,
+        U_ptr,
+        ULEN_ptr,
+        O_ptr,
+        LSE_ptr,
+        sq_b,
+        sq_g,
+        sq_h,
+        sq_t,
+        sq_d,
+        sk_b,
+        sk_g,
+        sk_t,
+        sk_d,
+        sv_b,
+        sv_g,
+        sv_t,
+        sv_d,
+        su_b,
+        su_g,
+        su_p,
+        su_l,
+        sul_b,
+        sul_g,
+        sul_p,
+        so_b,
+        so_g,
+        so_h,
+        so_t,
+        so_d,
+        sl_b,
+        sl_g,
+        sl_h,
+        sl_t,
+        G,
+        TQ,
+        TK,
+        SCALE,
+        HG: tl.constexpr,
+        D_HEAD: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Wave 2.3 `2Q x 8H` pair-union bucket-only forward with fused exact LSE merge into `(O, LSE)`."""
+        pid_p = tl.program_id(0)
+        bg = tl.program_id(1)
+        b_idx = bg // G
+        g_idx = bg % G
+
+        b64 = b_idx.to(tl.int64)
+        g64 = g_idx.to(tl.int64)
+        pid_p64 = pid_p.to(tl.int64)
+
+        u_len = tl.load(ULEN_ptr + b64 * sul_b + g64 * sul_g + pid_p64 * sul_p)
+        if u_len > 0:
+            qi0 = pid_p * 2
+            qi1 = qi0 + 1
+            q1_valid = qi1 < TQ
+            qi1_safe = tl.minimum(qi1, TQ - 1)
+
+            offs_qh = tl.arange(0, 16)
+            is_q0 = offs_qh < 8
+            is_q1 = offs_qh >= 8
+            h_local = offs_qh & 7
+            qi_row = tl.where(is_q1, qi1_safe, qi0)
+            row_valid = (h_local < HG) & (is_q0 | q1_valid)
+
+            h64 = h_local.to(tl.int64)
+            qi_row64 = qi_row.to(tl.int64)
+            offs_d = tl.arange(0, D_HEAD)
+            offs_d64 = offs_d.to(tl.int64)
+            offs_k = tl.arange(0, BLOCK_K)
+
+            q_base = Q_ptr + b64 * sq_b + g64 * sq_g
+            q_tile = tl.load(
+                q_base + h64[:, None] * sq_h + qi_row64[:, None] * sq_t + offs_d64[None, :] * sq_d,
+                mask=row_valid[:, None],
+                other=0.0,
+            )
+            k_base = K_ptr + b64 * sk_b + g64 * sk_g
+            v_base = V_ptr + b64 * sv_b + g64 * sv_g
+            u_base = U_ptr + b64 * su_b + g64 * su_g + pid_p64 * su_p
+
+            m_i = tl.full([16], -float("inf"), dtype=tl.float32)
+            l_i = tl.zeros([16], dtype=tl.float32)
+            acc = tl.zeros([16, D_HEAD], dtype=tl.float32)
+
+            for j0 in range(0, u_len, BLOCK_K):
+                j_offs = j0 + offs_k
+                in_u = j_offs < u_len
+                packed_ids = tl.load(u_base + j_offs.to(tl.int64) * su_l, mask=in_u, other=-1)
+                valid_u = in_u & (packed_ids >= 0)
+                k_ids = packed_ids >> 2
+                tag = packed_ids & 3
+                valid_u = valid_u & (k_ids < TK)
+                valid_k0 = valid_u & ((tag & 1) != 0)
+                valid_k1 = valid_u & ((tag & 2) != 0) & q1_valid
+                k_safe = tl.where(valid_u, k_ids, 0).to(tl.int64)
+
+                k_tile = tl.load(
+                    k_base + k_safe[:, None] * sk_t + offs_d64[None, :] * sk_d,
+                    mask=valid_u[:, None],
+                    other=0.0,
+                )
+                v_tile = tl.load(
+                    v_base + k_safe[:, None] * sv_t + offs_d64[None, :] * sv_d,
+                    mask=valid_u[:, None],
+                    other=0.0,
+                )
+                qk = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32) * SCALE
+                key_for_row = (is_q0[:, None] & valid_k0[None, :]) | (is_q1[:, None] & valid_k1[None, :])
+                valid_rk = row_valid[:, None] & key_for_row
+                qk = tl.where(valid_rk, qk, -float("inf"))
+                m_ij = tl.max(qk, axis=1)
+                m_new = tl.maximum(m_i, m_ij)
+                safe_m_i = tl.where(m_i > -1e30, m_i, 0.0)
+                safe_m_new = tl.where(m_new > -1e30, m_new, 0.0)
+                alpha = tl.where(m_i > -1e30, tl.exp(safe_m_i - safe_m_new), 0.0)
+                p = tl.where(valid_rk, tl.exp(qk - safe_m_new[:, None]), 0.0)
+                l_i = l_i * alpha + tl.sum(p, axis=1)
+                acc = acc * alpha[:, None] + tl.dot(p.to(v_tile.dtype), v_tile, out_dtype=tl.float32)
+                m_i = m_new
+
+            # Fused exact LSE merge with (O_ws, LSE_ws)
+            has_bkt = l_i > 0.0
+            lse_bkt = tl.where(has_bkt, m_i + tl.log(tl.where(has_bkt, l_i, 1.0)), -1e30)
+            lse_ptrs = LSE_ptr + b64 * sl_b + g64 * sl_g + h64 * sl_h + qi_row64 * sl_t
+            o_ptrs = (
+                O_ptr
+                + b64 * so_b
+                + g64 * so_g
+                + h64[:, None] * so_h
+                + qi_row64[:, None] * so_t
+                + offs_d64[None, :] * so_d
+            )
+            lse_ws = tl.load(lse_ptrs, mask=row_valid, other=-1e30)
+            o_ws = tl.load(o_ptrs, mask=row_valid[:, None], other=0.0).to(tl.float32)
+
+            has_ws = lse_ws > -1e29
+            has_any = has_ws | has_bkt
+            m_tot = tl.maximum(lse_ws, lse_bkt)
+            safe_m = tl.where(has_any, m_tot, 0.0)
+            w_ws = tl.where(has_ws, tl.exp(tl.where(has_ws, lse_ws - safe_m, 0.0)), 0.0)
+            w_bkt_scale = tl.where(has_bkt, tl.exp(tl.where(has_bkt, m_i - safe_m, 0.0)), 0.0)
+            w_bkt = w_bkt_scale * l_i
+            denom = w_ws + w_bkt
+            inv_denom = tl.where(denom > 0.0, 1.0 / tl.where(denom > 0.0, denom, 1.0), 0.0)
+            o_tot = ((o_ws * w_ws[:, None] + acc * w_bkt_scale[:, None]) * inv_denom[:, None]).to(q_tile.dtype)
+            lse_tot = tl.where(has_any & (denom > 0.0), safe_m + tl.log(tl.where(denom > 0.0, denom, 1.0)), -1e30)
+
+            tl.store(o_ptrs, o_tot, mask=row_valid[:, None])
+            tl.store(lse_ptrs, lse_tot, mask=row_valid)
+
+    @triton.jit
+    def _lsa_bucket_only_fwd_1q_kernel(
+        Q_ptr,
+        K_ptr,
+        V_ptr,
+        MEM_ptr,
+        VLEN_ptr,
+        O_ptr,
+        LSE_ptr,
+        sq_b,
+        sq_g,
+        sq_h,
+        sq_t,
+        sq_d,
+        sk_b,
+        sk_g,
+        sk_t,
+        sk_d,
+        sv_b,
+        sv_g,
+        sv_t,
+        sv_d,
+        sm_b,
+        sm_g,
+        sm_t,
+        sm_l,
+        svl_b,
+        svl_g,
+        svl_t,
+        so_b,
+        so_g,
+        so_h,
+        so_t,
+        so_d,
+        sl_b,
+        sl_g,
+        sl_h,
+        sl_t,
+        G,
+        TK,
+        SCALE,
+        HG: tl.constexpr,
+        D_HEAD: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Wave 2.3 `1Q x BLOCK_H` bucket-only forward (for `HG > 8`) with `valid_len` bound + fused exact LSE merge."""
+        qi = tl.program_id(0)
+        bg = tl.program_id(1)
+        b_idx = bg // G
+        g_idx = bg % G
+
+        b64 = b_idx.to(tl.int64)
+        g64 = g_idx.to(tl.int64)
+        qi64 = qi.to(tl.int64)
+
+        v_len = tl.load(VLEN_ptr + b64 * svl_b + g64 * svl_g + qi64 * svl_t)
+        if v_len > 0:
+            offs_h = tl.arange(0, BLOCK_H)
+            offs_d = tl.arange(0, D_HEAD)
+            offs_k = tl.arange(0, BLOCK_K)
+            h_mask = offs_h < HG
+            offs_h64 = offs_h.to(tl.int64)
+            offs_d64 = offs_d.to(tl.int64)
+
+            q_base = Q_ptr + b64 * sq_b + g64 * sq_g + qi64 * sq_t
+            q_tile = tl.load(
+                q_base + offs_h64[:, None] * sq_h + offs_d64[None, :] * sq_d,
+                mask=h_mask[:, None],
+                other=0.0,
+            )
+            k_base = K_ptr + b64 * sk_b + g64 * sk_g
+            v_base = V_ptr + b64 * sv_b + g64 * sv_g
+            mem_base = MEM_ptr + b64 * sm_b + g64 * sm_g + qi64 * sm_t
+
+            m_i = tl.full([BLOCK_H], -float("inf"), dtype=tl.float32)
+            l_i = tl.zeros([BLOCK_H], dtype=tl.float32)
+            acc = tl.zeros([BLOCK_H, D_HEAD], dtype=tl.float32)
+
+            for j0 in range(0, v_len, BLOCK_K):
+                j_offs = j0 + offs_k
+                k_ids = tl.load(mem_base + j_offs.to(tl.int64) * sm_l, mask=j_offs < v_len, other=-1)
+                valid_b = (k_ids >= 0) & (k_ids < TK)
+                if tl.sum(valid_b.to(tl.int32), axis=0) > 0:
+                    k_safe = tl.where(valid_b, k_ids, 0).to(tl.int64)
+                    k_tile = tl.load(
+                        k_base + k_safe[:, None] * sk_t + offs_d64[None, :] * sk_d,
+                        mask=valid_b[:, None],
+                        other=0.0,
+                    )
+                    v_tile = tl.load(
+                        v_base + k_safe[:, None] * sv_t + offs_d64[None, :] * sv_d,
+                        mask=valid_b[:, None],
+                        other=0.0,
+                    )
+                    qk = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32) * SCALE
+                    qk = tl.where(valid_b[None, :], qk, -float("inf"))
+                    m_ij = tl.max(qk, axis=1)
+                    m_new = tl.maximum(m_i, m_ij)
+                    safe_m_i = tl.where(m_i > -1e30, m_i, 0.0)
+                    safe_m_new = tl.where(m_new > -1e30, m_new, 0.0)
+                    alpha = tl.where(m_i > -1e30, tl.exp(safe_m_i - safe_m_new), 0.0)
+                    p = tl.where(valid_b[None, :], tl.exp(qk - safe_m_new[:, None]), 0.0)
+                    l_i = l_i * alpha + tl.sum(p, axis=1)
+                    acc = acc * alpha[:, None] + tl.dot(p.to(v_tile.dtype), v_tile, out_dtype=tl.float32)
+                    m_i = m_new
+
+            has_bkt = l_i > 0.0
+            lse_bkt = tl.where(has_bkt, m_i + tl.log(tl.where(has_bkt, l_i, 1.0)), -1e30)
+            lse_ptrs = LSE_ptr + b64 * sl_b + g64 * sl_g + qi64 * sl_t + offs_h64 * sl_h
+            o_ptrs = O_ptr + b64 * so_b + g64 * so_g + qi64 * so_t + offs_h64[:, None] * so_h + offs_d64[None, :] * so_d
+            lse_ws = tl.load(lse_ptrs, mask=h_mask, other=-1e30)
+            o_ws = tl.load(o_ptrs, mask=h_mask[:, None], other=0.0).to(tl.float32)
+
+            has_ws = lse_ws > -1e29
+            has_any = has_ws | has_bkt
+            m_tot = tl.maximum(lse_ws, lse_bkt)
+            safe_m = tl.where(has_any, m_tot, 0.0)
+            w_ws = tl.where(has_ws, tl.exp(tl.where(has_ws, lse_ws - safe_m, 0.0)), 0.0)
+            w_bkt_scale = tl.where(has_bkt, tl.exp(tl.where(has_bkt, m_i - safe_m, 0.0)), 0.0)
+            w_bkt = w_bkt_scale * l_i
+            denom = w_ws + w_bkt
+            inv_denom = tl.where(denom > 0.0, 1.0 / tl.where(denom > 0.0, denom, 1.0), 0.0)
+            o_tot = ((o_ws * w_ws[:, None] + acc * w_bkt_scale[:, None]) * inv_denom[:, None]).to(q_tile.dtype)
+            lse_tot = tl.where(has_any & (denom > 0.0), safe_m + tl.log(tl.where(denom > 0.0, denom, 1.0)), -1e30)
+
+            tl.store(o_ptrs, o_tot, mask=h_mask[:, None])
+            tl.store(lse_ptrs, lse_tot, mask=h_mask)
 
     @triton.jit
     def _lsa_sparse_bwd_delta_kernel(
@@ -1802,6 +2375,7 @@ if _TRITON_AVAILABLE:
         K_ptr,
         V_ptr,
         MEM_ptr,
+        VLEN_ptr,
         DO_ptr,
         LSE_ptr,
         DELTA_ptr,
@@ -1825,6 +2399,9 @@ if _TRITON_AVAILABLE:
         sm_g,
         sm_t,
         sm_l,
+        svl_b,
+        svl_g,
+        svl_t,
         sdo_b,
         sdo_g,
         sdo_h,
@@ -1856,6 +2433,7 @@ if _TRITON_AVAILABLE:
         BLOCK_H: tl.constexpr,
         BLOCK_K: tl.constexpr,
         HAS_BUCKETS: tl.constexpr,
+        USE_VALID_LEN: tl.constexpr,
         COMPUTE_DQ: tl.constexpr,
         COMPUTE_DKV: tl.constexpr,
     ):
@@ -1889,6 +2467,7 @@ if _TRITON_AVAILABLE:
         )
         lse_base = LSE_ptr + b64 * sl_b + g64 * sl_g + qi64 * sl_t
         lse_h = tl.load(lse_base + offs_h64 * sl_h, mask=h_mask, other=0.0)
+        safe_lse_h = tl.where(lse_h > -1e29, lse_h, 0.0)
         delta_base = DELTA_ptr + b64 * sl_b + g64 * sl_g + qi64 * sl_t
         delta_h = tl.load(delta_base + offs_h64 * sl_h, mask=h_mask, other=0.0)
 
@@ -1921,11 +2500,11 @@ if _TRITON_AVAILABLE:
                 qk = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32) * SCALE
                 dp = tl.dot(do_tile, tl.trans(v_tile), out_dtype=tl.float32)
                 valid_hk = h_mask[:, None] & k_valid[None, :]
-                p = tl.where(valid_hk, tl.exp(qk - lse_h[:, None]), 0.0)
+                p = tl.where(valid_hk, tl.exp(qk - safe_lse_h[:, None]), 0.0)
                 ds = tl.where(valid_hk, p * (dp - delta_h[:, None]), 0.0)
                 dq_acc += tl.dot(ds.to(k_tile.dtype), k_tile, out_dtype=tl.float32)
 
-            s_end = tl.minimum(NS, tl.maximum(0, tl.minimum(win_lo, qpos + 1)))
+            s_end = tl.minimum(tl.minimum(NS, TK), tl.maximum(0, tl.minimum(win_lo, qpos + 1)))
             for k0 in range(0, s_end, BLOCK_K):
                 k_offs = k0 + offs_k
                 k_valid = k_offs < s_end
@@ -1943,7 +2522,7 @@ if _TRITON_AVAILABLE:
                 qk = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32) * SCALE
                 dp = tl.dot(do_tile, tl.trans(v_tile), out_dtype=tl.float32)
                 valid_hk = h_mask[:, None] & k_valid[None, :]
-                p = tl.where(valid_hk, tl.exp(qk - lse_h[:, None]), 0.0)
+                p = tl.where(valid_hk, tl.exp(qk - safe_lse_h[:, None]), 0.0)
                 ds = tl.where(valid_hk, p * (dp - delta_h[:, None]), 0.0)
                 dq_acc += tl.dot(ds.to(k_tile.dtype), k_tile, out_dtype=tl.float32)
 
@@ -1951,11 +2530,15 @@ if _TRITON_AVAILABLE:
             mem_base = MEM_ptr + b64 * sm_b + g64 * sm_g + qi64 * sm_t
             dk_base = DK_ptr + b64 * sdk_b + g64 * sdk_g
             dv_base = DV_ptr + b64 * sdk_b + g64 * sdk_g
-            for j0 in range(0, L_PACK, BLOCK_K):
+            if USE_VALID_LEN:  # noqa: SIM108 - Triton constexpr branch avoids dead tl.load
+                v_len = tl.load(VLEN_ptr + b64 * svl_b + g64 * svl_g + qi64 * svl_t)
+            else:
+                v_len = L_PACK
+            for j0 in range(0, v_len, BLOCK_K):
                 j_offs = j0 + offs_k
                 k_ids = tl.load(
                     mem_base + j_offs.to(tl.int64) * sm_l,
-                    mask=j_offs < L_PACK,
+                    mask=j_offs < v_len,
                     other=-1,
                 )
                 valid_b = (k_ids >= 0) & (k_ids < TK)
@@ -1974,7 +2557,7 @@ if _TRITON_AVAILABLE:
                     qk = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32) * SCALE
                     dp = tl.dot(do_tile, tl.trans(v_tile), out_dtype=tl.float32)
                     valid_hk = h_mask[:, None] & valid_b[None, :]
-                    p = tl.where(valid_hk, tl.exp(qk - lse_h[:, None]), 0.0)
+                    p = tl.where(valid_hk, tl.exp(qk - safe_lse_h[:, None]), 0.0)
                     ds = tl.where(valid_hk, p * (dp - delta_h[:, None]), 0.0)
                     if COMPUTE_DQ:
                         dq_acc += tl.dot(ds.to(k_tile.dtype), k_tile, out_dtype=tl.float32)
@@ -2000,6 +2583,501 @@ if _TRITON_AVAILABLE:
                 (dq_acc * SCALE).to(q_tile.dtype),
                 mask=h_mask[:, None],
             )
+
+    @triton.jit
+    def _lsa_structured_ws_bwd_dq_kernel(
+        Q_ptr,
+        K_ptr,
+        V_ptr,
+        DO_ptr,
+        LSE_ptr,
+        DELTA_ptr,
+        DQ_ptr,
+        sq_b,
+        sq_g,
+        sq_h,
+        sq_t,
+        sq_d,
+        sk_b,
+        sk_g,
+        sk_t,
+        sk_d,
+        sv_b,
+        sv_g,
+        sv_t,
+        sv_d,
+        sdo_b,
+        sdo_g,
+        sdo_h,
+        sdo_t,
+        sdo_d,
+        sl_b,
+        sl_g,
+        sl_h,
+        sl_t,
+        sdq_b,
+        sdq_g,
+        sdq_h,
+        sdq_t,
+        sdq_d,
+        G,
+        TQ,
+        TK,
+        Q_BASE,
+        WIN,
+        NS,
+        SCALE,
+        HG: tl.constexpr,
+        D_HEAD: tl.constexpr,
+        BLOCK_Q: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Wave 2.3 query-tiled structured `Window + Sinks` dQ backward kernel (`num_stages=2`, <=99 KB SMEM)."""
+        pid_qh = tl.program_id(0)
+        bg = tl.program_id(1)
+        h_idx = pid_qh % HG
+        pid_q = pid_qh // HG
+        b_idx = bg // G
+        g_idx = bg % G
+
+        b64 = b_idx.to(tl.int64)
+        g64 = g_idx.to(tl.int64)
+        h64 = h_idx.to(tl.int64)
+
+        q_start = pid_q * BLOCK_Q
+        offs_q = q_start + tl.arange(0, BLOCK_Q)
+        offs_d = tl.arange(0, D_HEAD)
+        offs_k = tl.arange(0, BLOCK_K)
+        q_valid = offs_q < TQ
+        q_safe = tl.minimum(offs_q, TQ - 1).to(tl.int64)
+        offs_d64 = offs_d.to(tl.int64)
+
+        q_base = Q_ptr + b64 * sq_b + g64 * sq_g + h64 * sq_h
+        q_tile = tl.load(
+            q_base + q_safe[:, None] * sq_t + offs_d64[None, :] * sq_d,
+            mask=q_valid[:, None],
+            other=0.0,
+        )
+        do_base = DO_ptr + b64 * sdo_b + g64 * sdo_g + h64 * sdo_h
+        do_tile = tl.load(
+            do_base + q_safe[:, None] * sdo_t + offs_d64[None, :] * sdo_d,
+            mask=q_valid[:, None],
+            other=0.0,
+        )
+        lse_base = LSE_ptr + b64 * sl_b + g64 * sl_g + h64 * sl_h
+        lse_q = tl.load(lse_base + q_safe * sl_t, mask=q_valid, other=0.0)
+        safe_lse = tl.where(lse_q > -1e29, lse_q, 0.0)
+        delta_base = DELTA_ptr + b64 * sl_b + g64 * sl_g + h64 * sl_h
+        delta_q = tl.load(delta_base + q_safe * sl_t, mask=q_valid, other=0.0)
+
+        k_base = K_ptr + b64 * sk_b + g64 * sk_g
+        v_base = V_ptr + b64 * sv_b + g64 * sv_g
+
+        dq_acc = tl.zeros([BLOCK_Q, D_HEAD], dtype=tl.float32)
+
+        qpos = Q_BASE + offs_q
+        win_lo = qpos - WIN + 1
+        qpos_min = Q_BASE + q_start
+        qpos_max = Q_BASE + tl.minimum(TQ - 1, q_start + BLOCK_Q - 1)
+
+        # Phase 1: Structured window dQ
+        w_start = tl.maximum(0, qpos_min - WIN + 1)
+        w_end = tl.minimum(TK, qpos_max + 1)
+        for k0 in range(w_start, w_end, BLOCK_K):
+            k_offs = k0 + offs_k
+            k_in = k_offs < w_end
+            k_safe = tl.where(k_in, k_offs, 0).to(tl.int64)
+            k_tile = tl.load(
+                k_base + k_safe[:, None] * sk_t + offs_d64[None, :] * sk_d,
+                mask=k_in[:, None],
+                other=0.0,
+            )
+            v_tile = tl.load(
+                v_base + k_safe[:, None] * sv_t + offs_d64[None, :] * sv_d,
+                mask=k_in[:, None],
+                other=0.0,
+            )
+            qk = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32) * SCALE
+            dp = tl.dot(do_tile, tl.trans(v_tile), out_dtype=tl.float32)
+            m_win = (
+                q_valid[:, None]
+                & k_in[None, :]
+                & (k_offs[None, :] <= qpos[:, None])
+                & (k_offs[None, :] >= win_lo[:, None])
+            )
+            p = tl.where(m_win, tl.exp(qk - safe_lse[:, None]), 0.0)
+            ds = tl.where(m_win, p * (dp - delta_q[:, None]), 0.0)
+            dq_acc += tl.dot(ds.to(k_tile.dtype), k_tile, out_dtype=tl.float32)
+
+        # Phase 2: Disjoint sinks dQ
+        win_lo_max = qpos_max - WIN + 1
+        s_end = tl.minimum(tl.minimum(NS, TK), tl.maximum(0, tl.minimum(win_lo_max, qpos_max + 1)))
+        for k0 in range(0, s_end, BLOCK_K):
+            k_offs = k0 + offs_k
+            k_in = k_offs < s_end
+            k_safe = tl.where(k_in, k_offs, 0).to(tl.int64)
+            k_tile = tl.load(
+                k_base + k_safe[:, None] * sk_t + offs_d64[None, :] * sk_d,
+                mask=k_in[:, None],
+                other=0.0,
+            )
+            v_tile = tl.load(
+                v_base + k_safe[:, None] * sv_t + offs_d64[None, :] * sv_d,
+                mask=k_in[:, None],
+                other=0.0,
+            )
+            qk = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32) * SCALE
+            dp = tl.dot(do_tile, tl.trans(v_tile), out_dtype=tl.float32)
+            m_sink = (
+                q_valid[:, None]
+                & k_in[None, :]
+                & (k_offs[None, :] < win_lo[:, None])
+                & (k_offs[None, :] <= qpos[:, None])
+            )
+            p = tl.where(m_sink, tl.exp(qk - safe_lse[:, None]), 0.0)
+            ds = tl.where(m_sink, p * (dp - delta_q[:, None]), 0.0)
+            dq_acc += tl.dot(ds.to(k_tile.dtype), k_tile, out_dtype=tl.float32)
+
+        dq_base = DQ_ptr + b64 * sdq_b + g64 * sdq_g + h64 * sdq_h
+        tl.store(
+            dq_base + q_safe[:, None] * sdq_t + offs_d64[None, :] * sdq_d,
+            (dq_acc * SCALE).to(q_tile.dtype),
+            mask=q_valid[:, None],
+        )
+
+    @triton.jit
+    def _lsa_bucket_only_bwd_2q_kernel(
+        Q_ptr,
+        K_ptr,
+        V_ptr,
+        U_ptr,
+        ULEN_ptr,
+        DO_ptr,
+        LSE_ptr,
+        DELTA_ptr,
+        DQ_ptr,
+        DK_ptr,
+        DV_ptr,
+        sq_b,
+        sq_g,
+        sq_h,
+        sq_t,
+        sq_d,
+        sk_b,
+        sk_g,
+        sk_t,
+        sk_d,
+        sv_b,
+        sv_g,
+        sv_t,
+        sv_d,
+        su_b,
+        su_g,
+        su_p,
+        su_l,
+        sul_b,
+        sul_g,
+        sul_p,
+        sdo_b,
+        sdo_g,
+        sdo_h,
+        sdo_t,
+        sdo_d,
+        sl_b,
+        sl_g,
+        sl_h,
+        sl_t,
+        sdq_b,
+        sdq_g,
+        sdq_h,
+        sdq_t,
+        sdq_d,
+        sdk_b,
+        sdk_g,
+        sdk_t,
+        sdk_d,
+        G,
+        TQ,
+        TK,
+        SCALE,
+        HG: tl.constexpr,
+        D_HEAD: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        COMPUTE_DQ: tl.constexpr,
+        COMPUTE_DKV: tl.constexpr,
+    ):
+        """Wave 2.3 `2Q x 8H` pair-union bucket-only backward (`num_stages=2`, tight `u_len`, 2x fewer atomics)."""
+        pid_p = tl.program_id(0)
+        bg = tl.program_id(1)
+        b_idx = bg // G
+        g_idx = bg % G
+
+        b64 = b_idx.to(tl.int64)
+        g64 = g_idx.to(tl.int64)
+        pid_p64 = pid_p.to(tl.int64)
+
+        u_len = tl.load(ULEN_ptr + b64 * sul_b + g64 * sul_g + pid_p64 * sul_p)
+        if u_len > 0:
+            qi0 = pid_p * 2
+            qi1 = qi0 + 1
+            q1_valid = qi1 < TQ
+            qi1_safe = tl.minimum(qi1, TQ - 1)
+
+            offs_qh = tl.arange(0, 16)
+            is_q0 = offs_qh < 8
+            is_q1 = offs_qh >= 8
+            h_local = offs_qh & 7
+            qi_row = tl.where(is_q1, qi1_safe, qi0)
+            row_valid = (h_local < HG) & (is_q0 | q1_valid)
+
+            h64 = h_local.to(tl.int64)
+            qi_row64 = qi_row.to(tl.int64)
+            offs_d = tl.arange(0, D_HEAD)
+            offs_d64 = offs_d.to(tl.int64)
+            offs_k = tl.arange(0, BLOCK_K)
+
+            q_base = Q_ptr + b64 * sq_b + g64 * sq_g
+            q_tile = tl.load(
+                q_base + h64[:, None] * sq_h + qi_row64[:, None] * sq_t + offs_d64[None, :] * sq_d,
+                mask=row_valid[:, None],
+                other=0.0,
+            )
+            do_base = DO_ptr + b64 * sdo_b + g64 * sdo_g
+            do_tile = tl.load(
+                do_base + h64[:, None] * sdo_h + qi_row64[:, None] * sdo_t + offs_d64[None, :] * sdo_d,
+                mask=row_valid[:, None],
+                other=0.0,
+            )
+            lse_row = tl.load(
+                LSE_ptr + b64 * sl_b + g64 * sl_g + h64 * sl_h + qi_row64 * sl_t,
+                mask=row_valid,
+                other=0.0,
+            )
+            safe_lse = tl.where(lse_row > -1e29, lse_row, 0.0)
+            delta_row = tl.load(
+                DELTA_ptr + b64 * sl_b + g64 * sl_g + h64 * sl_h + qi_row64 * sl_t,
+                mask=row_valid,
+                other=0.0,
+            )
+
+            k_base = K_ptr + b64 * sk_b + g64 * sk_g
+            v_base = V_ptr + b64 * sv_b + g64 * sv_g
+            u_base = U_ptr + b64 * su_b + g64 * su_g + pid_p64 * su_p
+            dk_base = DK_ptr + b64 * sdk_b + g64 * sdk_g
+            dv_base = DV_ptr + b64 * sdk_b + g64 * sdk_g
+
+            dq_acc = tl.zeros([16, D_HEAD], dtype=tl.float32)
+
+            for j0 in range(0, u_len, BLOCK_K):
+                j_offs = j0 + offs_k
+                in_u = j_offs < u_len
+                packed_ids = tl.load(u_base + j_offs.to(tl.int64) * su_l, mask=in_u, other=-1)
+                valid_u = in_u & (packed_ids >= 0)
+                k_ids = packed_ids >> 2
+                tag = packed_ids & 3
+                valid_u = valid_u & (k_ids < TK)
+                valid_k0 = valid_u & ((tag & 1) != 0)
+                valid_k1 = valid_u & ((tag & 2) != 0) & q1_valid
+                k_safe = tl.where(valid_u, k_ids, 0).to(tl.int64)
+
+                k_tile = tl.load(
+                    k_base + k_safe[:, None] * sk_t + offs_d64[None, :] * sk_d,
+                    mask=valid_u[:, None],
+                    other=0.0,
+                )
+                v_tile = tl.load(
+                    v_base + k_safe[:, None] * sv_t + offs_d64[None, :] * sv_d,
+                    mask=valid_u[:, None],
+                    other=0.0,
+                )
+                qk = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32) * SCALE
+                dp = tl.dot(do_tile, tl.trans(v_tile), out_dtype=tl.float32)
+                key_for_row = (is_q0[:, None] & valid_k0[None, :]) | (is_q1[:, None] & valid_k1[None, :])
+                valid_rk = row_valid[:, None] & key_for_row
+                p = tl.where(valid_rk, tl.exp(qk - safe_lse[:, None]), 0.0)
+                ds = tl.where(valid_rk, p * (dp - delta_row[:, None]), 0.0)
+                if COMPUTE_DQ:
+                    dq_acc += tl.dot(ds.to(k_tile.dtype), k_tile, out_dtype=tl.float32)
+                if COMPUTE_DKV:
+                    dv_b = tl.dot(tl.trans(p.to(do_tile.dtype)), do_tile, out_dtype=tl.float32)
+                    tl.atomic_add(
+                        dv_base + k_safe[:, None] * sdk_t + offs_d64[None, :] * sdk_d,
+                        dv_b,
+                        mask=valid_u[:, None],
+                    )
+                    dk_b = tl.dot(tl.trans(ds.to(q_tile.dtype)), q_tile, out_dtype=tl.float32) * SCALE
+                    tl.atomic_add(
+                        dk_base + k_safe[:, None] * sdk_t + offs_d64[None, :] * sdk_d,
+                        dk_b,
+                        mask=valid_u[:, None],
+                    )
+
+            if COMPUTE_DQ:
+                dq_ptrs = (
+                    DQ_ptr
+                    + b64 * sdq_b
+                    + g64 * sdq_g
+                    + h64[:, None] * sdq_h
+                    + qi_row64[:, None] * sdq_t
+                    + offs_d64[None, :] * sdq_d
+                )
+                dq_prev = tl.load(dq_ptrs, mask=row_valid[:, None], other=0.0).to(tl.float32)
+                tl.store(dq_ptrs, (dq_prev + dq_acc * SCALE).to(q_tile.dtype), mask=row_valid[:, None])
+
+    @triton.jit
+    def _lsa_bucket_only_bwd_1q_kernel(
+        Q_ptr,
+        K_ptr,
+        V_ptr,
+        MEM_ptr,
+        VLEN_ptr,
+        DO_ptr,
+        LSE_ptr,
+        DELTA_ptr,
+        DQ_ptr,
+        DK_ptr,
+        DV_ptr,
+        sq_b,
+        sq_g,
+        sq_h,
+        sq_t,
+        sq_d,
+        sk_b,
+        sk_g,
+        sk_t,
+        sk_d,
+        sv_b,
+        sv_g,
+        sv_t,
+        sv_d,
+        sm_b,
+        sm_g,
+        sm_t,
+        sm_l,
+        svl_b,
+        svl_g,
+        svl_t,
+        sdo_b,
+        sdo_g,
+        sdo_h,
+        sdo_t,
+        sdo_d,
+        sl_b,
+        sl_g,
+        sl_h,
+        sl_t,
+        sdq_b,
+        sdq_g,
+        sdq_h,
+        sdq_t,
+        sdq_d,
+        sdk_b,
+        sdk_g,
+        sdk_t,
+        sdk_d,
+        G,
+        TK,
+        SCALE,
+        HG: tl.constexpr,
+        D_HEAD: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        COMPUTE_DQ: tl.constexpr,
+        COMPUTE_DKV: tl.constexpr,
+    ):
+        """Wave 2.3 `1Q x BLOCK_H` bucket-only backward (for `HG > 8`) with `valid_len` bound + `num_stages=2`."""
+        qi = tl.program_id(0)
+        bg = tl.program_id(1)
+        b_idx = bg // G
+        g_idx = bg % G
+
+        b64 = b_idx.to(tl.int64)
+        g64 = g_idx.to(tl.int64)
+        qi64 = qi.to(tl.int64)
+
+        v_len = tl.load(VLEN_ptr + b64 * svl_b + g64 * svl_g + qi64 * svl_t)
+        if v_len > 0:
+            offs_h = tl.arange(0, BLOCK_H)
+            offs_d = tl.arange(0, D_HEAD)
+            offs_k = tl.arange(0, BLOCK_K)
+            h_mask = offs_h < HG
+            offs_h64 = offs_h.to(tl.int64)
+            offs_d64 = offs_d.to(tl.int64)
+
+            q_base = Q_ptr + b64 * sq_b + g64 * sq_g + qi64 * sq_t
+            q_tile = tl.load(
+                q_base + offs_h64[:, None] * sq_h + offs_d64[None, :] * sq_d,
+                mask=h_mask[:, None],
+                other=0.0,
+            )
+            do_base = DO_ptr + b64 * sdo_b + g64 * sdo_g + qi64 * sdo_t
+            do_tile = tl.load(
+                do_base + offs_h64[:, None] * sdo_h + offs_d64[None, :] * sdo_d,
+                mask=h_mask[:, None],
+                other=0.0,
+            )
+            lse_h = tl.load(LSE_ptr + b64 * sl_b + g64 * sl_g + qi64 * sl_t + offs_h64 * sl_h, mask=h_mask, other=0.0)
+            safe_lse_h = tl.where(lse_h > -1e29, lse_h, 0.0)
+            delta_h = tl.load(
+                DELTA_ptr + b64 * sl_b + g64 * sl_g + qi64 * sl_t + offs_h64 * sl_h, mask=h_mask, other=0.0
+            )
+
+            k_base = K_ptr + b64 * sk_b + g64 * sk_g
+            v_base = V_ptr + b64 * sv_b + g64 * sv_g
+            mem_base = MEM_ptr + b64 * sm_b + g64 * sm_g + qi64 * sm_t
+            dk_base = DK_ptr + b64 * sdk_b + g64 * sdk_g
+            dv_base = DV_ptr + b64 * sdk_b + g64 * sdk_g
+
+            dq_acc = tl.zeros([BLOCK_H, D_HEAD], dtype=tl.float32)
+
+            for j0 in range(0, v_len, BLOCK_K):
+                j_offs = j0 + offs_k
+                k_ids = tl.load(mem_base + j_offs.to(tl.int64) * sm_l, mask=j_offs < v_len, other=-1)
+                valid_b = (k_ids >= 0) & (k_ids < TK)
+                if tl.sum(valid_b.to(tl.int32), axis=0) > 0:
+                    k_safe = tl.where(valid_b, k_ids, 0).to(tl.int64)
+                    k_tile = tl.load(
+                        k_base + k_safe[:, None] * sk_t + offs_d64[None, :] * sk_d,
+                        mask=valid_b[:, None],
+                        other=0.0,
+                    )
+                    v_tile = tl.load(
+                        v_base + k_safe[:, None] * sv_t + offs_d64[None, :] * sv_d,
+                        mask=valid_b[:, None],
+                        other=0.0,
+                    )
+                    qk = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32) * SCALE
+                    dp = tl.dot(do_tile, tl.trans(v_tile), out_dtype=tl.float32)
+                    valid_hk = h_mask[:, None] & valid_b[None, :]
+                    p = tl.where(valid_hk, tl.exp(qk - safe_lse_h[:, None]), 0.0)
+                    ds = tl.where(valid_hk, p * (dp - delta_h[:, None]), 0.0)
+                    if COMPUTE_DQ:
+                        dq_acc += tl.dot(ds.to(k_tile.dtype), k_tile, out_dtype=tl.float32)
+                    if COMPUTE_DKV:
+                        dv_b = tl.dot(tl.trans(p.to(do_tile.dtype)), do_tile, out_dtype=tl.float32)
+                        tl.atomic_add(
+                            dv_base + k_safe[:, None] * sdk_t + offs_d64[None, :] * sdk_d,
+                            dv_b,
+                            mask=valid_b[:, None],
+                        )
+                        dk_b = tl.dot(tl.trans(ds.to(q_tile.dtype)), q_tile, out_dtype=tl.float32) * SCALE
+                        tl.atomic_add(
+                            dk_base + k_safe[:, None] * sdk_t + offs_d64[None, :] * sdk_d,
+                            dk_b,
+                            mask=valid_b[:, None],
+                        )
+
+            if COMPUTE_DQ:
+                dq_ptrs = (
+                    DQ_ptr
+                    + b64 * sdq_b
+                    + g64 * sdq_g
+                    + qi64 * sdq_t
+                    + offs_h64[:, None] * sdq_h
+                    + offs_d64[None, :] * sdq_d
+                )
+                dq_prev = tl.load(dq_ptrs, mask=h_mask[:, None], other=0.0).to(tl.float32)
+                tl.store(dq_ptrs, (dq_prev + dq_acc * SCALE).to(q_tile.dtype), mask=h_mask[:, None])
 
     @triton.jit
     def _lsa_sparse_attn_bwd_dkv_win_kernel(
@@ -2106,10 +3184,11 @@ if _TRITON_AVAILABLE:
                     other=0.0,
                 )
                 lse_q = tl.load(lse_bg + h64 * sl_h + q64 * sl_t, mask=q_valid, other=0.0)
+                safe_lse_q = tl.where(lse_q > -1e29, lse_q, 0.0)
                 del_q = tl.load(del_bg + h64 * sl_h + q64 * sl_t, mask=q_valid, other=0.0)
                 qk = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32) * SCALE
                 dp = tl.dot(do_tile, tl.trans(v_tile), out_dtype=tl.float32)
-                p = tl.where(m_win, tl.exp(qk - lse_q[:, None]), 0.0)
+                p = tl.where(m_win, tl.exp(qk - safe_lse_q[:, None]), 0.0)
                 ds = tl.where(m_win, p * (dp - del_q[:, None]), 0.0)
                 dv_acc += tl.dot(tl.trans(p.to(do_tile.dtype)), do_tile, out_dtype=tl.float32)
                 dk_acc += tl.dot(tl.trans(ds.to(q_tile.dtype)), q_tile, out_dtype=tl.float32)
@@ -2230,10 +3309,11 @@ if _TRITON_AVAILABLE:
                         other=0.0,
                     )
                     lse_q = tl.load(lse_bg + h64 * sl_h + q64 * sl_t, mask=q_valid, other=0.0)
+                    safe_lse_q = tl.where(lse_q > -1e29, lse_q, 0.0)
                     del_q = tl.load(del_bg + h64 * sl_h + q64 * sl_t, mask=q_valid, other=0.0)
                     qk = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32) * SCALE
                     dp = tl.dot(do_tile, tl.trans(v_tile), out_dtype=tl.float32)
-                    p = tl.where(m_sink, tl.exp(qk - lse_q[:, None]), 0.0)
+                    p = tl.where(m_sink, tl.exp(qk - safe_lse_q[:, None]), 0.0)
                     ds = tl.where(m_sink, p * (dp - del_q[:, None]), 0.0)
                     dv_acc += tl.dot(tl.trans(p.to(do_tile.dtype)), do_tile, out_dtype=tl.float32)
                     dk_acc += tl.dot(tl.trans(ds.to(q_tile.dtype)), q_tile, out_dtype=tl.float32)
@@ -2439,7 +3519,12 @@ if _TRITON_AVAILABLE:
 
 
 class _TritonSparseGatherAttnFn(torch.autograd.Function):
-    """Fused zero-materialization Triton Sparse-Gather FlashAttention (`per_head=False`, CUDA bf16/fp16)."""
+    """Fused zero-materialization Triton Sparse-Gather FlashAttention (`per_head=False`, CUDA bf16/fp16).
+
+    Wave 2.3 (`sm_120`) splits structured `Window + Sinks` (query-tiled `BLOCK_Q=32/64` with L2 GQA swizzle)
+    from gathered bucket attention (`2Q x 8H` pair-union with tight `u_len` bound + fused exact LSE merge)
+    while retaining a single-launch `valid_len`-bounded decode fast path (`TQ < 16` / `TQ == 1`).
+    """
 
     @staticmethod
     def forward(  # type: ignore[override]
@@ -2461,58 +3546,179 @@ class _TritonSparseGatherAttnFn(torch.autograd.Function):
         tk = kc.shape[2]
         l_pack = int(mc.shape[-1])
         has_buckets = l_pack > 0
-        mem_arg = mc if has_buckets else torch.empty((1,), device=qc.device, dtype=torch.int32)
-        sm_b, sm_g, sm_t, sm_l = mc.stride() if has_buckets else (0, 0, 0, 0)
 
         out = torch.empty_like(qc)
         lse = torch.empty((b, g, hg, tq), device=qc.device, dtype=torch.float32)
+        empty_i32 = torch.empty((1,), device=qc.device, dtype=torch.int32)
 
-        block_h = max(16, triton.next_power_of_2(hg))
-        block_k = 32
-        grid = (tq, b * g)
-        _lsa_sparse_attn_fwd_kernel[grid](
-            qc,
-            kc,
-            vc,
-            mem_arg,
-            out,
-            lse,
-            *qc.stride(),
-            *kc.stride(),
-            *vc.stride(),
-            sm_b,
-            sm_g,
-            sm_t,
-            sm_l,
-            *out.stride(),
-            *lse.stride(),
-            g,
-            tq,
-            tk,
-            int(q_base_pos),
-            int(win),
-            int(ns),
-            l_pack,
-            float(scaling),
-            HG=hg,
-            D_HEAD=dh,
-            BLOCK_H=block_h,
-            BLOCK_K=block_k,
-            HAS_BUCKETS=has_buckets,
-            num_warps=4,
-            num_stages=2,
-        )
+        split_mode_env = _env_tri_mode("QLOOP_W2_DLSA_SPLIT", default="auto")
+        use_split = _should_use_w2_dlsa_split(tq)
 
-        ctx.save_for_backward(qc, kc, vc, mc, out, lse)
+        if use_split:
+            bq_ws = 32 if dh >= 256 else 64
+            bk_ws = 32
+            ws_grid = (triton.cdiv(tq, bq_ws) * hg, b * g)
+            _lsa_structured_ws_fwd_kernel[ws_grid](
+                qc,
+                kc,
+                vc,
+                out,
+                lse,
+                *qc.stride(),
+                *kc.stride(),
+                *vc.stride(),
+                *out.stride(),
+                *lse.stride(),
+                g,
+                tq,
+                tk,
+                int(q_base_pos),
+                int(win),
+                int(ns),
+                float(scaling),
+                HG=hg,
+                D_HEAD=dh,
+                BLOCK_Q=bq_ws,
+                BLOCK_K=bk_ws,
+                num_warps=4,
+                num_stages=2,
+            )
+
+            if not has_buckets:
+                aux_mem = empty_i32
+                aux_len = empty_i32
+                bkt_mode = "split_none"
+            elif hg <= 8 and tq >= 2:
+                u_packed, u_len = _build_pair_union_mem_table(mc, tk)
+                n_pairs = int(u_len.shape[-1])
+                _lsa_bucket_only_fwd_2q_kernel[(n_pairs, b * g)](
+                    qc,
+                    kc,
+                    vc,
+                    u_packed,
+                    u_len,
+                    out,
+                    lse,
+                    *qc.stride(),
+                    *kc.stride(),
+                    *vc.stride(),
+                    *u_packed.stride(),
+                    *u_len.stride(),
+                    *out.stride(),
+                    *lse.stride(),
+                    g,
+                    tq,
+                    tk,
+                    float(scaling),
+                    HG=hg,
+                    D_HEAD=dh,
+                    BLOCK_K=32,
+                    num_warps=4,
+                    num_stages=2,
+                )
+                aux_mem = u_packed
+                aux_len = u_len
+                bkt_mode = "split_2q"
+            else:
+                valid_lens = _compute_sparse_valid_lens(mc, tk).contiguous()
+                block_h = max(16, triton.next_power_of_2(hg))
+                _lsa_bucket_only_fwd_1q_kernel[(tq, b * g)](
+                    qc,
+                    kc,
+                    vc,
+                    mc,
+                    valid_lens,
+                    out,
+                    lse,
+                    *qc.stride(),
+                    *kc.stride(),
+                    *vc.stride(),
+                    *mc.stride(),
+                    *valid_lens.stride(),
+                    *out.stride(),
+                    *lse.stride(),
+                    g,
+                    tk,
+                    float(scaling),
+                    HG=hg,
+                    D_HEAD=dh,
+                    BLOCK_H=block_h,
+                    BLOCK_K=32,
+                    num_warps=4,
+                    num_stages=2,
+                )
+                aux_mem = mc
+                aux_len = valid_lens
+                bkt_mode = "split_1q"
+        else:
+            # Single-launch decode fast path (`TQ < 16` in auto or `TQ == 1` in forced split) or legacy A/B (`=0`)
+            use_vlen = has_buckets and (split_mode_env != "0")
+            mem_arg = mc if has_buckets else empty_i32
+            sm_b, sm_g, sm_t, sm_l = mc.stride() if has_buckets else (0, 0, 0, 0)
+            if use_vlen:
+                valid_lens = _compute_sparse_valid_lens(mc, tk).contiguous()
+                vlen_arg = valid_lens
+                svl_b, svl_g, svl_t = valid_lens.stride()
+                bkt_mode = "unified_vlen"
+            else:
+                vlen_arg = empty_i32
+                svl_b, svl_g, svl_t = (0, 0, 0)
+                bkt_mode = "unified_legacy"
+
+            block_h = max(16, triton.next_power_of_2(hg))
+            block_k = 32
+            _lsa_sparse_attn_fwd_kernel[(tq, b * g)](
+                qc,
+                kc,
+                vc,
+                mem_arg,
+                vlen_arg,
+                out,
+                lse,
+                *qc.stride(),
+                *kc.stride(),
+                *vc.stride(),
+                sm_b,
+                sm_g,
+                sm_t,
+                sm_l,
+                svl_b,
+                svl_g,
+                svl_t,
+                *out.stride(),
+                *lse.stride(),
+                g,
+                tq,
+                tk,
+                int(q_base_pos),
+                int(win),
+                int(ns),
+                l_pack,
+                float(scaling),
+                HG=hg,
+                D_HEAD=dh,
+                BLOCK_H=block_h,
+                BLOCK_K=block_k,
+                HAS_BUCKETS=has_buckets,
+                USE_VALID_LEN=use_vlen,
+                num_warps=4,
+                num_stages=2,
+            )
+            aux_mem = mc if has_buckets else empty_i32
+            aux_len = vlen_arg
+
+        ctx.save_for_backward(qc, kc, vc, aux_mem, aux_len, out, lse)
         ctx.q_base_pos = int(q_base_pos)
         ctx.win = int(win)
         ctx.ns = int(ns)
         ctx.scaling = float(scaling)
+        ctx.l_pack = l_pack
+        ctx.bkt_mode = bkt_mode
         return out
 
     @staticmethod
     def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Tensor | None, ...]:  # type: ignore[override]
-        qc, kc, vc, mc, out, lse = ctx.saved_tensors
+        qc, kc, vc, aux_mem, aux_len, out, lse = ctx.saved_tensors
         need_q = bool(ctx.needs_input_grad[0])
         need_k = bool(ctx.needs_input_grad[1])
         need_v = bool(ctx.needs_input_grad[2])
@@ -2527,10 +3733,9 @@ class _TritonSparseGatherAttnFn(torch.autograd.Function):
         win: int = ctx.win
         ns: int = ctx.ns
         scaling: float = ctx.scaling
-        l_pack = int(mc.shape[-1])
+        l_pack: int = ctx.l_pack
+        bkt_mode: str = ctx.bkt_mode
         has_buckets = l_pack > 0
-        mem_arg = mc if has_buckets else torch.empty((1,), device=qc.device, dtype=torch.int32)
-        sm_b, sm_g, sm_t, sm_l = mc.stride() if has_buckets else (0, 0, 0, 0)
 
         delta = torch.empty_like(lse)
         block_t_del = 64
@@ -2559,53 +3764,171 @@ class _TritonSparseGatherAttnFn(torch.autograd.Function):
         dv_arg = dv_fp32 if dv_fp32 is not None else torch.empty((1,), device=qc.device, dtype=torch.float32)
         sdk = dk_fp32.stride() if dk_fp32 is not None else (0, 0, 0, 0)
 
-        block_h = max(16, triton.next_power_of_2(hg))
-        block_k = 32
-        if need_q or (need_kv and has_buckets):
-            _lsa_sparse_attn_bwd_dq_and_buckets_kernel[(tq, b * g)](
-                qc,
-                kc,
-                vc,
-                mem_arg,
-                do,
-                lse,
-                delta,
-                dq_arg,
-                dk_arg,
-                dv_arg,
-                *qc.stride(),
-                *kc.stride(),
-                *vc.stride(),
-                sm_b,
-                sm_g,
-                sm_t,
-                sm_l,
-                *do.stride(),
-                *lse.stride(),
-                *sdq,
-                *sdk,
-                g,
-                tq,
-                tk,
-                q_base_pos,
-                win,
-                ns,
-                l_pack,
-                scaling,
-                HG=hg,
-                D_HEAD=dh,
-                BLOCK_H=block_h,
-                BLOCK_K=block_k,
-                HAS_BUCKETS=has_buckets,
-                COMPUTE_DQ=need_q,
-                COMPUTE_DKV=need_kv,
-                num_warps=4,
-                num_stages=1,
-            )
+        if bkt_mode.startswith("split_"):
+            # Step 1: Query-tiled structured `Window + Sinks` dQ (`num_stages=2`, <=99 KB SMEM)
+            if need_q:
+                assert dq is not None
+                bq_ws = 32 if dh >= 256 else 64
+                bk_ws = 32
+                _lsa_structured_ws_bwd_dq_kernel[(triton.cdiv(tq, bq_ws) * hg, b * g)](
+                    qc,
+                    kc,
+                    vc,
+                    do,
+                    lse,
+                    delta,
+                    dq,
+                    *qc.stride(),
+                    *kc.stride(),
+                    *vc.stride(),
+                    *do.stride(),
+                    *lse.stride(),
+                    *dq.stride(),
+                    g,
+                    tq,
+                    tk,
+                    q_base_pos,
+                    win,
+                    ns,
+                    scaling,
+                    HG=hg,
+                    D_HEAD=dh,
+                    BLOCK_Q=bq_ws,
+                    BLOCK_K=bk_ws,
+                    num_warps=8 if dh >= 256 else 4,
+                    num_stages=2,
+                )
+
+            # Step 2: Bucket-only backward (`num_stages=2`, tight `u_len` / `valid_len` bound)
+            if has_buckets and (need_q or need_kv):
+                if bkt_mode == "split_2q":
+                    n_pairs = int(aux_len.shape[-1])
+                    _lsa_bucket_only_bwd_2q_kernel[(n_pairs, b * g)](
+                        qc,
+                        kc,
+                        vc,
+                        aux_mem,
+                        aux_len,
+                        do,
+                        lse,
+                        delta,
+                        dq_arg,
+                        dk_arg,
+                        dv_arg,
+                        *qc.stride(),
+                        *kc.stride(),
+                        *vc.stride(),
+                        *aux_mem.stride(),
+                        *aux_len.stride(),
+                        *do.stride(),
+                        *lse.stride(),
+                        *sdq,
+                        *sdk,
+                        g,
+                        tq,
+                        tk,
+                        scaling,
+                        HG=hg,
+                        D_HEAD=dh,
+                        BLOCK_K=32,
+                        COMPUTE_DQ=need_q,
+                        COMPUTE_DKV=need_kv,
+                        num_warps=8 if dh >= 256 else 4,
+                        num_stages=2,
+                    )
+                else:
+                    block_h = max(16, triton.next_power_of_2(hg))
+                    bk_b1 = 16 if (block_h >= 32 and dh >= 256) else 32
+                    _lsa_bucket_only_bwd_1q_kernel[(tq, b * g)](
+                        qc,
+                        kc,
+                        vc,
+                        aux_mem,
+                        aux_len,
+                        do,
+                        lse,
+                        delta,
+                        dq_arg,
+                        dk_arg,
+                        dv_arg,
+                        *qc.stride(),
+                        *kc.stride(),
+                        *vc.stride(),
+                        *aux_mem.stride(),
+                        *aux_len.stride(),
+                        *do.stride(),
+                        *lse.stride(),
+                        *sdq,
+                        *sdk,
+                        g,
+                        tk,
+                        scaling,
+                        HG=hg,
+                        D_HEAD=dh,
+                        BLOCK_H=block_h,
+                        BLOCK_K=bk_b1,
+                        COMPUTE_DQ=need_q,
+                        COMPUTE_DKV=need_kv,
+                        num_warps=8 if dh >= 256 else 4,
+                        num_stages=2,
+                    )
+        else:
+            use_vlen = has_buckets and (bkt_mode == "unified_vlen")
+            sm_b, sm_g, sm_t, sm_l = aux_mem.stride() if has_buckets else (0, 0, 0, 0)
+            svl_b, svl_g, svl_t = aux_len.stride() if use_vlen else (0, 0, 0)
+            block_h = max(16, triton.next_power_of_2(hg))
+            use_stages2 = use_vlen and (block_h <= 16)
+            bk_u = 16 if (use_stages2 and dh >= 256) else 32
+            if need_q or (need_kv and has_buckets):
+                _lsa_sparse_attn_bwd_dq_and_buckets_kernel[(tq, b * g)](
+                    qc,
+                    kc,
+                    vc,
+                    aux_mem,
+                    aux_len,
+                    do,
+                    lse,
+                    delta,
+                    dq_arg,
+                    dk_arg,
+                    dv_arg,
+                    *qc.stride(),
+                    *kc.stride(),
+                    *vc.stride(),
+                    sm_b,
+                    sm_g,
+                    sm_t,
+                    sm_l,
+                    svl_b,
+                    svl_g,
+                    svl_t,
+                    *do.stride(),
+                    *lse.stride(),
+                    *sdq,
+                    *sdk,
+                    g,
+                    tq,
+                    tk,
+                    q_base_pos,
+                    win,
+                    ns,
+                    l_pack,
+                    scaling,
+                    HG=hg,
+                    D_HEAD=dh,
+                    BLOCK_H=block_h,
+                    BLOCK_K=bk_u,
+                    HAS_BUCKETS=has_buckets,
+                    USE_VALID_LEN=use_vlen,
+                    COMPUTE_DQ=need_q,
+                    COMPUTE_DKV=need_kv,
+                    num_warps=4,
+                    num_stages=2 if use_stages2 else 1,
+                )
 
         if need_kv:
             assert dk_fp32 is not None and dv_fp32 is not None
-            # Atomic-free key-parallel window dK/dV
+            # Atomic-free key-parallel window dK/dV (`num_stages=2`, <=99 KB SMEM on sm_120)
             k_win_start = max(0, q_base_pos - win + 1)
             k_win_end = min(tk, q_base_pos + tq)
             if k_win_end > k_win_start:
@@ -2637,16 +3960,16 @@ class _TritonSparseGatherAttnFn(torch.autograd.Function):
                     D_HEAD=dh,
                     BLOCK_K=bk_w,
                     BLOCK_Q=bq_w,
-                    num_warps=8,
+                    num_warps=8 if dh >= 256 else 4,
                     num_stages=2,
                 )
 
-            # Split-Q key-parallel sink dK/dV (32 atomics per sink key vs 32,768)
+            # Split-Q key-parallel sink dK/dV (`num_stages=2`, <=99 KB SMEM on sm_120)
             ns_eff = min(ns, tk)
             if ns_eff > 0 and (q_base_pos + tq - 1) >= win:
                 bk_s = 32
                 bq_s = 32 if dh >= 256 else 64
-                split_q = min(32, max(1, tq // 256))
+                split_q = min(64, max(1, tq // 128))
                 _lsa_sparse_attn_bwd_dkv_sink_kernel[(triton.cdiv(ns_eff, bk_s), split_q, b * g)](
                     qc,
                     kc,
@@ -2673,7 +3996,7 @@ class _TritonSparseGatherAttnFn(torch.autograd.Function):
                     D_HEAD=dh,
                     BLOCK_K=bk_s,
                     BLOCK_Q=bq_s,
-                    num_warps=8,
+                    num_warps=8 if dh >= 256 else 4,
                     num_stages=2,
                 )
 
@@ -3255,14 +4578,237 @@ def _resolve_hybrid_sparse(
     return (step % cfg.hybrid_sparse_every) == 0
 
 
+_CUDNN_RING_SDPA_CACHE: dict[tuple[int, torch.dtype, int], str | None] = {}
+_CUDNN_RING_FALLBACK_WARNED: bool = False
+
+
+def _probe_cudnn_ring_sdpa_mode(device: torch.device, dtype: torch.dtype, dh: int) -> str | None:
+    """Cached runtime capability probe for cuDNN SDPA ring attention (`'native_gqa'`, `'expand'`, or `None`).
+
+    Respects `QLOOP_W2_RING_CUDNN` (`'auto'` => `cc >= (9, 0)` & `cudnn_sdp_enabled()`, `'0'` => off, `'1'` => force).
+    Zero host syncs (checks shapes/exceptions only on tiny probe tensors).
+    """
+    mode = _env_tri_mode("QLOOP_W2_RING_CUDNN", default="auto")
+    if mode == "0":
+        return None
+    if device.type != "cuda" or dtype not in (torch.bfloat16, torch.float16):
+        return None
+    if dh <= 0 or dh > 256 or (dh % 8) != 0:
+        return None
+    if not (
+        hasattr(torch.ops.aten, "_scaled_dot_product_cudnn_attention")
+        and hasattr(torch.ops.aten, "_scaled_dot_product_cudnn_attention_backward")
+    ):
+        return None
+    cudnn_enabled_fn = getattr(torch.backends.cuda, "cudnn_sdp_enabled", None)
+    if callable(cudnn_enabled_fn) and not bool(cudnn_enabled_fn()):
+        return None
+    if mode == "auto":
+        try:
+            cc = torch.cuda.get_device_capability(device)
+        except Exception:
+            return None
+        if cc < (9, 0):
+            return None
+
+    try:
+        dev_idx = int(device.index) if device.index is not None else int(torch.cuda.current_device())
+    except Exception:
+        dev_idx = 0
+    cache_key = (dev_idx, dtype, int(dh))
+    if cache_key in _CUDNN_RING_SDPA_CACHE:
+        return _CUDNN_RING_SDPA_CACHE[cache_key]
+
+    fwd = torch.ops.aten._scaled_dot_product_cudnn_attention
+    bwd = torch.ops.aten._scaled_dot_product_cudnn_attention_backward
+    scale_p = float(dh ** -0.5)
+    detected: str | None = None
+    with torch.no_grad():
+        q_p = torch.zeros((1, 2, 16, dh), device=device, dtype=dtype)
+        k_nc_base = torch.zeros((1, 1, 32, dh), device=device, dtype=dtype)
+        v_nc_base = torch.zeros((1, 1, 32, dh), device=device, dtype=dtype)
+        k_c_base = torch.zeros((1, 1, 16, dh), device=device, dtype=dtype)
+        v_c_base = torch.zeros((1, 1, 16, dh), device=device, dtype=dtype)
+        for cand in ("native_gqa", "expand"):
+            try:
+                if cand == "native_gqa":
+                    k_nc, v_nc = k_nc_base, v_nc_base
+                    k_c, v_c = k_c_base, v_c_base
+                else:
+                    k_nc = k_nc_base.expand(1, 2, 32, dh)
+                    v_nc = v_nc_base.expand(1, 2, 32, dh)
+                    k_c = k_c_base.expand(1, 2, 16, dh)
+                    v_c = v_c_base.expand(1, 2, 16, dh)
+
+                r_nc = fwd(q_p, k_nc, v_nc, None, True, 0.0, False, False, scale=scale_p)
+                r_c = fwd(q_p, k_c, v_c, None, True, 0.0, True, False, scale=scale_p)
+                if len(r_nc) < 8 or len(r_c) < 8:
+                    continue
+                if r_nc[0].shape != q_p.shape or r_c[0].shape != q_p.shape:
+                    continue
+                if r_nc[1].ndim not in (3, 4) or r_c[1].ndim != r_nc[1].ndim:
+                    continue
+                dq_nc, dk_nc, dv_nc = bwd(
+                    r_nc[0],
+                    q_p,
+                    k_nc,
+                    v_nc,
+                    r_nc[0],
+                    r_nc[1],
+                    r_nc[6],
+                    r_nc[7],
+                    None,
+                    r_nc[2],
+                    r_nc[3],
+                    16,
+                    32,
+                    0.0,
+                    False,
+                    scale=scale_p,
+                )
+                dq_c, dk_c, dv_c = bwd(
+                    r_c[0],
+                    q_p,
+                    k_c,
+                    v_c,
+                    r_c[0],
+                    r_c[1],
+                    r_c[6],
+                    r_c[7],
+                    None,
+                    r_c[2],
+                    r_c[3],
+                    16,
+                    16,
+                    0.0,
+                    True,
+                    scale=scale_p,
+                )
+                if (
+                    dq_nc.shape == q_p.shape
+                    and dk_nc.shape == k_nc.shape
+                    and dv_nc.shape == v_nc.shape
+                    and dq_c.shape == q_p.shape
+                    and dk_c.shape == k_c.shape
+                    and dv_c.shape == v_c.shape
+                ):
+                    detected = cand
+                    break
+            except Exception:
+                continue
+
+    _CUDNN_RING_SDPA_CACHE[cache_key] = detected
+    return detected
+
+
+def _supports_cudnn_ring_sdpa(device: torch.device, dtype: torch.dtype, dh: int) -> bool:
+    """Return True iff cuDNN SDPA ring attention is enabled and passes cached fwd+bwd probe."""
+    return _probe_cudnn_ring_sdpa_mode(device, dtype, dh) is not None
+
+
 class _RingLowerRightCausalFlashAttn(torch.autograd.Function):
     """Exact Ring-FlashAttention for unpadded lower-right causal attention (`Tk = past_len + Tq`, `past_len > 0`).
 
     Avoids materializing a `[B, 1, Tq, Tk]` dense causal mask (`17-64 GiB` at `512K-1M` context)
-    and avoids GQA `repeat_kv` copies by iterating over KV groups with zero-copy `.expand` and
-    prefix blocks of `prefix_chunk` keys, using ATen's native FlashAttention forward + exact
-    merged-LSE backward.
+    and avoids GQA `repeat_kv` copies by iterating over KV groups and prefix blocks of `prefix_chunk` keys.
+    On `sm_90`/`sm_120` (Hopper/Blackwell), prefers cuDNN SDPA (`~97.2%` SOL) with automatic fallback
+    to ATen FlashAttention2 (`_scaled_dot_product_flash_attention`).
     """
+
+    @staticmethod
+    def _run_fwd_backend(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        past_len: int,
+        scale: float,
+        p_step: int,
+        backend: str,
+    ) -> tuple[torch.Tensor, torch.Tensor, Any, Any, Any, Any]:
+        b, h, tq, dh = q.shape
+        g = k.shape[1]
+        hg = h // g
+        use_cudnn = backend.startswith("cudnn_")
+        native_gqa = backend == "cudnn_native_gqa"
+        fwd = (
+            torch.ops.aten._scaled_dot_product_cudnn_attention
+            if use_cudnn
+            else torch.ops.aten._scaled_dot_product_flash_attention
+        )
+        outs: list[torch.Tensor] = []
+        lses: list[torch.Tensor] = []
+        philox_seed: Any = None
+        philox_offset: Any = None
+        cum_seq_q: Any = None
+        cum_seq_k: Any = None
+        lse_was_4d = False
+
+        for gi in range(g):
+            qg = q[:, gi * hg : (gi + 1) * hg].contiguous()
+            o_acc: torch.Tensor | None = None
+            lse_acc: torch.Tensor | None = None
+
+            for p0 in range(0, past_len, p_step):
+                p1 = min(past_len, p0 + p_step)
+                if native_gqa:
+                    kp = k[:, gi : gi + 1, p0:p1].contiguous()
+                    vp = v[:, gi : gi + 1, p0:p1].contiguous()
+                else:
+                    kp = k[:, gi : gi + 1, p0:p1].expand(b, hg, p1 - p0, dh)
+                    vp = v[:, gi : gi + 1, p0:p1].expand(b, hg, p1 - p0, dh)
+                if use_cudnn:
+                    r_p = fwd(qg, kp, vp, None, True, 0.0, False, False, scale=scale)
+                else:
+                    r_p = fwd(qg, kp, vp, 0.0, False, False, scale=scale)
+                o_p, lse_p_raw = r_p[0], r_p[1]
+                if lse_p_raw.ndim == 4:
+                    lse_was_4d = True
+                    lse_p = lse_p_raw.squeeze(-1)
+                else:
+                    lse_p = lse_p_raw
+                if philox_seed is None:
+                    cum_seq_q, cum_seq_k = r_p[2], r_p[3]
+                    philox_seed, philox_offset = r_p[6], r_p[7]
+                if o_acc is None or lse_acc is None:
+                    o_acc = o_p.float()
+                    lse_acc = lse_p.float()
+                else:
+                    o_acc, lse_acc = _exact_lse_merge(o_acc, lse_acc, o_p.float(), lse_p.float())
+
+            if native_gqa:
+                ks = k[:, gi : gi + 1, past_len:].contiguous()
+                vs = v[:, gi : gi + 1, past_len:].contiguous()
+            else:
+                ks = k[:, gi : gi + 1, past_len:].expand(b, hg, tq, dh)
+                vs = v[:, gi : gi + 1, past_len:].expand(b, hg, tq, dh)
+            if use_cudnn:
+                r_s = fwd(qg, ks, vs, None, True, 0.0, True, False, scale=scale)
+            else:
+                r_s = fwd(qg, ks, vs, 0.0, True, False, scale=scale)
+            o_s, lse_s_raw = r_s[0], r_s[1]
+            if lse_s_raw.ndim == 4:
+                lse_was_4d = True
+                lse_s = lse_s_raw.squeeze(-1)
+            else:
+                lse_s = lse_s_raw
+            if philox_seed is None:
+                cum_seq_q, cum_seq_k = r_s[2], r_s[3]
+                philox_seed, philox_offset = r_s[6], r_s[7]
+            if o_acc is None or lse_acc is None:
+                o_final = o_s
+                lse_final = lse_s.float()
+            else:
+                o_final_f32, lse_final = _exact_lse_merge(o_acc, lse_acc, o_s.float(), lse_s.float())
+                o_final = o_final_f32.to(q.dtype)
+
+            outs.append(o_final)
+            lses.append(lse_final)
+
+        out = torch.cat(outs, dim=1)
+        lse_all = torch.cat(lses, dim=1)
+        if lse_was_4d:
+            lse_all = lse_all.unsqueeze(-1).contiguous()
+        return out, lse_all, philox_seed, philox_offset, cum_seq_q, cum_seq_k
 
     @staticmethod
     def forward(  # type: ignore[override]
@@ -3274,70 +4820,39 @@ class _RingLowerRightCausalFlashAttn(torch.autograd.Function):
         scale: float,
         prefix_chunk: int = 65536,
     ) -> torch.Tensor:
-        b, h, tq, dh = q.shape
-        g = k.shape[1]
-        hg = h // g
-        fwd = torch.ops.aten._scaled_dot_product_flash_attention
+        global _CUDNN_RING_FALLBACK_WARNED
+        dh = int(q.shape[-1])
         p_step = max(1, int(prefix_chunk))
-        outs: list[torch.Tensor] = []
-        lses: list[torch.Tensor] = []
-        philox_seed: Any = None
-        philox_offset: Any = None
+        cudnn_mode = _probe_cudnn_ring_sdpa_mode(q.device, q.dtype, dh)
+        backend = f"cudnn_{cudnn_mode}" if cudnn_mode is not None else "flash"
 
-        for gi in range(g):
-            qg = q[:, gi * hg : (gi + 1) * hg].contiguous()
-            o_acc: torch.Tensor | None = None
-            lse_acc: torch.Tensor | None = None
-
-            for p0 in range(0, past_len, p_step):
-                p1 = min(past_len, p0 + p_step)
-                kp = k[:, gi : gi + 1, p0:p1].expand(b, hg, p1 - p0, dh)
-                vp = v[:, gi : gi + 1, p0:p1].expand(b, hg, p1 - p0, dh)
-                r_p = fwd(qg, kp, vp, 0.0, False, False, scale=scale)
-                o_p, lse_p = r_p[0], r_p[1]
-                if philox_seed is None:
-                    philox_seed, philox_offset = r_p[6], r_p[7]
-                if o_acc is None or lse_acc is None:
-                    o_acc = o_p.float()
-                    lse_acc = lse_p
-                else:
-                    m = torch.maximum(lse_acc, lse_p)
-                    w_old = torch.exp(lse_acc - m)
-                    w_new = torch.exp(lse_p - m)
-                    denom = w_old + w_new
-                    o_acc = (o_acc * w_old.unsqueeze(-1) + o_p.float() * w_new.unsqueeze(-1)) / denom.unsqueeze(-1)
-                    lse_acc = m + torch.log(denom)
-
-            ks = k[:, gi : gi + 1, past_len:].expand(b, hg, tq, dh)
-            vs = v[:, gi : gi + 1, past_len:].expand(b, hg, tq, dh)
-            r_s = fwd(qg, ks, vs, 0.0, True, False, scale=scale)
-            o_s, lse_s = r_s[0], r_s[1]
-            if philox_seed is None:
-                philox_seed, philox_offset = r_s[6], r_s[7]
-            if o_acc is None or lse_acc is None:
-                o_final = o_s
-                lse_final = lse_s
-            else:
-                m = torch.maximum(lse_acc, lse_s)
-                w_old = torch.exp(lse_acc - m)
-                w_new = torch.exp(lse_s - m)
-                denom = w_old + w_new
-                o_final = ((o_acc * w_old.unsqueeze(-1) + o_s.float() * w_new.unsqueeze(-1)) / denom.unsqueeze(-1)).to(
-                    q.dtype
+        if backend.startswith("cudnn_"):
+            try:
+                out, lse_all, philox_seed, philox_offset, cum_seq_q, cum_seq_k = (
+                    _RingLowerRightCausalFlashAttn._run_fwd_backend(q, k, v, past_len, scale, p_step, backend)
                 )
-                lse_final = m + torch.log(denom)
+            except (RuntimeError, TypeError) as exc:
+                if not _CUDNN_RING_FALLBACK_WARNED:
+                    log.warning("cuDNN SDPA ring forward failed (%s); falling back to FlashAttention2.", exc)
+                    _CUDNN_RING_FALLBACK_WARNED = True
+                backend = "flash"
+                out, lse_all, philox_seed, philox_offset, cum_seq_q, cum_seq_k = (
+                    _RingLowerRightCausalFlashAttn._run_fwd_backend(q, k, v, past_len, scale, p_step, backend)
+                )
+        else:
+            out, lse_all, philox_seed, philox_offset, cum_seq_q, cum_seq_k = (
+                _RingLowerRightCausalFlashAttn._run_fwd_backend(q, k, v, past_len, scale, p_step, backend)
+            )
 
-            outs.append(o_final)
-            lses.append(lse_final)
-
-        out = torch.cat(outs, dim=1)
-        lse_all = torch.cat(lses, dim=1)
         ctx.save_for_backward(q, k, v, out, lse_all)
         ctx.past_len = past_len
         ctx.scale = scale
         ctx.prefix_chunk = p_step
         ctx.philox_seed = philox_seed
         ctx.philox_offset = philox_offset
+        ctx.cum_seq_q = cum_seq_q
+        ctx.cum_seq_k = cum_seq_k
+        ctx.backend = backend
         return out
 
     @staticmethod
@@ -3346,10 +4861,17 @@ class _RingLowerRightCausalFlashAttn(torch.autograd.Function):
         past_len: int = ctx.past_len
         scale: float = ctx.scale
         p_step: int = ctx.prefix_chunk
+        backend: str = ctx.backend
         b, h, tq, dh = q.shape
         g = k.shape[1]
         hg = h // g
-        bwd = torch.ops.aten._scaled_dot_product_flash_attention_backward
+        use_cudnn = backend.startswith("cudnn_")
+        native_gqa = backend == "cudnn_native_gqa"
+        bwd = (
+            torch.ops.aten._scaled_dot_product_cudnn_attention_backward
+            if use_cudnn
+            else torch.ops.aten._scaled_dot_product_flash_attention_backward
+        )
         grad_out = grad_out.contiguous()
 
         need_q = bool(ctx.needs_input_grad[0])
@@ -3369,58 +4891,107 @@ class _RingLowerRightCausalFlashAttn(torch.autograd.Function):
             dq_acc: torch.Tensor | None = None
             for p0 in range(0, past_len, p_step):
                 p1 = min(past_len, p0 + p_step)
-                kp = k[:, gi : gi + 1, p0:p1].expand(b, hg, p1 - p0, dh)
-                vp = v[:, gi : gi + 1, p0:p1].expand(b, hg, p1 - p0, dh)
-                dq_p, dk_p, dv_p = bwd(
+                kv_len = p1 - p0
+                if native_gqa:
+                    kp = k[:, gi : gi + 1, p0:p1].contiguous()
+                    vp = v[:, gi : gi + 1, p0:p1].contiguous()
+                else:
+                    kp = k[:, gi : gi + 1, p0:p1].expand(b, hg, kv_len, dh)
+                    vp = v[:, gi : gi + 1, p0:p1].expand(b, hg, kv_len, dh)
+                if use_cudnn:
+                    dq_p, dk_p, dv_p = bwd(
+                        gog,
+                        qg,
+                        kp,
+                        vp,
+                        og,
+                        lseg,
+                        ctx.philox_seed,
+                        ctx.philox_offset,
+                        None,
+                        ctx.cum_seq_q,
+                        ctx.cum_seq_k,
+                        tq,
+                        kv_len,
+                        0.0,
+                        False,
+                        scale=scale,
+                    )
+                else:
+                    dq_p, dk_p, dv_p = bwd(
+                        gog,
+                        qg,
+                        kp,
+                        vp,
+                        og,
+                        lseg,
+                        None,
+                        None,
+                        tq,
+                        kv_len,
+                        0.0,
+                        False,
+                        ctx.philox_seed,
+                        ctx.philox_offset,
+                        scale=scale,
+                    )
+                if need_q:
+                    dq_acc = dq_p if dq_acc is None else (dq_acc + dq_p)
+                if dk is not None:
+                    dk[:, gi, p0:p1] = dk_p[:, 0] if (native_gqa and dk_p.shape[1] == 1) else dk_p.sum(dim=1)
+                if dv is not None:
+                    dv[:, gi, p0:p1] = dv_p[:, 0] if (native_gqa and dv_p.shape[1] == 1) else dv_p.sum(dim=1)
+                del dq_p, dk_p, dv_p
+
+            if native_gqa:
+                ks = k[:, gi : gi + 1, past_len:].contiguous()
+                vs = v[:, gi : gi + 1, past_len:].contiguous()
+            else:
+                ks = k[:, gi : gi + 1, past_len:].expand(b, hg, tq, dh)
+                vs = v[:, gi : gi + 1, past_len:].expand(b, hg, tq, dh)
+            if use_cudnn:
+                dq_s, dk_s, dv_s = bwd(
                     gog,
                     qg,
-                    kp,
-                    vp,
+                    ks,
+                    vs,
+                    og,
+                    lseg,
+                    ctx.philox_seed,
+                    ctx.philox_offset,
+                    None,
+                    ctx.cum_seq_q,
+                    ctx.cum_seq_k,
+                    tq,
+                    tq,
+                    0.0,
+                    True,
+                    scale=scale,
+                )
+            else:
+                dq_s, dk_s, dv_s = bwd(
+                    gog,
+                    qg,
+                    ks,
+                    vs,
                     og,
                     lseg,
                     None,
                     None,
                     tq,
-                    p1 - p0,
+                    tq,
                     0.0,
-                    False,
+                    True,
                     ctx.philox_seed,
                     ctx.philox_offset,
                     scale=scale,
                 )
-                if need_q:
-                    dq_acc = dq_p if dq_acc is None else (dq_acc + dq_p)
-                if dk is not None:
-                    dk[:, gi, p0:p1] = dk_p.sum(dim=1)
-                if dv is not None:
-                    dv[:, gi, p0:p1] = dv_p.sum(dim=1)
-                del dq_p, dk_p, dv_p
-
-            ks = k[:, gi : gi + 1, past_len:].expand(b, hg, tq, dh)
-            vs = v[:, gi : gi + 1, past_len:].expand(b, hg, tq, dh)
-            dq_s, dk_s, dv_s = bwd(
-                gog,
-                qg,
-                ks,
-                vs,
-                og,
-                lseg,
-                None,
-                None,
-                tq,
-                tq,
-                0.0,
-                True,
-                ctx.philox_seed,
-                ctx.philox_offset,
-                scale=scale,
-            )
             if dq is not None:
                 dq[:, sl_h] = dq_s if dq_acc is None else (dq_acc + dq_s)
             if dk is not None:
-                dk[:, gi, past_len:] = dk_s.sum(dim=1)
+                dk[:, gi, past_len:] = dk_s[:, 0] if (native_gqa and dk_s.shape[1] == 1) else dk_s.sum(dim=1)
             if dv is not None:
-                dv[:, gi, past_len:] = dv_s.sum(dim=1)
+                dv[:, gi, past_len:] = dv_s[:, 0] if (native_gqa and dv_s.shape[1] == 1) else dv_s.sum(dim=1)
             del dq_s, dk_s, dv_s, dq_acc
 
         return dq, dk, dv, None, None, None
@@ -3438,6 +5009,9 @@ def _dense_lower_right_causal_attention(
     _b, h, tq, dh = query.shape
     g, tk = key.shape[1], key.shape[2]
     past_len = tk - tq
+    has_flash_ops = hasattr(torch.ops.aten, "_scaled_dot_product_flash_attention") and hasattr(
+        torch.ops.aten, "_scaled_dot_product_flash_attention_backward"
+    )
     if (
         query.is_cuda
         and query.dtype in (torch.bfloat16, torch.float16)
@@ -3448,8 +5022,7 @@ def _dense_lower_right_causal_attention(
         and dh <= 256
         and dh % 8 == 0
         and h % g == 0
-        and hasattr(torch.ops.aten, "_scaled_dot_product_flash_attention")
-        and hasattr(torch.ops.aten, "_scaled_dot_product_flash_attention_backward")
+        and (has_flash_ops or _supports_cudnn_ring_sdpa(query.device, query.dtype, dh))
     ):
         out = _RingLowerRightCausalFlashAttn.apply(query, key, value, past_len, float(scaling), 65536)
         return out.transpose(1, 2).contiguous(), None

@@ -1478,7 +1478,9 @@ class OptimizedLoopInferenceEngine:
             sorted_cat, _ = torch.sort(cat, dim=-1)
             uniq_per_tok = 1 + (sorted_cat[:, 1:] != sorted_cat[:, :-1]).sum(dim=-1).float()
             layer_means.append(uniq_per_tok.mean())
-        return float(torch.stack(layer_means).mean().item())
+        dev0 = layer_means[0].device
+        aligned_means = [m if m.device == dev0 else m.to(dev0) for m in layer_means]
+        return float(torch.stack(aligned_means).mean().item())
 
     # ------------------------------------------------------------------ chunked prefill & causal MoR decode
 

@@ -385,7 +385,7 @@ def _stack_hybrid_caches(caches: list[Any], repeats: list[int], prompt_lens: lis
                 elif lk == "max_batch_size" and isinstance(lv, int):
                     dst_lyr.__dict__[lk] = max(lv, total_b)
                 elif lk == "cumulative_length" and isinstance(lv, int):
-                    dst_lyr.__dict__[lk] = max_len
+                    dst_lyr.__dict__[lk] = max_len if lv > 0 else 0
                 else:
                     dst_lyr.__dict__[lk] = _shallow_copy_metadata(lv)
             if "keys" in vars(l0) or "values" in vars(l0):
@@ -419,6 +419,78 @@ def _stack_hybrid_caches(caches: list[Any], repeats: list[int], prompt_lens: lis
     if isinstance(dst.__dict__.get("_seen_tokens"), int):
         dst.__dict__["_seen_tokens"] = max_len
     return dst
+
+
+def _has_mounted_engram(model: Any) -> bool:
+    """Return True if `model` (or any submodule) has a stateful Engram bank/mount attached.
+
+    Model-mounted `AnchoredMoEEngramBank` / `EngramMountManager` stores `prev_tokens` and
+    `_conv_states` on the module itself (not in KV cache), so mixing `B=1` prefill with
+    `B>1` batched decode breaks its batch shape.
+    """
+    engram_types = ("AnchoredMoEEngramBank", "ZipfianTieredMoEEngram", "EngramMountManager")
+
+    def _is_engram_obj(obj: Any) -> bool:
+        if obj is None:
+            return False
+        if type(obj).__name__ in engram_types:
+            return True
+        if callable(getattr(obj, "export_ngram_cues", None)):
+            return True
+        return hasattr(obj, "anchors") and hasattr(obj, "anchor_layers")
+
+    seen: set[int] = set()
+    stack: list[Any] = [model]
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if _is_engram_obj(cur):
+            return True
+        for attr in ("engram", "engram_bank", "engram_mount"):
+            val = getattr(cur, attr, None)
+            if val is not None and _is_engram_obj(val):
+                return True
+        for attr in ("model", "backbone"):
+            nxt = getattr(cur, attr, None)
+            if nxt is not None and id(nxt) not in seen:
+                stack.append(nxt)
+        if isinstance(cur, torch.nn.Module):
+            for mod in cur.modules():
+                if id(mod) in seen:
+                    continue
+                seen.add(id(mod))
+                if _is_engram_obj(mod):
+                    return True
+                for attr in ("engram", "engram_bank", "engram_mount"):
+                    val = getattr(mod, attr, None)
+                    if val is not None and _is_engram_obj(val):
+                        return True
+    return False
+
+
+def _has_active_sparse_lsa(model: Any) -> bool:
+    """Return True if `model` has any active sparse/hybrid D-LSA indexer attached.
+
+    `lsa_attention` anchors sink tokens at `[0 .. sinks)` and block boundaries at `kpos // block_size`,
+    which shift on left-padded shorter rows (`has_left_pad=True`). Equal-length batches
+    (`has_left_pad=False`) and single-prompt `n > 1` rollouts remain unaffected and fully batched.
+    """
+    if not isinstance(model, torch.nn.Module):
+        return False
+    for mod in model.modules():
+        ix = getattr(mod, "lsa_indexer", None)
+        if ix is None and "LSAIndexer" in type(mod).__name__:
+            ix = mod
+        if ix is None:
+            continue
+        mode = getattr(getattr(ix, "cfg", None), "mode", None)
+        if mode is None:
+            mode = getattr(ix, "mode", None)
+        if mode in ("sparse", "hybrid"):
+            return True
+    return False
 
 
 def _find_toy_text_model(model: Any) -> Any | None:
@@ -622,7 +694,7 @@ class Generator:
 
     # ------------------------------------------------------------------ public API
     def _should_use_unpadded_batch(self, bs: int, override: bool | None) -> bool:
-        if self.padded_batching:
+        if self.padded_batching or _has_mounted_engram(self.model):
             return False
         if override is not None:
             return bool(override)
@@ -900,16 +972,27 @@ class Generator:
         max_len = max(prompt_lens)
         has_left_pad = any(seq_len != max_len for seq_len in prompt_lens)
         can_handle_left_pad = (self._toy_tm is not None) or (self._accepts_mask and self._accepts_position_ids)
-        if has_left_pad and not can_handle_left_pad:
+        mounted_engram = _has_mounted_engram(self.model)
+        sparse_lsa_left_pad_conflict = has_left_pad and _has_active_sparse_lsa(self.model)
+        if mounted_engram or (has_left_pad and (not can_handle_left_pad or sparse_lsa_left_pad_conflict)):
             outs_fb: list[GenOut] = []
             for p_idx, p_ids in enumerate(unique_prompts):
                 s_slice = row_seeds[p_idx * n : (p_idx + 1) * n]
-                outs_fb.extend(
-                    self._generate_rows(
-                        [p_ids] * n, s_slice, max_new_tokens, temperature, top_p, top_k, stops, want_lp,
-                        logprob_temperature=logprob_temperature,
+                if sparse_lsa_left_pad_conflict and n > 1 and not mounted_engram:
+                    # Single unique prompt repeated n times has zero left-padding: stays batched!
+                    outs_fb.extend(
+                        self._generate_unpadded_batched(
+                            [p_ids], n, s_slice, max_new_tokens, temperature, top_p, top_k, stops, want_lp,
+                            logprob_temperature=logprob_temperature,
+                        )
                     )
-                )
+                else:
+                    outs_fb.extend(
+                        self._generate_rows(
+                            [p_ids] * n, s_slice, max_new_tokens, temperature, top_p, top_k, stops, want_lp,
+                            logprob_temperature=logprob_temperature,
+                        )
+                    )
             return outs_fb
 
         # 1. Unpadded B=1 prefill per unique prompt (check stackability right after prompt 0)

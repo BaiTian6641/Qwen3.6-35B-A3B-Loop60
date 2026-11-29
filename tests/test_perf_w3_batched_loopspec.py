@@ -13,10 +13,17 @@ import torch
 from torch import nn
 
 from qloop.data.tokenizer import ToyTokenizer
-from qloop.eval.generate import Generator, _stack_hybrid_caches
+from qloop.eval.generate import (
+    Generator,
+    _has_active_sparse_lsa,
+    _has_mounted_engram,
+    _stack_hybrid_caches,
+)
 from qloop.eval.testing import ByteTokenizer, ScriptedLM
 from qloop.infer.engine import InferenceConfig, OptimizedLoopInferenceEngine
 from qloop.infer.loopspec import LoopSpecConfig, LoopSpecEngine, crop_hybrid_cache
+from qloop.memory.engram import EngramConfig
+from qloop.model.engram_mount import EngramMountConfig, install_engram
 from qloop.model.loop import LoopController, LoopSpec, apply_loop
 from qloop.model.lsa import LSAConfig, install_lsa
 from qloop.model.toy import ToyConfig, ToyForCausalLM, build_toy
@@ -407,6 +414,142 @@ def test_unpadded_batched_decode_hf524_layer_cache_and_exotic_fallback() -> None
     outs = gen_scripted.generate(["a", "bb", "ccc", "dddd"], max_new_tokens=4)
     assert [r[0].text for r in outs] == ["hell", "hell", "hell", "hell"]
     assert _stack_hybrid_caches([{"step": 0}, {"step": 0}], [1, 1], [1, 2]) is None
+
+
+def test_unpadded_batched_decode_mounted_engram_falls_back_cleanly() -> None:
+    """Bug 1 regression: model-mounted `AnchoredMoEEngramBank` falls back cleanly (no `prev_tokens` shape crash)."""
+    model, ctl, _ = _build_perturbed_loop_toy(seed=19, num_passes=2, n_layers=6)
+    tok = ToyTokenizer()
+    ecfg = EngramConfig(
+        d_model=32,
+        anchor_layers=(4,),
+        num_passes=2,
+        num_experts=4,
+        top_k=2,
+        moe_intermediate_size=16,
+        shared_intermediate_size=16,
+        tier1a_buckets=64,
+        tier1b_buckets=64,
+        tier1_dim=16,
+    )
+    mount = install_engram(
+        model,
+        EngramMountConfig(engram=ecfg, use_conv_cache=True),
+        loop_controller=ctl,
+    )
+    assert _has_mounted_engram(model) is True
+
+    prompts = ["hello world", "a much longer prompt for engram testing"]
+    gen_serial = Generator(model, tok, "cpu", ctl, batch_size=1)
+    gen_batched = Generator(model, tok, "cpu", ctl, batch_size=2, unpadded_batched_decode=True)
+
+    # n=1 varying lengths: must NOT crash with `prev_tokens must have shape (2, 2), got (1, 2)`
+    mount.reset_conv_state()
+    ref_n1 = gen_serial.generate(prompts, max_new_tokens=5, temperature=0.0, n=1, depth=2, return_logprobs=True)
+    mount.reset_conv_state()
+    got_n1 = gen_batched.generate(prompts, max_new_tokens=5, temperature=0.0, n=1, depth=2, return_logprobs=True)
+    for pi in range(len(prompts)):
+        assert got_n1[pi][0].token_ids == ref_n1[pi][0].token_ids
+        assert got_n1[pi][0].logprobs == pytest.approx(ref_n1[pi][0].logprobs, abs=1e-4)
+
+    # n=2 single-prompt and multi-prompt: must also fall back to `_generate_rows` cleanly without shape mismatch
+    mount.reset_conv_state()
+    ref_n2 = gen_serial.generate(
+        [prompts[0]], max_new_tokens=4, temperature=0.7, n=2, seed=5, depth=2, return_logprobs=True
+    )
+    mount.reset_conv_state()
+    got_n2 = gen_batched.generate(
+        [prompts[0]], max_new_tokens=4, temperature=0.7, n=2, seed=5, depth=2, return_logprobs=True
+    )
+    for j in range(2):
+        assert got_n2[0][j].token_ids == ref_n2[0][j].token_ids
+        assert got_n2[0][j].logprobs == pytest.approx(ref_n2[0][j].logprobs, abs=1e-4)
+
+    mount.remove()
+    assert _has_mounted_engram(model) is False
+
+
+def test_unpadded_batched_decode_sparse_lsa_varying_vs_equal_length() -> None:
+    """Bug 2: sparse D-LSA falls back on `has_left_pad=True` (zero sink/block shift) and batches equal len."""
+    model, ctl, lsa = _build_perturbed_loop_toy(seed=23, num_passes=2, with_lsa=True, n_layers=6)
+    assert lsa is not None
+    assert _has_active_sparse_lsa(model) is True
+    tok = ToyTokenizer()
+
+    # 1) Varying lengths exceeding block_size=8 / window=8 (lens 20 and 36): exact parity with serial!
+    p_short = "abcdefghijklmnopqrst"  # 20 bytes
+    p_long = "abcdefghijklmnopqrstuvwxyz0123456789"  # 36 bytes
+    assert len(tok.encode(p_short)) == 20 and len(tok.encode(p_long)) == 36
+
+    gen_s = Generator(model, tok, "cpu", ctl, batch_size=1)
+    gen_b = Generator(model, tok, "cpu", ctl, batch_size=2)
+
+    ref_var = gen_s.generate([p_short, p_long], max_new_tokens=6, temperature=0.0, depth=2, return_logprobs=True)
+    got_var = gen_b.generate([p_short, p_long], max_new_tokens=6, temperature=0.0, depth=2, return_logprobs=True)
+    for pi in range(2):
+        assert got_var[pi][0].token_ids == ref_var[pi][0].token_ids
+        assert got_var[pi][0].logprobs == pytest.approx(ref_var[pi][0].logprobs, abs=1e-4)
+
+    # 2) Varying lengths with GRPO `n=2`: single-prompt rollouts still batch at (2, 1) with exact parity!
+    seen_shapes: list[tuple[int, int]] = []
+    orig_fwd = model.forward
+
+    def _spy_fwd(input_ids: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+        seen_shapes.append((int(input_ids.shape[0]), int(input_ids.shape[1])))
+        return orig_fwd(input_ids, *args, **kwargs)
+
+    model.forward = _spy_fwd  # type: ignore[method-assign]
+    try:
+        got_grpo = gen_b.generate(
+            [p_short, p_long], max_new_tokens=4, temperature=0.7, n=2, seed=11, depth=2, return_logprobs=True
+        )
+    finally:
+        model.forward = orig_fwd  # type: ignore[method-assign]
+    assert any(sh == (2, 1) for sh in seen_shapes), f"expected batched (2, 1) GRPO decode, got {seen_shapes}"
+    assert all(len(o.token_ids) == 4 for r in got_grpo for o in r)
+
+    # 3) Equal-length prompts (`has_left_pad=False`, both len=24): stays batched (2, 1) AND matches serial!
+    p_eq_a = "aaaaabbbbbcccccdddddeeee"
+    p_eq_b = "111112222233333444445555"
+    assert len(tok.encode(p_eq_a)) == len(tok.encode(p_eq_b)) == 24
+    ref_eq = gen_s.generate([p_eq_a, p_eq_b], max_new_tokens=5, temperature=0.0, depth=2, return_logprobs=True)
+
+    seen_shapes.clear()
+    model.forward = _spy_fwd  # type: ignore[method-assign]
+    try:
+        got_eq = gen_b.generate([p_eq_a, p_eq_b], max_new_tokens=5, temperature=0.0, depth=2, return_logprobs=True)
+    finally:
+        model.forward = orig_fwd  # type: ignore[method-assign]
+    assert seen_shapes[:2] == [(1, 24), (1, 24)]
+    assert seen_shapes[2:] == [(2, 1)] * 4
+    for pi in range(2):
+        assert got_eq[pi][0].token_ids == ref_eq[pi][0].token_ids
+        assert got_eq[pi][0].logprobs == pytest.approx(ref_eq[pi][0].logprobs, abs=1e-4)
+
+
+def test_stack_hybrid_caches_preserves_zero_cumulative_length_on_uninit_layers() -> None:
+    """Bug 3 regression: uninitialized Pass-2 SharedKV `DynamicLayer` (`cumulative_length=0`) stays `0`."""
+
+    class _DynLayer:
+        def __init__(self, seq_len: int) -> None:
+            self.keys: torch.Tensor | None = torch.randn(1, 2, seq_len, 4) if seq_len > 0 else None
+            self.values: torch.Tensor | None = torch.randn(1, 2, seq_len, 4) if seq_len > 0 else None
+            self.cumulative_length: int = seq_len
+            self.batch_size: int = 1
+
+    class _DynCache:
+        def __init__(self, seq_len: int) -> None:
+            self.layers = [_DynLayer(seq_len), _DynLayer(0)]  # L0 active, L1 uninitialized SharedKV slot
+            self._seen_tokens = seq_len
+
+    c0, c1 = _DynCache(5), _DynCache(9)
+    stacked = _stack_hybrid_caches([c0, c1], [1, 1], [5, 9])
+    assert stacked is not None
+    assert stacked.layers[0].cumulative_length == 9
+    assert stacked.layers[0].keys is not None and stacked.layers[0].keys.shape == (2, 2, 9, 4)
+    assert stacked.layers[1].cumulative_length == 0
+    assert stacked.layers[1].keys is None and stacked.layers[1].values is None
+    assert stacked.layers[1].batch_size == 2
 
 
 # ============================================================================ 2. LoopSpec Smart LSA & Selective Depth

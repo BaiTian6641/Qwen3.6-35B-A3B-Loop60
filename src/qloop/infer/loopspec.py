@@ -1149,42 +1149,28 @@ class LoopSpecEngine:
 
                     if (
                         use_reuse_prefix
+                        and bank is None
                         and ctl is not None
                         and isinstance(vlayers, nn.ModuleList)
                         and len(vlayers) == len(ctl.schedule)
                         and all(getattr(vl, "slot", None) is not None for vl in vlayers)
                         and not hasattr(cache, "engram_conv_states")
                     ):
-                        engram_coda_conflict = False
-                        if bank is not None:
-                            anchors = getattr(bank, "anchors", None)
-                            if anchors is None or not hasattr(anchors, "keys"):
-                                engram_coda_conflict = True
-                            else:
-                                for akey in anchors:
-                                    try:
-                                        if int(akey) >= int(ctl.spec.core_end):
-                                            engram_coda_conflict = True
-                                            break
-                                    except (TypeError, ValueError):
-                                        engram_coda_conflict = True
-                                        break
-                        if not engram_coda_conflict:
-                            exits = [s.vidx for s in ctl.schedule if s.r == draft_p and s.exit]
-                            coda_vidxs = [s.vidx for s in ctl.schedule if s.r == 0 and s.phys >= ctl.spec.core_end]
-                            coda_phys = {s.phys for s in ctl.schedule if s.r == 0 and s.phys >= ctl.spec.core_end}
-                            escalate_vidxs = [
-                                s.vidx
-                                for s in ctl.schedule
-                                if (draft_p < s.r <= verify_p) or (s.r == 0 and s.phys >= ctl.spec.core_end)
-                            ]
-                            if (
-                                len(exits) == 1
-                                and escalate_vidxs
-                                and _can_restore_coda_slots(cache, coda_vidxs)
-                            ):
-                                draft_exit_vidx = exits[0]
-                                can_reuse_prefix = True
+                        exits = [s.vidx for s in ctl.schedule if s.r == draft_p and s.exit]
+                        coda_vidxs = [s.vidx for s in ctl.schedule if s.r == 0 and s.phys >= ctl.spec.core_end]
+                        coda_phys = {s.phys for s in ctl.schedule if s.r == 0 and s.phys >= ctl.spec.core_end}
+                        escalate_vidxs = [
+                            s.vidx
+                            for s in ctl.schedule
+                            if (draft_p < s.r <= verify_p) or (s.r == 0 and s.phys >= ctl.spec.core_end)
+                        ]
+                        if (
+                            len(exits) == 1
+                            and escalate_vidxs
+                            and _can_restore_coda_slots(cache, coda_vidxs)
+                        ):
+                            draft_exit_vidx = exits[0]
+                            can_reuse_prefix = True
 
                     if can_reuse_prefix:
                         assert ctl is not None and isinstance(vlayers, nn.ModuleList) and draft_exit_vidx is not None

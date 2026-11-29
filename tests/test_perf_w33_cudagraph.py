@@ -24,6 +24,7 @@ from qloop.infer.engine import (
     _InPlaceTensorList,
     _measure_any_cache_bytes,
     _model_supports_fused_fp8_static_kv,
+    _QuantizedCacheLayer,
     _toy_experts_graph_safe_forward,
     _toy_static_decode_context,
     choose_static_cache_bucket,
@@ -45,7 +46,6 @@ def _build_perturbed_loop_toy(
     device: str | torch.device = "cpu",
 ) -> tuple[ToyForCausalLM, LoopController]:
     torch.manual_seed(seed)
-    gen = torch.Generator().manual_seed(seed + 100)
     tcfg = ToyConfig(
         vocab_size=ByteTokenizer.vocab_size,
         hidden_size=32,
@@ -86,6 +86,7 @@ def _build_perturbed_loop_toy(
         attn_adapter_rank=attn_adapter_rank,
     )
     ctl = apply_loop(model, spec)
+    gen = torch.Generator(device=ctl.adapters.gates.device).manual_seed(seed + 100)
     with torch.no_grad():
         ctl.adapters.gates.uniform_(0.4, 0.9, generator=gen)
         if ctl.adapters.bridge.step_emb is not None:
@@ -386,6 +387,7 @@ def test_static_cache_update_conv_state_parity_and_inplace_ptr() -> None:
 
 def test_static_cache_lsa_block_boundary_sync(monkeypatch: pytest.MonkeyPatch) -> None:
     sync_calls: list[tuple[int, int]] = []
+    sync_dequant_dtypes: list[torch.dtype | None] = []
     reset_calls: list[int] = []
 
     class _FakeStaticLSABucketBuffer:
@@ -398,8 +400,17 @@ def test_static_cache_lsa_block_boundary_sync(monkeypatch: pytest.MonkeyPatch) -
         def reset(self) -> None:
             reset_calls.append(self.indexer.layer_id)
 
-        def sync_from_static_kv(self, indexer: Any, k_buf: torch.Tensor, k_scale: Any, seq_len_py: int) -> None:
+        def sync_from_static_kv(
+            self,
+            indexer: Any,
+            k_buf: torch.Tensor,
+            k_scale: Any,
+            seq_len_py: int,
+            *,
+            dequant_dtype: torch.dtype | None = None,
+        ) -> None:
             sync_calls.append((indexer.layer_id, int(seq_len_py)))
+            sync_dequant_dtypes.append(dequant_dtype)
 
     monkeypatch.setattr(lsa_mod, "StaticLSABucketBuffer", _FakeStaticLSABucketBuffer, raising=False)
 
@@ -422,6 +433,7 @@ def test_static_cache_lsa_block_boundary_sync(monkeypatch: pytest.MonkeyPatch) -
     sc.load_from_cache(out.past_key_values, seq_len=6, model=model)
     assert reset_calls == [4]
     assert sync_calls == [(4, 6)]
+    assert sync_dequant_dtypes == [sc._k_dtypes[4]]
 
     # Advance 6 -> 7 (not boundary), 7 -> 8 (boundary % 4 == 0!), 8 -> 9 (not boundary)
     sc.advance_step(1)
@@ -430,6 +442,7 @@ def test_static_cache_lsa_block_boundary_sync(monkeypatch: pytest.MonkeyPatch) -
     sc.advance_step(1)
     sc.sync_lsa_if_block_boundary(model)
     assert sync_calls == [(4, 6), (4, 8)]
+    assert sync_dequant_dtypes == [sc._k_dtypes[4], sc._k_dtypes[4]]
     sc.advance_step(1)
     sc.sync_lsa_if_block_boundary(model)
     assert sync_calls == [(4, 6), (4, 8)]
@@ -903,6 +916,74 @@ def test_engine_benchmark_respects_cfg_collect_expert_stats(monkeypatch: pytest.
     assert seen_collect == [False, False]
     assert res[1]["unique_experts_per_tok"] > 0.0
     assert res[2]["unique_experts_per_tok"] > 0.0
+
+
+def test_static_cache_and_layer_shadow_tf524_readonly_properties() -> None:
+    """TF 5.24.1 regression: read-only `Cache.batch_size`/`max_cache_len`/`device` & layer props never raise."""
+    for name in ("batch_size", "max_cache_len", "device"):
+        prop = getattr(StaticQuantizedHybridCache, name)
+        assert isinstance(prop, property), f"StaticQuantizedHybridCache.{name} must be a @property"
+        assert prop.fset is not None, f"StaticQuantizedHybridCache.{name} must define a setter"
+
+    for name in ("is_compileable", "supports_early_init"):
+        prop = getattr(_QuantizedCacheLayer, name)
+        assert isinstance(prop, property), f"_QuantizedCacheLayer.{name} must be a @property"
+        assert prop.fset is not None, f"_QuantizedCacheLayer.{name} must define a setter"
+
+    # Simulate transformers 5.24.1 base classes with read-only @property descriptors (no setter!)
+    class _ReadOnlyTF524CacheBase:
+        @property
+        def batch_size(self) -> int:
+            raise AssertionError("base read-only Cache.batch_size must be shadowed")
+
+        @property
+        def max_cache_len(self) -> int:
+            raise AssertionError("base read-only Cache.max_cache_len must be shadowed")
+
+        @property
+        def device(self) -> torch.device:
+            raise AssertionError("base read-only Cache.device must be shadowed")
+
+    class _ReadOnlyTF524LayerBase:
+        @property
+        def is_compileable(self) -> bool:
+            raise AssertionError("base read-only CacheLayerMixin.is_compileable must be shadowed")
+
+        @property
+        def supports_early_init(self) -> bool:
+            raise AssertionError("base read-only CacheLayerMixin.supports_early_init must be shadowed")
+
+    class _SimStaticCache(StaticQuantizedHybridCache, _ReadOnlyTF524CacheBase):
+        pass
+
+    class _SimLayer(_QuantizedCacheLayer, _ReadOnlyTF524LayerBase):
+        pass
+
+    sc = _SimStaticCache(
+        num_layers=2,
+        layer_types=["linear_attention", "full_attention"],
+        max_cache_len=64,
+        batch_size=3,
+        mode="native",
+        device="cpu",
+    )
+    assert sc._batch_size == 3 and sc.batch_size == 3
+    assert sc._max_cache_len == 64 and sc.max_cache_len == 64
+    assert sc._device == torch.device("cpu") and sc.device == torch.device("cpu")
+    sc.batch_size = 5
+    sc.max_cache_len = 128
+    sc.device = "cpu"
+    assert sc._batch_size == 5 and sc.batch_size == 5
+    assert sc._max_cache_len == 128 and sc.max_cache_len == 128
+    assert sc._device == torch.device("cpu") and sc.device == torch.device("cpu")
+
+    lyr = _SimLayer(sc, 1, "full_attention")
+    assert lyr._is_compileable is True and lyr.is_compileable is True
+    assert lyr._supports_early_init is False and lyr.supports_early_init is False
+    lyr.is_compileable = False
+    lyr.supports_early_init = True
+    assert lyr._is_compileable is False and lyr.is_compileable is False
+    assert lyr._supports_early_init is True and lyr.supports_early_init is True
 
 
 # ============================================================================ 4. Real CUDA Graph tests (GPU only)

@@ -228,8 +228,9 @@ def test_nemotron_adapter_and_reasoning_off_dropped():
     assert [m["role"] for m in ex.messages] == ["user", "assistant"]  # control system prompt stripped
     assert ex.messages[-1]["reasoning"] == "Okay." and validate_example(ex, spec) is None
     off = dict(row, output="Answer", reasoning="off", system_prompt="detailed thinking off")
-    (ex_off,) = normalize_row(off, spec, 1)
-    assert validate_example(ex_off, spec) == "reasoning_empty"
+    with pytest.raises(RowDrop) as exc_info:
+        normalize_row(off, spec, 1)
+    assert exc_info.value.reason == "reasoning_empty"
 
 
 def test_chatml_text_adapter_empty_think_filtered():

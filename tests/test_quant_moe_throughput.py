@@ -272,7 +272,8 @@ def test_grouped_mm_fast_path_chunk64_multi_chunk_offs_and_parity(
     dtype: torch.dtype,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert qa._MOE_CHUNK_EXPERTS == 64
+    assert qa._MOE_CHUNK_EXPERTS == 256
+    monkeypatch.setattr(qa, "_MOE_CHUNK_EXPERTS", 64)
 
     torch.manual_seed(202)
     num_experts, h_dim, inter_dim = 140, 32, 16
@@ -599,11 +600,11 @@ def test_checkpoint_recompute_cache_eliminates_redundant_syncs_and_gemms_zero_le
     # Verify recompute cache WAS populated during `_in_backward() == True`, AND inside backward:
     # - `_build_moe_dispatch_plan` ran AT MOST ONCE during `_in_backward() == True` (NOT twice!)
     # - `_moe_chunk_forward_silu` ran AT MOST ONCE during `_in_backward() == True` (skipped in `.backward()`!)
-    # - `_dequant_experts_chunk` ran twice during `_in_backward() == True` (1 in recompute fwd + 1 in `.backward()` dx)
+    # - `_dequant_experts_chunk` ran once during `_in_backward() == True` (single-pass recompute weight reuse!)
     assert len(cached_tensor_weakrefs) > 0
     assert plan_in_bwd_flags.count(True) == 1
     assert fwd_silu_calls.count(True) == 1
-    assert deq_calls.count(True) == 2
+    assert deq_calls.count(True) == 1
 
     # Verify exact parity vs uncheckpointed forward & backward and zero input mutation
     assert torch.equal(x_ck.detach(), x_ck_snapshot)

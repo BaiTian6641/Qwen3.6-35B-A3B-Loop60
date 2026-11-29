@@ -708,7 +708,12 @@ def test_gdn2_triton_kernels_use_int64_indexing() -> None:
                 body_src = "\n".join(lines[node.lineno - 1 : node.end_lineno])
                 if "tl.int64" not in body_src:
                     missing_int64.append(node.name)
-    assert kernels == ["_qed_dplr_prep_fwd_kernel", "_qed_dplr_prep_bwd_kernel"]
+    assert kernels == [
+        "_qed_dplr_prep_fwd_kernel",
+        "_qed_dplr_prep_bwd_kernel",
+        "_gdn2_gate_epilogue_fwd_kernel",
+        "_gdn2_gate_epilogue_bwd_kernel",
+    ]
     assert not missing_int64, f"GDN-2 Triton kernels missing tl.int64 indexing: {missing_int64}"
 
 

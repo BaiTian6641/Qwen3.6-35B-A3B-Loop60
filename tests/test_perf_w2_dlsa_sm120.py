@@ -1,6 +1,7 @@
-"""Wave 2.3 tests: D-LSA `sm_120` split Triton kernels, pair-union packing, LSE merge, and cuDNN Ring SDPA."""
+"""Wave 2.3 tests: D-LSA `sm_120` split Triton kernels, pair-union packing, LSE merge, and safe Ring SDPA."""
 from __future__ import annotations
 
+import contextlib
 import math
 from typing import Any, ClassVar
 
@@ -16,8 +17,10 @@ from qloop.model.lsa import (
     _build_pair_union_mem_table,
     _build_sparse_mem_table,
     _compute_sparse_valid_lens,
+    _dense_lower_right_causal_attention,
     _exact_lse_merge,
     _probe_cudnn_ring_sdpa_mode,
+    _public_cudnn_sdpa_context,
     _RingLowerRightCausalFlashAttn,
     _should_use_w2_dlsa_split,
     _supports_cudnn_ring_sdpa,
@@ -45,6 +48,32 @@ class _ZeroHostSyncGuard(TorchDispatchMode):
         if short in self.FORBIDDEN_OPS:
             self.violations.append(op_name)
         return func(*args, **(kwargs or {}))
+
+
+class _NoRawCudnnBackwardGuard(TorchDispatchMode):
+    """Fail immediately before execution if private ATen cuDNN backward is ever dispatched."""
+
+    def __torch_dispatch__(self, func: Any, types: Any, args: Any = (), kwargs: Any = None) -> Any:
+        op_name = getattr(getattr(func, "_schema", None), "name", str(func))
+        short = op_name.split("::")[-1].split(".")[0]
+        if short == "_scaled_dot_product_cudnn_attention_backward":
+            raise AssertionError(f"Forbidden unstable private ATen op dispatched: {op_name}")
+        return func(*args, **(kwargs or {}))
+
+
+def _forbid_raw_cudnn_aten_ops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Poison private ATen cuDNN ops so any direct Python invocation fails loudly instead of segfaulting."""
+
+    def _forbid_fwd(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("Forbidden direct call to torch.ops.aten._scaled_dot_product_cudnn_attention")
+
+    def _forbid_bwd(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("Forbidden direct call to torch.ops.aten._scaled_dot_product_cudnn_attention_backward")
+
+    if hasattr(torch.ops.aten, "_scaled_dot_product_cudnn_attention"):
+        monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_cudnn_attention", _forbid_fwd)
+    if hasattr(torch.ops.aten, "_scaled_dot_product_cudnn_attention_backward"):
+        monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_cudnn_attention_backward", _forbid_bwd)
 
 
 def _dense_sparse_gather_reference(
@@ -113,8 +142,8 @@ def _dense_lower_right_causal_reference(
     return out.to(q.dtype)
 
 
-def _make_mock_sdpa_ops(*, native_gqa: bool, lse_4d: bool) -> tuple[Any, Any, list[dict[str, Any]]]:
-    """Create exact float32-backed CPU mocks for cuDNN/FA2 ATen SDPA forward & backward."""
+def _make_mock_flash_sdpa_ops(*, lse_4d: bool) -> tuple[Any, Any, list[dict[str, Any]]]:
+    """Create exact float32-backed CPU mocks for ATen FlashAttention2 forward & backward."""
     calls: list[dict[str, Any]] = []
 
     def _compute_fwd(
@@ -126,23 +155,17 @@ def _make_mock_sdpa_ops(*, native_gqa: bool, lse_4d: bool) -> tuple[Any, Any, li
     ) -> tuple[torch.Tensor, torch.Tensor]:
         _b, hq, tq, dh = q.shape
         hk, tk = k.shape[1], k.shape[2]
-        if native_gqa:
-            assert hq % hk == 0
-            k_eff = k.repeat_interleave(hq // hk, dim=1) if hk != hq else k
-            v_eff = v.repeat_interleave(hq // hk, dim=1) if hk != hq else v
-        else:
-            if hk != hq:
-                raise RuntimeError(f"Mock requires expanded KV heads: got k.shape[1]={hk} != q.shape[1]={hq}")
-            k_eff, v_eff = k, v
+        if hk != hq:
+            raise RuntimeError(f"FA2 mock requires expanded KV heads: got k.shape[1]={hk} != q.shape[1]={hq}")
         sc = float(dh ** -0.5) if scale is None else float(scale)
-        scores = torch.einsum("bhqd,bhkd->bhqk", q.float(), k_eff.float()) * sc
+        scores = torch.einsum("bhqd,bhkd->bhqk", q.float(), k.float()) * sc
         if is_causal:
             qi = torch.arange(tq, device=q.device)[:, None]
             ki = torch.arange(tk, device=q.device)[None, :]
             scores = scores.masked_fill(ki > qi, float("-inf"))
         lse = torch.logsumexp(scores, dim=-1)
         p = torch.exp(scores - lse.unsqueeze(-1))
-        o = torch.einsum("bhqk,bhkd->bhqd", p, v_eff.float()).to(q.dtype)
+        o = torch.einsum("bhqk,bhkd->bhqd", p, v.float()).to(q.dtype)
         return o, lse
 
     def _compute_bwd(
@@ -155,15 +178,13 @@ def _make_mock_sdpa_ops(*, native_gqa: bool, lse_4d: bool) -> tuple[Any, Any, li
         is_causal: bool,
         scale: float | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        b, hq, tq, dh = q.shape
+        _b, hq, tq, dh = q.shape
         hk, tk = k.shape[1], k.shape[2]
-        if not native_gqa and hk != hq:
-            raise RuntimeError(f"Mock bwd requires expanded KV heads: {hk} != {hq}")
-        k_eff = k.repeat_interleave(hq // hk, dim=1) if hk != hq else k
-        v_eff = v.repeat_interleave(hq // hk, dim=1) if hk != hq else v
+        if hk != hq:
+            raise RuntimeError(f"FA2 mock bwd requires expanded KV heads: {hk} != {hq}")
         sc = float(dh ** -0.5) if scale is None else float(scale)
         lse_3d = lse.squeeze(-1) if lse.ndim == 4 else lse
-        scores = torch.einsum("bhqd,bhkd->bhqk", q.float(), k_eff.float()) * sc
+        scores = torch.einsum("bhqd,bhkd->bhqk", q.float(), k.float()) * sc
         if is_causal:
             qi = torch.arange(tq, device=q.device)[:, None]
             ki = torch.arange(tk, device=q.device)[None, :]
@@ -174,32 +195,25 @@ def _make_mock_sdpa_ops(*, native_gqa: bool, lse_4d: bool) -> tuple[Any, Any, li
             ki = torch.arange(tk, device=q.device)[None, :]
             p = torch.where(ki > qi, torch.zeros_like(p), p)
         delta = (out.float() * grad_out.float()).sum(dim=-1, keepdim=True)
-        dp = torch.einsum("bhqd,bhkd->bhqk", grad_out.float(), v_eff.float())
+        dp = torch.einsum("bhqd,bhkd->bhqk", grad_out.float(), v.float())
         ds = p * (dp - delta)
-        dq = (torch.einsum("bhqk,bhkd->bhqd", ds, k_eff.float()) * sc).to(q.dtype)
-        dk_full = (torch.einsum("bhqk,bhqd->bhkd", ds, q.float()) * sc).to(k.dtype)
-        dv_full = torch.einsum("bhqk,bhqd->bhkd", p, grad_out.float()).to(v.dtype)
-        if hk != hq:
-            dk = dk_full.view(b, hk, hq // hk, tk, dh).sum(dim=2)
-            dv = dv_full.view(b, hk, hq // hk, tk, dh).sum(dim=2)
-        else:
-            dk, dv = dk_full, dv_full
+        dq = (torch.einsum("bhqk,bhkd->bhqd", ds, k.float()) * sc).to(q.dtype)
+        dk = (torch.einsum("bhqk,bhqd->bhkd", ds, q.float()) * sc).to(k.dtype)
+        dv = torch.einsum("bhqk,bhqd->bhkd", p, grad_out.float()).to(v.dtype)
         return dq, dk, dv
 
-    def mock_cudnn_fwd(
+    def mock_fa_fwd(
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        attn_bias: Any,
-        compute_log_sumexp: bool,
         dropout_p: float = 0.0,
         is_causal: bool = False,
         return_debug_mask: bool = False,
         *,
         scale: float | None = None,
     ) -> tuple[Any, ...]:
-        assert attn_bias is None and compute_log_sumexp is True and dropout_p == 0.0 and not return_debug_mask
-        calls.append({"op": "cudnn_fwd", "k_heads": int(key.shape[1]), "is_causal": bool(is_causal)})
+        assert dropout_p == 0.0 and not return_debug_mask
+        calls.append({"op": "fa_fwd", "k_heads": int(key.shape[1]), "is_causal": bool(is_causal)})
         o, lse = _compute_fwd(query, key, value, is_causal, scale)
         if lse_4d:
             lse = lse.unsqueeze(-1).contiguous()
@@ -207,32 +221,31 @@ def _make_mock_sdpa_ops(*, native_gqa: bool, lse_4d: bool) -> tuple[Any, Any, li
         offset = torch.zeros((), dtype=torch.int64, device=query.device)
         return (o, lse, None, None, int(query.shape[2]), int(key.shape[2]), seed, offset, None)
 
-    def mock_cudnn_bwd(
+    def mock_fa_bwd(
         grad_out: torch.Tensor,
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
         out: torch.Tensor,
         logsumexp: torch.Tensor,
-        philox_seed: Any,
-        philox_offset: Any,
-        attn_bias: Any,
         cum_seq_q: Any,
         cum_seq_k: Any,
         max_q: int,
         max_k: int,
         dropout_p: float,
         is_causal: bool,
+        philox_seed: Any,
+        philox_offset: Any,
         *,
         scale: float | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        assert attn_bias is None and cum_seq_q is None and cum_seq_k is None and dropout_p == 0.0
+        assert cum_seq_q is None and cum_seq_k is None and dropout_p == 0.0
         assert max_q == int(query.shape[2]) and max_k == int(key.shape[2])
         assert (logsumexp.ndim == 4) == lse_4d
-        calls.append({"op": "cudnn_bwd", "k_heads": int(key.shape[1]), "is_causal": bool(is_causal)})
+        calls.append({"op": "fa_bwd", "k_heads": int(key.shape[1]), "is_causal": bool(is_causal)})
         return _compute_bwd(grad_out, query, key, value, out, logsumexp, is_causal, scale)
 
-    return mock_cudnn_fwd, mock_cudnn_bwd, calls
+    return mock_fa_fwd, mock_fa_bwd, calls
 
 
 # ============================================================================ CPU unit tests
@@ -570,6 +583,7 @@ def test_split_ws_and_pair_union_algorithm_exact_parity_cpu() -> None:
 
 
 def test_cudnn_ring_sdpa_probe_gates_and_caching(monkeypatch: pytest.MonkeyPatch) -> None:
+    _forbid_raw_cudnn_aten_ops(monkeypatch)
     lsa_mod._CUDNN_RING_SDPA_CACHE.clear()
     # CPU device always returns False
     assert _supports_cudnn_ring_sdpa(torch.device("cpu"), torch.bfloat16, 256) is False
@@ -590,47 +604,76 @@ def test_cudnn_ring_sdpa_probe_gates_and_caching(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(torch.backends.cuda, "cudnn_sdp_enabled", lambda: False)
     assert _supports_cudnn_ring_sdpa(fake_cuda_dev, torch.bfloat16, 256) is False
 
-    # Invalid head dim (> 256 or non-multiple of 8) or fp32 returns False
+    # Invalid head dim (> 256, non-multiple of 8, or <= 0) or fp32 returns False
     monkeypatch.setattr(torch.backends.cuda, "cudnn_sdp_enabled", lambda: True)
     assert _supports_cudnn_ring_sdpa(fake_cuda_dev, torch.float32, 256) is False
     assert _supports_cudnn_ring_sdpa(fake_cuda_dev, torch.bfloat16, 264) is False
     assert _supports_cudnn_ring_sdpa(fake_cuda_dev, torch.bfloat16, 12) is False
+    assert _supports_cudnn_ring_sdpa(fake_cuda_dev, torch.bfloat16, 0) is False
 
-    # Probe succeeds on mocked sm_120 with native_gqa and caches the result
-    mock_fwd, mock_bwd, calls = _make_mock_sdpa_ops(native_gqa=True, lse_4d=False)
+    # Probe uses ONLY safe public forward `sdpa_kernel([CUDNN_ATTENTION])` + `F.scaled_dot_product_attention`
+    # and NEVER invokes raw ATen cuDNN forward/backward ops.
     orig_zeros = torch.zeros
     monkeypatch.setattr(
         torch, "zeros", lambda shape, *a, device=None, **kw: orig_zeros(shape, *a, device="cpu", **kw)
     )
-    monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_cudnn_attention", mock_fwd)
-    monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_cudnn_attention_backward", mock_bwd)
+    kernel_calls: list[list[Any]] = []
+    sdpa_calls: list[dict[str, Any]] = []
+
+    @contextlib.contextmanager
+    def _mock_sdpa_kernel(backends: Any, **_kw: Any) -> Any:
+        kernel_calls.append(list(backends))
+        yield
+
+    def _mock_sdpa(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        attn_mask: Any = None,
+        dropout_p: float = 0.0,
+        is_causal: bool = False,
+        scale: float | None = None,
+    ) -> torch.Tensor:
+        sdpa_calls.append(
+            {"q_shape": tuple(q.shape), "attn_mask": attn_mask, "dropout_p": dropout_p, "is_causal": is_causal}
+        )
+        assert k.shape == q.shape and v.shape == q.shape and scale is not None
+        return orig_zeros(q.shape, dtype=q.dtype)
+
+    monkeypatch.setattr(torch.nn.attention, "sdpa_kernel", _mock_sdpa_kernel)
+    monkeypatch.setattr(F, "scaled_dot_product_attention", _mock_sdpa)
     lsa_mod._CUDNN_RING_SDPA_CACHE.clear()
-    mode1 = _probe_cudnn_ring_sdpa_mode(fake_cuda_dev, torch.bfloat16, 64)
-    assert mode1 == "native_gqa"
-    n_calls_after_first = len(calls)
-    assert n_calls_after_first == 4  # 2 fwd + 2 bwd
-    # Second call hits cache with zero extra calls
+    with _NoRawCudnnBackwardGuard():
+        mode1 = _probe_cudnn_ring_sdpa_mode(fake_cuda_dev, torch.bfloat16, 64)
+    assert mode1 == "public_fwd"
+    assert kernel_calls == [[torch.nn.attention.SDPBackend.CUDNN_ATTENTION]]
+    assert len(sdpa_calls) == 1
+    assert sdpa_calls[0]["is_causal"] is True and sdpa_calls[0]["attn_mask"] is None
+    assert sdpa_calls[0]["dropout_p"] == 0.0
+    # Second call hits cache with zero extra probe calls
     mode2 = _probe_cudnn_ring_sdpa_mode(fake_cuda_dev, torch.bfloat16, 64)
-    assert mode2 == "native_gqa" and len(calls) == n_calls_after_first
+    assert mode2 == "public_fwd" and len(sdpa_calls) == 1 and len(kernel_calls) == 1
 
-    # When native_gqa fails, probe falls back to "expand" mode!
-    mock_fwd_exp, mock_bwd_exp, _ = _make_mock_sdpa_ops(native_gqa=False, lse_4d=True)
-    monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_cudnn_attention", mock_fwd_exp)
-    monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_cudnn_attention_backward", mock_bwd_exp)
+    # When public forward cuDNN SDPA raises RuntimeError, probe cleanly returns None and caches it
+    def _boom_sdpa(*_a: Any, **_kw: Any) -> torch.Tensor:
+        raise RuntimeError("No viable cuDNN kernel")
+
+    monkeypatch.setattr(F, "scaled_dot_product_attention", _boom_sdpa)
     lsa_mod._CUDNN_RING_SDPA_CACHE.clear()
-    assert _probe_cudnn_ring_sdpa_mode(fake_cuda_dev, torch.bfloat16, 64) == "expand"
+    assert _probe_cudnn_ring_sdpa_mode(fake_cuda_dev, torch.bfloat16, 64) is None
+    assert _supports_cudnn_ring_sdpa(fake_cuda_dev, torch.bfloat16, 64) is False
     lsa_mod._CUDNN_RING_SDPA_CACHE.clear()
 
 
-@pytest.mark.parametrize("native_gqa", [True, False])
 @pytest.mark.parametrize("lse_4d", [False, True])
 def test_ring_lower_right_causal_cudnn_and_fallback_cpu_mock(
-    native_gqa: bool,
     lse_4d: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Exercise `_RingLowerRightCausalFlashAttn` cuDNN fwd+bwd (3D/4D LSE, native_gqa/expand) and FA2 fallback."""
-    torch.manual_seed(404 + int(native_gqa) * 10 + int(lse_4d))
+    """Verify `_RingLowerRightCausalFlashAttn` uses FA2 fwd+bwd (never raw ATen cuDNN) and safe public sdpa_kernel."""
+    _forbid_raw_cudnn_aten_ops(monkeypatch)
+    monkeypatch.setenv("QLOOP_W2_RING_CUDNN", "1")
+    torch.manual_seed(404 + int(lse_4d))
     b, h, g, tq, past_len, dh = 2, 8, 2, 12, 20, 16
     tk = past_len + tq
     scale = dh ** -0.5
@@ -642,87 +685,70 @@ def test_ring_lower_right_causal_cudnn_and_fallback_cpu_mock(
     grad_out = torch.randn_like(out_ref)
     out_ref.backward(grad_out)
 
-    mock_fwd, mock_bwd, calls = _make_mock_sdpa_ops(native_gqa=native_gqa, lse_4d=lse_4d)
-    monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_cudnn_attention", mock_fwd)
-    monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_cudnn_attention_backward", mock_bwd)
-    monkeypatch.setattr(
-        lsa_mod, "_probe_cudnn_ring_sdpa_mode", lambda _dev, _dt, _dh: ("native_gqa" if native_gqa else "expand")
-    )
-
-    q_c = q_ref.detach().clone().requires_grad_(True)
-    k_c = k_ref.detach().clone().requires_grad_(True)
-    v_c = v_ref.detach().clone().requires_grad_(True)
-    out_c = _RingLowerRightCausalFlashAttn.apply(q_c, k_c, v_c, past_len, scale, 8)  # multi-chunk prefix!
-    out_c.backward(grad_out)
-
-    assert any(c["op"] == "cudnn_fwd" for c in calls)
-    assert any(c["op"] == "cudnn_bwd" for c in calls)
-    expected_kh = 1 if native_gqa else (h // g)
-    assert all(c["k_heads"] == expected_kh for c in calls)
-    assert torch.allclose(out_c, out_ref, atol=1e-5, rtol=1e-5)
-    assert q_c.grad is not None and k_c.grad is not None and v_c.grad is not None
-    assert torch.allclose(q_c.grad, q_ref.grad, atol=1e-5, rtol=1e-5)
-    assert torch.allclose(k_c.grad, k_ref.grad, atol=1e-5, rtol=1e-5)
-    assert torch.allclose(v_c.grad, v_ref.grad, atol=1e-5, rtol=1e-5)
-
-    # Runtime failure in cuDNN forward falls back cleanly to FlashAttention2 forward+backward!
-    fa_calls: list[str] = []
-    fa_base_fwd, fa_base_bwd, _ = _make_mock_sdpa_ops(native_gqa=False, lse_4d=False)
-
-    def _boom_cudnn(*_a: Any, **_kw: Any) -> Any:
-        raise RuntimeError("simulated cuDNN engine rejection")
-
-    def _mock_fa_fwd(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        dp: float,
-        is_c: bool,
-        dbg: bool,
-        *,
-        scale: float | None = None,
-    ) -> Any:
-        fa_calls.append("fa_fwd")
-        return fa_base_fwd(q, k, v, None, True, dp, is_c, dbg, scale=scale)
-
-    def _mock_fa_bwd(
-        go: torch.Tensor,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        o: torch.Tensor,
-        lse: torch.Tensor,
-        csq: Any,
-        csk: Any,
-        mq: int,
-        mk: int,
-        dp: float,
-        is_c: bool,
-        seed: Any,
-        off: Any,
-        *,
-        scale: float | None = None,
-    ) -> Any:
-        fa_calls.append("fa_bwd")
-        return fa_base_bwd(go, q, k, v, o, lse, seed, off, None, csq, csk, mq, mk, dp, is_c, scale=scale)
-
-    monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_cudnn_attention", _boom_cudnn)
-    monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_flash_attention", _mock_fa_fwd)
-    monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_flash_attention_backward", _mock_fa_bwd)
-    monkeypatch.setattr(lsa_mod, "_CUDNN_RING_FALLBACK_WARNED", False)
+    mock_fa_fwd, mock_fa_bwd, fa_calls = _make_mock_flash_sdpa_ops(lse_4d=lse_4d)
+    monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_flash_attention", mock_fa_fwd)
+    monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_flash_attention_backward", mock_fa_bwd)
 
     q_f = q_ref.detach().clone().requires_grad_(True)
     k_f = k_ref.detach().clone().requires_grad_(True)
     v_f = v_ref.detach().clone().requires_grad_(True)
-    out_f = _RingLowerRightCausalFlashAttn.apply(q_f, k_f, v_f, past_len, scale, 8)
-    out_f.backward(grad_out)
+    with _NoRawCudnnBackwardGuard():
+        out_f = _RingLowerRightCausalFlashAttn.apply(q_f, k_f, v_f, past_len, scale, 8)  # multi-chunk prefix!
+        out_f.backward(grad_out)
 
-    assert "fa_fwd" in fa_calls and "fa_bwd" in fa_calls
+    assert any(c["op"] == "fa_fwd" for c in fa_calls)
+    assert any(c["op"] == "fa_bwd" for c in fa_calls)
+    assert all(c["k_heads"] == (h // g) for c in fa_calls)
     assert torch.allclose(out_f, out_ref, atol=1e-5, rtol=1e-5)
     assert q_f.grad is not None and k_f.grad is not None and v_f.grad is not None
     assert torch.allclose(q_f.grad, q_ref.grad, atol=1e-5, rtol=1e-5)
     assert torch.allclose(k_f.grad, k_ref.grad, atol=1e-5, rtol=1e-5)
     assert torch.allclose(v_f.grad, v_ref.grad, atol=1e-5, rtol=1e-5)
+
+    # Safe public `sdpa_kernel` context prefers cuDNN with full FA2/Efficient/Math fallback
+    seen_ctx: list[tuple[list[Any], bool]] = []
+
+    @contextlib.contextmanager
+    def _record_sdpa_kernel(backends: Any, set_priority: bool = False) -> Any:
+        seen_ctx.append((list(backends), bool(set_priority)))
+        yield
+
+    monkeypatch.setattr(torch.nn.attention, "sdpa_kernel", _record_sdpa_kernel)
+    with _public_cudnn_sdpa_context():
+        pass
+    assert seen_ctx == [
+        (
+            [
+                torch.nn.attention.SDPBackend.CUDNN_ATTENTION,
+                torch.nn.attention.SDPBackend.FLASH_ATTENTION,
+                torch.nn.attention.SDPBackend.EFFICIENT_ATTENTION,
+                torch.nn.attention.SDPBackend.MATH,
+            ],
+            True,
+        )
+    ]
+
+    # `_dense_lower_right_causal_attention` parity in both grad and no_grad modes (past_len > 0 and past_len == 0)
+    q_d = q_ref.detach().clone().requires_grad_(True)
+    k_d = k_ref.detach().clone().requires_grad_(True)
+    v_d = v_ref.detach().clone().requires_grad_(True)
+    with _NoRawCudnnBackwardGuard():
+        out_d, _ = _dense_lower_right_causal_attention(q_d, k_d, v_d, scaling=scale)
+        out_d.transpose(1, 2).backward(grad_out)
+    assert torch.allclose(out_d.transpose(1, 2), out_ref, atol=1e-5, rtol=1e-5)
+    assert q_d.grad is not None and k_d.grad is not None and v_d.grad is not None
+    assert torch.allclose(q_d.grad, q_ref.grad, atol=1e-5, rtol=1e-5)
+
+    with torch.no_grad(), _NoRawCudnnBackwardGuard():
+        out_ng, _ = _dense_lower_right_causal_attention(q_ref.detach(), k_ref.detach(), v_ref.detach(), scaling=scale)
+        out_zero_past, _ = _dense_lower_right_causal_attention(
+            q_ref.detach(), k_ref[:, :, past_len:].detach(), v_ref[:, :, past_len:].detach(), scaling=scale
+        )
+    assert torch.allclose(out_ng.transpose(1, 2), out_ref, atol=1e-5, rtol=1e-5)
+    out_zero_ref = _dense_lower_right_causal_reference(
+        q_ref.detach(), k_ref[:, :, past_len:].detach(), v_ref[:, :, past_len:].detach(), past_len=0, scale=scale
+    )
+    assert torch.allclose(out_zero_past.transpose(1, 2), out_zero_ref, atol=1e-5, rtol=1e-5)
 
 
 # ============================================================================ CUDA / Triton sm_120 parity tests
@@ -946,7 +972,8 @@ def test_cuda_ring_lower_right_causal_cudnn_vs_flash_vs_ref(
     prefix_chunk: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify `_RingLowerRightCausalFlashAttn` cuDNN vs FA2 vs exact dense reference fwd + bwd parity."""
+    """Verify crash-free `_probe_cudnn_ring_sdpa_mode`, Ring-FA2 fwd+bwd, and `no_grad` parity on CUDA."""
+    _forbid_raw_cudnn_aten_ops(monkeypatch)
     torch.manual_seed(512 + prefix_chunk)
     b, h, g, tq, past_len, dh = 1, 16, 2, 128, 384, 256
     tk = past_len + tq
@@ -964,23 +991,41 @@ def test_cuda_ring_lower_right_causal_cudnn_vs_flash_vs_ref(
     out_ref = _dense_lower_right_causal_reference(q_ref, k_ref, v_ref, past_len=past_len, scale=scale)
     out_ref.backward(grad_out)
 
-    # FA2 Ring path
-    lsa_mod._CUDNN_RING_SDPA_CACHE.clear()
-    monkeypatch.setenv("QLOOP_W2_RING_CUDNN", "0")
-    q_fa = q_base.clone().requires_grad_(True)
-    k_fa = k_base.clone().requires_grad_(True)
-    v_fa = v_base.clone().requires_grad_(True)
-    out_fa = _RingLowerRightCausalFlashAttn.apply(q_fa, k_fa, v_fa, past_len, scale, prefix_chunk)
-    out_fa.backward(grad_out)
+    with _NoRawCudnnBackwardGuard():
+        # FA2 Ring path (`QLOOP_W2_RING_CUDNN=0`)
+        lsa_mod._CUDNN_RING_SDPA_CACHE.clear()
+        monkeypatch.setenv("QLOOP_W2_RING_CUDNN", "0")
+        assert _probe_cudnn_ring_sdpa_mode(q_base.device, q_base.dtype, dh) is None
+        q_fa = q_base.clone().requires_grad_(True)
+        k_fa = k_base.clone().requires_grad_(True)
+        v_fa = v_base.clone().requires_grad_(True)
+        out_fa = _RingLowerRightCausalFlashAttn.apply(q_fa, k_fa, v_fa, past_len, scale, prefix_chunk)
+        out_fa.backward(grad_out)
 
-    # cuDNN Ring path (falls back cleanly to FA2 if unsupported on current GPU)
-    lsa_mod._CUDNN_RING_SDPA_CACHE.clear()
-    monkeypatch.setenv("QLOOP_W2_RING_CUDNN", "1")
-    q_cu = q_base.clone().requires_grad_(True)
-    k_cu = k_base.clone().requires_grad_(True)
-    v_cu = v_base.clone().requires_grad_(True)
-    out_cu = _RingLowerRightCausalFlashAttn.apply(q_cu, k_cu, v_cu, past_len, scale, prefix_chunk)
-    out_cu.backward(grad_out)
+        # `QLOOP_W2_RING_CUDNN=1`: probe runs ONLY safe public forward SDPA (never private cuDNN bwd!),
+        # and autograd Ring attention stays on rock-solid FA2 fwd+bwd with zero crashes across chunks.
+        lsa_mod._CUDNN_RING_SDPA_CACHE.clear()
+        monkeypatch.setenv("QLOOP_W2_RING_CUDNN", "1")
+        probed_mode = _probe_cudnn_ring_sdpa_mode(q_base.device, q_base.dtype, dh)
+        assert probed_mode in (None, "public_fwd")
+        q_cu = q_base.clone().requires_grad_(True)
+        k_cu = k_base.clone().requires_grad_(True)
+        v_cu = v_base.clone().requires_grad_(True)
+        out_cu = _RingLowerRightCausalFlashAttn.apply(q_cu, k_cu, v_cu, past_len, scale, prefix_chunk)
+        out_cu.backward(grad_out)
+
+        # `_dense_lower_right_causal_attention` parity in both `no_grad` (O(1) mask ring + public cuDNN past_len=0)
+        # and grad-enabled modes.
+        with torch.no_grad():
+            out_ng_ring, _ = _dense_lower_right_causal_attention(q_base, k_base, v_base, scaling=scale)
+            out_ng_self, _ = _dense_lower_right_causal_attention(
+                q_base, k_base[:, :, past_len:], v_base[:, :, past_len:], scaling=scale
+            )
+        q_dg = q_base.clone().requires_grad_(True)
+        k_dg = k_base.clone().requires_grad_(True)
+        v_dg = v_base.clone().requires_grad_(True)
+        out_dg, _ = _dense_lower_right_causal_attention(q_dg, k_dg, v_dg, scaling=scale)
+        out_dg.transpose(1, 2).backward(grad_out)
 
     for cmp_name, o_b, dq_b, dk_b, dv_b in [
         ("vs_ref", out_ref, q_ref.grad, k_ref.grad, v_ref.grad),
@@ -996,3 +1041,19 @@ def test_cuda_ring_lower_right_causal_cudnn_vs_flash_vs_ref(
             cos = F.cosine_similarity(a.float().flatten(), bt.float().flatten(), dim=0).item()
             assert cos > 0.9995, f"Ring SDPA {label} ({cmp_name}) cosine too low: {cos}"
             assert math.isfinite(cos)
+
+    out_self_ref = _dense_lower_right_causal_reference(
+        q_base, k_base[:, :, past_len:], v_base[:, :, past_len:], past_len=0, scale=scale
+    )
+    for label, a, bt in [
+        ("dense_no_grad_ring", out_ng_ring.transpose(1, 2), out_ref),
+        ("dense_no_grad_self", out_ng_self.transpose(1, 2), out_self_ref),
+        ("dense_grad_ring_out", out_dg.transpose(1, 2), out_ref),
+        ("dense_grad_ring_dq", q_dg.grad, q_ref.grad),
+        ("dense_grad_ring_dk", k_dg.grad, k_ref.grad),
+        ("dense_grad_ring_dv", v_dg.grad, v_ref.grad),
+    ]:
+        assert a is not None and bt is not None and torch.isfinite(a).all()
+        cos = F.cosine_similarity(a.float().flatten(), bt.float().flatten(), dim=0).item()
+        assert cos > 0.9995, f"Dense lower-right {label} cosine too low: {cos}"
+        assert math.isfinite(cos)

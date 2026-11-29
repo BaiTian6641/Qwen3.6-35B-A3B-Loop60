@@ -1016,16 +1016,106 @@ def test_cuda_graph_engine_decode_exact_parity_d1_d2_native_and_fp8(depth: int, 
         loop_controller=ctl,
     )
 
-    res_eager = eng_eager.generate(prompt, max_new_tokens=12, depth=depth, ignore_eos=True)
     res_cg = eng_cg.generate(prompt, max_new_tokens=12, depth=depth, ignore_eos=True)
 
     assert res_cg.metrics.cuda_graph_decode is True
     assert res_cg.metrics.static_cache_max_len == 128
     assert res_cg.metrics.kv_cache_mb > 0.0
     assert res_cg.metrics.recurrent_state_mb > 0.0
-    assert res_cg.token_ids == res_eager.token_ids
-    tol = 0.05 if kv_mode == "fp8" else 1e-2
-    assert torch.allclose(res_cg.logits_last.float(), res_eager.logits_last.float(), atol=tol, rtol=tol)
+
+    if kv_mode == "native":
+        res_eager = eng_eager.generate(prompt, max_new_tokens=12, depth=depth, ignore_eos=True)
+        assert res_cg.token_ids == res_eager.token_ids
+        assert torch.allclose(res_cg.logits_last.float(), res_eager.logits_last.float(), atol=1e-2, rtol=1e-2)
+        return
+
+    # FP8 parity: `_FP8Slot` stores float16 scales + bf16 multiply while Triton `StaticQuantizedHybridCache`
+    # keeps float32 scales (~1e-3 ULP delta can flip a near-tied random argmax on an untrained Toy model).
+    # Assert BOTH: (1) zero CUDA-Graph drift vs eager on the SAME `StaticQuantizedHybridCache(mode="fp8")`,
+    # and (2) teacher-forced per-step numerical parity against eager `QuantizedHybridCache(mode="fp8")`.
+    prompt_ids = torch.tensor([prompt], dtype=torch.long, device=device)
+    prompt_len = len(prompt)
+    with torch.no_grad(), eng_eager.depth(depth):
+        logits0, prefill_cache, _ = eng_eager.prefill(prompt_ids)
+        assert isinstance(prefill_cache, QuantizedHybridCache) and prefill_cache.mode == "fp8"
+
+        # 1. Zero CUDA-Graph drift: eager T=1 decode over the SAME `StaticQuantizedHybridCache(mode="fp8")`
+        static_eager_cache = StaticQuantizedHybridCache.from_template_cache(
+            prefill_cache,
+            max_cache_len=128,
+            mode="fp8",
+            unpadded_decode=True,
+            fused_fp8_return=_model_supports_fused_fp8_static_kv(model, max_cache_len=128),
+            device=device,
+            model=model,
+        )
+        static_eager_cache.load_from_cache(prefill_cache, seq_len=prompt_len, model=model)
+        static_eager_cache._prefer_own_cache_position = True
+        pos_ids = torch.empty((1, 1), dtype=torch.int64, device=device)
+
+        nxt_tok = logits0[:, -1, :].float().argmax(dim=-1, keepdim=True)
+        static_eager_tokens = [int(nxt_tok.item())]
+        static_eager_logits = logits0
+        with _toy_static_decode_context(model.model, static_eager_cache, pos_ids, patch_experts=True):
+            for step_idx in range(len(res_cg.token_ids) - 1):
+                pos_ids.fill_(prompt_len + step_idx)
+                tm_out = model.model(
+                    input_ids=nxt_tok,
+                    past_key_values=static_eager_cache,
+                    use_cache=True,
+                )
+                static_eager_logits = model.lm_head(tm_out.last_hidden_state[:, -1:, :])
+                static_eager_cache.advance_step(1)
+                nxt_tok = static_eager_logits[:, -1, :].float().argmax(dim=-1, keepdim=True)
+                static_eager_tokens.append(int(nxt_tok.item()))
+
+        assert res_cg.token_ids == static_eager_tokens
+        assert torch.allclose(
+            res_cg.logits_last.float(),
+            static_eager_logits.detach().cpu().float(),
+            atol=5e-3,
+            rtol=5e-3,
+        )
+
+        # 2. Cross-cache FP8 numerical parity: teacher-forced step-by-step on exact `res_cg.token_ids`
+        runner = eng_cg._get_cuda_graph_runner()
+        assert isinstance(runner, CUDAGraphDecodeRunner)
+        cg_slot = runner.prepare_prefill(
+            prefill_cache,
+            prompt_len,
+            depth=depth,
+            batch_size=1,
+            max_cache_len=128,
+            kv_mode="fp8",
+            model=model,
+        )
+        assert cg_slot is not None
+        qcache: Any = prefill_cache
+        for step_idx, tok_id in enumerate(res_cg.token_ids[:-1]):
+            step_tok = torch.tensor([[tok_id]], dtype=torch.long, device=device)
+            step_cg_logits = runner.replay_step(
+                cg_slot,
+                step_tok,
+                prompt_len + step_idx,
+                model=model,
+            ).clone()
+            tm_out, qcache, _ = eng_eager._run_text_model_step(
+                step_tok,
+                qcache,
+                allow_mor_early_exit=False,
+            )
+            step_qcache_logits = model.lm_head(tm_out.last_hidden_state[:, -1:, :])
+
+            cg_f = step_cg_logits.float()
+            qc_f = step_qcache_logits.float()
+            assert torch.allclose(cg_f, qc_f, atol=3e-2, rtol=3e-2), (
+                f"FP8 cross-cache logit drift at step {step_idx} (depth={depth}): "
+                f"max_abs={(cg_f - qc_f).abs().max().item():.5f}"
+            )
+            cos = torch.nn.functional.cosine_similarity(
+                cg_f.reshape(1, -1), qc_f.reshape(1, -1), dim=-1
+            ).item()
+            assert cos > 0.999, f"FP8 cross-cache cosine similarity at step {step_idx} (depth={depth}): {cos:.6f}"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for real torch.cuda.CUDAGraph capture/replay")

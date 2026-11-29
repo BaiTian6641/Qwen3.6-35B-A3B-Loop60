@@ -204,6 +204,190 @@ def compute_causal_ngram_hashes(
     return idx_2gram, idx_3gram, idx_skip2
 
 
+def _flatten_unit_hidden(
+    hidden_states: torch.Tensor,
+    *,
+    name: str = "hidden_states",
+    device: torch.device | None = None,
+) -> tuple[torch.Tensor, int]:
+    """Flatten 2D `[N, D]` or 3D `[B, T, D]` states, drop non-finite/near-zero rows, and unit-normalize."""
+    if hidden_states.ndim == 2:
+        flat = hidden_states
+    elif hidden_states.ndim == 3:
+        flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+    else:
+        raise ValueError(
+            f"{name} must be 2D [N, D] or 3D [B, T, D], got shape {tuple(hidden_states.shape)}"
+        )
+    d_model = int(flat.shape[-1])
+    target_device = flat.device if device is None else device
+    x = flat.detach().to(device=target_device, dtype=torch.float32)
+    if x.shape[0] == 0:
+        return torch.empty((0, d_model), dtype=torch.float32, device=target_device), d_model
+    row_finite = torch.isfinite(x).all(dim=-1)
+    norms = x.norm(dim=-1, keepdim=True)
+    valid = row_finite & torch.isfinite(norms.squeeze(-1)) & (norms.squeeze(-1) > 1e-12)
+    if not bool(valid.any()):
+        return torch.empty((0, d_model), dtype=torch.float32, device=target_device), d_model
+    unit = x[valid] / norms[valid]
+    return unit, d_model
+
+
+@torch.no_grad()
+def build_cluster_scope_prototypes(
+    hidden_states: torch.Tensor,
+    *,
+    num_clusters: int = 8,
+    max_iters: int = 12,
+    seed: int = 0,
+) -> torch.Tensor:
+    """Build deterministic spherical k-means `WISE` cluster-centroid prototypes `[K, D]`.
+
+    Uses deterministic farthest-point initialization (`seed % valid_n` first anchor, then
+    iteratively choosing the token with minimum max-cosine similarity to existing centroids)
+    followed by up to `max_iters` spherical k-means assignment and unit-normalized centroid
+    updates (re-seeding any empty or cancelled cluster to the farthest point).
+    """
+    k_req = int(num_clusters)
+    if k_req < 1:
+        raise ValueError(f"num_clusters must be >= 1, got {num_clusters}")
+    iters = int(max_iters)
+    if iters < 0:
+        raise ValueError(f"max_iters must be >= 0, got {max_iters}")
+
+    u, d_model = _flatten_unit_hidden(hidden_states, name="hidden_states")
+    valid_n = int(u.shape[0])
+    if valid_n == 0:
+        return torch.empty((0, d_model), dtype=torch.float32, device=u.device)
+    if valid_n <= k_req:
+        return u.clone()
+
+    # 1. Deterministic farthest-point initialization on the unit hypersphere
+    first_idx = int(seed) % valid_n
+    chosen_indices: list[int] = [first_idx]
+    chosen_mask = torch.zeros(valid_n, dtype=torch.bool, device=u.device)
+    chosen_mask[first_idx] = True
+    max_sim = u @ u[first_idx]
+
+    for _ in range(1, k_req):
+        scores = max_sim.masked_fill(chosen_mask, float("inf"))
+        next_idx = int(torch.argmin(scores).item())
+        chosen_mask[next_idx] = True
+        chosen_indices.append(next_idx)
+        max_sim = torch.maximum(max_sim, u @ u[next_idx])
+
+    centroids = u[torch.tensor(chosen_indices, dtype=torch.long, device=u.device)].clone()
+
+    # 2. Up to `max_iters` spherical k-means assignment + unit-normalized centroid updates
+    prev_assign: torch.Tensor | None = None
+    had_empty = False
+    for _ in range(iters):
+        sims = u @ centroids.T
+        assign = sims.argmax(dim=-1)
+        if not had_empty and prev_assign is not None and torch.equal(assign, prev_assign):
+            break
+        prev_assign = assign
+
+        one_hot = F.one_hot(assign, num_classes=k_req).to(dtype=torch.float32)
+        new_centroids = one_hot.T @ u
+        c_norms = new_centroids.norm(dim=-1, keepdim=True)
+        valid_c = torch.isfinite(c_norms.squeeze(-1)) & (c_norms.squeeze(-1) > 1e-12)
+
+        if bool(valid_c.any()):
+            new_centroids[valid_c] = new_centroids[valid_c] / c_norms[valid_c]
+
+        had_empty = not bool(valid_c.all())
+        if had_empty:
+            populated = valid_c.clone()
+            for c_idx in range(k_req):
+                if bool(populated[c_idx].item()):
+                    continue
+                if bool(populated.any()):
+                    cur_max_sim = (u @ new_centroids[populated].T).max(dim=-1).values
+                    far_idx = int(torch.argmin(cur_max_sim).item())
+                else:
+                    far_idx = (first_idx + c_idx) % valid_n
+                new_centroids[c_idx] = u[far_idx]
+                populated[c_idx] = True
+
+        centroids = new_centroids
+
+    return centroids
+
+
+@torch.no_grad()
+def calibrate_scope_threshold(
+    in_domain_hidden: torch.Tensor,
+    out_domain_hidden: torch.Tensor,
+    prototypes: torch.Tensor,
+    *,
+    target_recall: float = 0.95,
+    min_threshold: float = 0.35,
+    max_threshold: float = 0.85,
+) -> dict[str, float]:
+    """Calibrate `WISE` cosine-similarity `scope_threshold` on in-domain vs out-of-domain hidden states.
+
+    Computes per-token max cosine similarity `sim = (u @ protos.T).max(dim=-1).values`, sets
+    `q_in = quantile(in_sims, 1.0 - target_recall)` and `q_out = quantile(out_sims, 0.95)`,
+    selects `0.5 * (q_in + q_out)` when `q_out < q_in` (else `q_in`), and clamps to
+    `[min_threshold, max_threshold]`.
+    """
+    recall_f = float(target_recall)
+    min_t = float(min_threshold)
+    max_t = float(max_threshold)
+    if not math.isfinite(recall_f) or not (0.0 <= recall_f <= 1.0):
+        raise ValueError(f"target_recall must be finite and in [0, 1], got {target_recall}")
+    if not math.isfinite(min_t) or not math.isfinite(max_t) or not (0.0 <= min_t <= max_t <= 1.0):
+        raise ValueError(
+            f"min_threshold and max_threshold must be finite with 0 <= min <= max <= 1, "
+            f"got ({min_threshold}, {max_threshold})"
+        )
+
+    if prototypes.ndim == 1:
+        protos_2d = prototypes.unsqueeze(0)
+    elif prototypes.ndim == 2:
+        protos_2d = prototypes
+    else:
+        raise ValueError(f"prototypes must be 1D [D] or 2D [M, D], got shape {tuple(prototypes.shape)}")
+
+    protos_u, d_proto = _flatten_unit_hidden(protos_2d, name="prototypes")
+    if protos_u.shape[0] == 0:
+        raise ValueError("prototypes must contain at least one finite vector with norm > 1e-12")
+
+    in_u, d_in = _flatten_unit_hidden(in_domain_hidden, name="in_domain_hidden", device=protos_u.device)
+    out_u, d_out = _flatten_unit_hidden(out_domain_hidden, name="out_domain_hidden", device=protos_u.device)
+    if d_in != d_proto or d_out != d_proto:
+        raise ValueError(f"hidden feature dims ({d_in}, {d_out}) must match prototypes dim {d_proto}")
+    if in_u.shape[0] == 0:
+        raise ValueError("in_domain_hidden must contain at least one finite vector with norm > 1e-12")
+    if out_u.shape[0] == 0:
+        raise ValueError("out_domain_hidden must contain at least one finite vector with norm > 1e-12")
+
+    in_sims = (in_u @ protos_u.T).max(dim=-1).values
+    out_sims = (out_u @ protos_u.T).max(dim=-1).values
+
+    q_in = float(torch.quantile(in_sims, 1.0 - recall_f).item())
+    q_out = float(torch.quantile(out_sims, 0.95).item())
+    raw_threshold = 0.5 * (q_in + q_out) if q_out < q_in else q_in
+    recommended = min(max(raw_threshold, min_t), max_t)
+
+    in_pass_rate = int((in_sims >= recommended).sum().item()) / float(in_sims.numel())
+    out_reject_rate = int((out_sims < recommended).sum().item()) / float(out_sims.numel())
+    in_p05 = float(torch.quantile(in_sims, 0.05).item())
+    in_median = float(torch.quantile(in_sims, 0.5).item())
+    out_median = float(torch.quantile(out_sims, 0.5).item())
+
+    return {
+        "recommended_threshold": float(recommended),
+        "in_domain_pass_rate": in_pass_rate,
+        "out_domain_reject_rate": out_reject_rate,
+        "in_p05": in_p05,
+        "out_p95": q_out,
+        "in_median": in_median,
+        "out_median": out_median,
+    }
+
+
 @dataclass
 class EngramConfig:
     """Configuration for `ZipfianTieredMoEEngram` and `AnchoredMoEEngramBank`."""
@@ -921,6 +1105,33 @@ class ZipfianTieredMoEEngram(nn.Module):
         return self.scope_prototypes
 
     @torch.no_grad()
+    def register_scope_clusters(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        num_clusters: int = 8,
+        max_iters: int = 12,
+        seed: int = 0,
+        replace: bool = False,
+    ) -> torch.Tensor:
+        """Build spherical k-means `WISE` cluster prototypes from `hidden_states` and register them."""
+        if hidden_states.ndim not in (2, 3):
+            raise ValueError(
+                f"hidden_states must be 2D [N, d_model] or 3D [B, T, d_model], got shape {tuple(hidden_states.shape)}"
+            )
+        if hidden_states.shape[-1] != self.config.d_model:
+            raise ValueError(
+                f"hidden_states last dim must equal d_model={self.config.d_model}, got {hidden_states.shape[-1]}"
+            )
+        protos = build_cluster_scope_prototypes(
+            hidden_states,
+            num_clusters=num_clusters,
+            max_iters=max_iters,
+            seed=seed,
+        )
+        return self.register_scope_prototypes(protos, replace=replace)
+
+    @torch.no_grad()
     def clear_scope_prototypes(self) -> None:
         """Clear all registered `WISE` scope prototypes (reverting to unrestricted pass-through)."""
         self.scope_prototypes = torch.empty(
@@ -1604,6 +1815,26 @@ class AnchoredMoEEngramBank(nn.Module):
         return self.anchor(layer_idx).register_scope_prototypes(prototypes, replace=replace)
 
     @torch.no_grad()
+    def register_scope_clusters(
+        self,
+        layer_idx: int,
+        hidden_states: torch.Tensor,
+        *,
+        num_clusters: int = 8,
+        max_iters: int = 12,
+        seed: int = 0,
+        replace: bool = False,
+    ) -> torch.Tensor:
+        """Build spherical k-means `WISE` cluster prototypes and register them on anchor `layer_idx`."""
+        return self.anchor(layer_idx).register_scope_clusters(
+            hidden_states,
+            num_clusters=num_clusters,
+            max_iters=max_iters,
+            seed=seed,
+            replace=replace,
+        )
+
+    @torch.no_grad()
     def clear_scope_prototypes(self, layer_idx: int | None = None) -> None:
         if layer_idx is not None:
             self.anchor(layer_idx).clear_scope_prototypes()
@@ -2244,6 +2475,8 @@ __all__ = [
     "EngramSMFTracker",
     "Tier1NgramTable",
     "ZipfianTieredMoEEngram",
+    "build_cluster_scope_prototypes",
+    "calibrate_scope_threshold",
     "compute_causal_ngram_hashes",
     "signed_sqrt",
 ]

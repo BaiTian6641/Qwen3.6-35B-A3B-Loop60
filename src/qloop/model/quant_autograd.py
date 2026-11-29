@@ -1571,7 +1571,6 @@ if _HAS_TRITON:
 
         w_e_base = W_ptr + e_id * stride_we
         ws_e_base = Ws_ptr + e_id * stride_se + nb * stride_sn
-        fp8_zero = tl.zeros([BLOCK_M, BLOCK_K], dtype=tl.float32).to(A_ptr.dtype.element_ty)
         out_ty = Y_ptr.dtype.element_ty
 
         offs_m_base = tl.arange(0, BLOCK_M).to(tl.int64)
@@ -1588,8 +1587,7 @@ if _HAS_TRITON:
             ws_ptr = ws_e_base
 
             for _ in range(0, K_blocks):
-                a_raw = tl.load(a_ptrs, mask=mask_m[:, None])
-                a_fp8 = tl.where(mask_m[:, None], a_raw, fp8_zero)
+                a_fp8 = tl.load(a_ptrs, mask=mask_m[:, None], other=0.0)
                 w_fp8 = tl.load(w_ptrs)
                 a_s = tl.load(as_ptrs, mask=mask_m, other=0.0).to(tl.float32)
                 w_s = tl.load(ws_ptr).to(tl.float32)
@@ -1650,7 +1648,6 @@ if _HAS_TRITON:
 
         w_e_base = W_ptr + e_id * stride_we
         ws_e_base = Ws_ptr + e_id * stride_se + kb
-        fp8_zero = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32).to(dY_ptr.dtype.element_ty)
         out_ty = dX_ptr.dtype.element_ty
 
         offs_m_base = tl.arange(0, BLOCK_M).to(tl.int64)
@@ -1668,8 +1665,7 @@ if _HAS_TRITON:
             ws_ptr = ws_e_base
 
             for _ in range(0, N_blocks):
-                dy_raw = tl.load(dy_ptrs, mask=mask_m[:, None])
-                dy_fp8 = tl.where(mask_m[:, None], dy_raw, fp8_zero)
+                dy_fp8 = tl.load(dy_ptrs, mask=mask_m[:, None], other=0.0)
                 w_fp8 = tl.load(w_ptrs)
                 dy_s = tl.load(dys_ptrs, mask=mask_m, other=0.0).to(tl.float32)
                 w_s = tl.load(ws_ptr).to(tl.float32)

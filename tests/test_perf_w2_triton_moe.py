@@ -190,9 +190,19 @@ class _MockNVFP4Experts(nn.Module):
             if gs_kind == "scalar":
                 val = base.float()
             elif gs_kind == "per_expert":
-                val = (torch.rand(e_cnt, 1, 1, generator=g_gen) * 1.5 + 0.5).to(torch.float32) * base.float()
+                val = (
+                    (torch.rand(e_cnt, 1, 1, generator=g_gen) * 1.5 + 0.5).to(
+                        device=base.device, dtype=torch.float32
+                    )
+                    * base.float()
+                )
             elif gs_kind == "per_row":
-                val = (torch.rand(e_cnt, n_dim, 1, generator=g_gen) * 1.5 + 0.5).to(torch.float32) * base.float()
+                val = (
+                    (torch.rand(e_cnt, n_dim, 1, generator=g_gen) * 1.5 + 0.5).to(
+                        device=base.device, dtype=torch.float32
+                    )
+                    * base.float()
+                )
             else:
                 raise ValueError(f"unknown gs_kind={gs_kind!r}")
             return (1.0 / val) if scale_mode == "multiplier" else val
@@ -751,10 +761,10 @@ def test_w2_requires_grad_variants_custom_act_and_env_disable(monkeypatch: pytes
     torch.testing.assert_close(xg.grad.float(), x_ref.grad.float(), atol=3e-2, rtol=3e-2)  # type: ignore[union-attr]
 
     # 5) `QLOOP_W2_TRITON_MOE=0` disables Wave 2 even on CUDA+Triton
-    monkeypatch.setattr(qa, "_w2_triton_moe_enabled", qa._w2_triton_moe_enabled)
+    monkeypatch.setattr(qa, "_w2_triton_moe_enabled", _w2_triton_moe_enabled)
     monkeypatch.setattr(qa, "_HAS_TRITON", True)
     monkeypatch.setenv("QLOOP_W2_TRITON_MOE", "0")
-    assert _w2_triton_moe_enabled(torch.device("cuda:0")) is False
+    assert qa._w2_triton_moe_enabled(torch.device("cuda:0")) is False
 
 
 def test_w2_runtime_fallback_warns_once_and_preserves_exact_parity(
@@ -971,12 +981,22 @@ def test_cuda_w2_nvfp4_moe_autograd_e2e_parity_and_zero_sync(
 
     # Wave 2 fused Triton (`QLOOP_W2_TRITON_MOE=1`) with forbidden dequant & host syncs!
     monkeypatch.setenv("QLOOP_W2_TRITON_MOE", "1")
+    monkeypatch.setattr(qa, "_W2_TRITON_MOE_RUNTIME_WARNED", set())
     x_w2 = x_base.detach().clone().requires_grad_(True)
     w_w2 = w_base.detach().clone().requires_grad_(True)
 
-    # Warm JIT compilation once outside zero-sync guard
-    with torch.no_grad():
-        _ = qa._moe_routed_forward_chunked(x_base, top_idx, w_base, qmoe)
+    # Warm both forward and backward Triton JIT compilation once outside zero-sync guard
+    x_warm = x_base.detach().clone().requires_grad_(True)
+    w_warm = w_base.detach().clone().requires_grad_(True)
+    if use_checkpoint:
+        y_warm = checkpoint(lambda hx, wx: qmoe(hx, top_idx, wx), x_warm, w_warm, use_reentrant=False)
+    else:
+        y_warm = qmoe(x_warm, top_idx, w_warm)
+    (y_warm.float() * loss_w).sum().backward()
+    del x_warm, w_warm, y_warm
+    assert not qa._W2_TRITON_MOE_RUNTIME_WARNED, (
+        f"Unexpected Wave 2 fallback: {qa._W2_TRITON_MOE_RUNTIME_WARNED}"
+    )
 
     def _forbid_deq(*_a: Any, **_kw: Any) -> Any:
         raise AssertionError("_dequant_experts_chunk called during Wave 2 CUDA Triton NVFP4 MoE!")
@@ -994,6 +1014,9 @@ def test_cuda_w2_nvfp4_moe_autograd_e2e_parity_and_zero_sync(
                 y_w2 = qmoe(x_w2, top_idx, w_w2)
             (y_w2.float() * loss_w).sum().backward()
 
+    assert not qa._W2_TRITON_MOE_RUNTIME_WARNED, (
+        f"Unexpected Wave 2 fallback: {qa._W2_TRITON_MOE_RUNTIME_WARNED}"
+    )
     assert guard.violations == [], f"Host-sync ATen ops detected: {guard.violations}"
     assert x_w2.grad is not None and w_w2.grad is not None
     assert x_ref.grad is not None and w_ref.grad is not None
@@ -1071,6 +1094,7 @@ def test_cuda_w2_fp8_w8a8_block128_quantizer_gemm_and_e2e_parity(
         pytest.skip("FP8 W8A8 Tensor-Core GEMM requires sm >= 89 (Ada/Hopper/Blackwell)")
 
     torch.manual_seed(701)
+    monkeypatch.setattr(qa, "_W2_TRITON_MOE_RUNTIME_WARNED", set())
 
     # 1) Dynamic per-token-per-128-block FP8 activation quantizer parity (incl. all-zero & non-multiple-of-32 rows)
     x_q = (torch.randn(137, 512, device=dev) * 1.5).to(torch.bfloat16)
@@ -1094,6 +1118,7 @@ def test_cuda_w2_fp8_w8a8_block128_quantizer_gemm_and_e2e_parity(
     w_f32 = (torch.randn(e_cnt, n_dim, k_dim, device=dev) / math.sqrt(k_dim)).float()
     w_q, w_s = quantize_fp8_blockwise(w_f32, block_size=(128, 128))
     w_deq = dequantize_fp8_tensor(w_q, w_s, dtype=torch.bfloat16, block_size=(128, 128))
+    w_deq_f32 = dequantize_fp8_tensor(w_q, w_s, dtype=torch.float32, block_size=(128, 128))
 
     counts = [0, 192, 0, 65, 256, 13, 0, 140, 0, 96, 128, 0, 74, 60, 0, 0]  # N_tok=1024
     offs = torch.tensor(counts, device=dev, dtype=torch.int32).cumsum(0).to(torch.int32)
@@ -1103,17 +1128,39 @@ def test_cuda_w2_fp8_w8a8_block128_quantizer_gemm_and_e2e_parity(
 
     y_w8a8 = _fp8_grouped_gemm_fwd(x_bf16, w_q, w_s, offs, block_size=(128, 128), force_w8a8=True)
     assert y_w8a8 is not None
+    assert not qa._W2_TRITON_MOE_RUNTIME_WARNED, (
+        f"Unexpected Wave 2 fallback: {qa._W2_TRITON_MOE_RUNTIME_WARNED}"
+    )
+    x_q_pair = _quantize_act_fp8_block128(x_bf16)
+    assert x_q_pair is not None
+    xq_f, xs_f = x_q_pair
+    x_deq_f32 = (xq_f.float().view(m_tot, k_dim // 128, 128) * xs_f.t().unsqueeze(-1)).reshape(m_tot, k_dim)
+    y_w8a8_exact = _ref_grouped_gemm_fwd(x_deq_f32, w_deq_f32, offs)
+    torch.testing.assert_close(y_w8a8.float(), y_w8a8_exact.float(), atol=2e-2, rtol=2e-2)
     y_ref = _ref_grouped_gemm_fwd(x_bf16, w_deq, offs)
     cos_fwd = F.cosine_similarity(y_w8a8.float().flatten(), y_ref.float().flatten(), dim=0)
     assert float(cos_fwd.item()) > 0.997
-    torch.testing.assert_close(y_w8a8.float(), y_ref.float(), atol=8e-2, rtol=8e-2)
+    assert float((y_w8a8.float() - y_ref.float()).abs().mean().item()) < 2.5e-2
+    # Across 1,048,576 elements (4.8σ tail), FP8 E4M3 quantization noise vs BF16 reaches ~0.08-0.10.
+    torch.testing.assert_close(y_w8a8.float(), y_ref.float(), atol=1.5e-1, rtol=1.5e-1)
 
     dx_w8a8 = _fp8_grouped_gemm_bwd_dx(dy_bf16, w_q, w_s, offs, block_size=(128, 128), force_w8a8=True)
     assert dx_w8a8 is not None
+    assert not qa._W2_TRITON_MOE_RUNTIME_WARNED, (
+        f"Unexpected Wave 2 fallback: {qa._W2_TRITON_MOE_RUNTIME_WARNED}"
+    )
+    dy_q_pair = _quantize_act_fp8_block128(dy_bf16)
+    assert dy_q_pair is not None
+    dyq_b, dys_b = dy_q_pair
+    dy_deq_f32 = (dyq_b.float().view(m_tot, n_dim // 128, 128) * dys_b.t().unsqueeze(-1)).reshape(m_tot, n_dim)
+    dx_w8a8_exact = _ref_grouped_gemm_bwd_dx(dy_deq_f32, w_deq_f32, offs)
+    torch.testing.assert_close(dx_w8a8.float(), dx_w8a8_exact.float(), atol=2e-2, rtol=2e-2)
     dx_ref = _ref_grouped_gemm_bwd_dx(dy_bf16, w_deq, offs)
     cos_bwd = F.cosine_similarity(dx_w8a8.float().flatten(), dx_ref.float().flatten(), dim=0)
     assert float(cos_bwd.item()) > 0.997
-    torch.testing.assert_close(dx_w8a8.float(), dx_ref.float(), atol=8e-2, rtol=8e-2)
+    assert float((dx_w8a8.float() - dx_ref.float()).abs().mean().item()) < 3e-2
+    # Contraction dim N=2K amplifies std(dX) by sqrt(2) (~0.85), so 4.8σ FP8 E4M3 tail reaches ~0.11-0.14.
+    torch.testing.assert_close(dx_w8a8.float(), dx_ref.float(), atol=2e-1, rtol=2e-1)
 
     # 3) End-to-end `_QuantMoERoutedAutogradFn` (checkpointed) on `[128, 128]` FP8 MoE with `W8A8=auto` & `N_tok=1024`
     e_moe, h_dim, i_dim = 16, 512, 256
@@ -1141,8 +1188,15 @@ def test_cuda_w2_fp8_w8a8_block128_quantizer_gemm_and_e2e_parity(
     monkeypatch.setenv("QLOOP_W2_TRITON_W8A8", "auto")
     x_8 = x_e2e.detach().clone().requires_grad_(True)
     w_8 = w_e2e.detach().clone().requires_grad_(True)
-    with torch.no_grad():
-        _ = qa._moe_routed_forward_chunked(x_e2e, top_idx, w_e2e, qmoe)
+    # Warm both forward and backward W8A8 Triton JIT compilation once outside zero-sync guard
+    x_warm = x_e2e.detach().clone().requires_grad_(True)
+    w_warm = w_e2e.detach().clone().requires_grad_(True)
+    y_warm = checkpoint(lambda hx, wx: qmoe(hx, top_idx, wx), x_warm, w_warm, use_reentrant=False)
+    (y_warm.float() * loss_w).sum().backward()
+    del x_warm, w_warm, y_warm
+    assert not qa._W2_TRITON_MOE_RUNTIME_WARNED, (
+        f"Unexpected Wave 2 fallback: {qa._W2_TRITON_MOE_RUNTIME_WARNED}"
+    )
 
     with monkeypatch.context() as mp:
         mp.setattr(
@@ -1159,6 +1213,9 @@ def test_cuda_w2_fp8_w8a8_block128_quantizer_gemm_and_e2e_parity(
             y_8 = checkpoint(lambda hx, wx: qmoe(hx, top_idx, wx), x_8, w_8, use_reentrant=False)
             (y_8.float() * loss_w).sum().backward()
 
+    assert not qa._W2_TRITON_MOE_RUNTIME_WARNED, (
+        f"Unexpected Wave 2 fallback: {qa._W2_TRITON_MOE_RUNTIME_WARNED}"
+    )
     assert guard.violations == []
     assert x_8.grad is not None and w_8.grad is not None
     assert x_16.grad is not None and w_16.grad is not None

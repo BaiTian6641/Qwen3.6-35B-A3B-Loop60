@@ -32,6 +32,7 @@ from dataclasses import asdict, dataclass
 from typing import Any, Union
 
 import torch
+import torch.nn.functional as F
 
 from qloop.debug import describe, require
 from qloop.model._cache_compat import extract_output_cache
@@ -106,11 +107,403 @@ def _norm_message(m: Any) -> dict[str, Any]:
     return m
 
 
+def _is_writable_list(obj: Any, attr: str) -> bool:
+    if isinstance(getattr(type(obj), attr, None), property):
+        return False
+    return isinstance(getattr(obj, attr, None), list)
+
+
+def _is_tensor_tree(val: Any) -> bool:
+    if val is None or isinstance(val, torch.Tensor):
+        return True
+    if isinstance(val, (list, tuple)):
+        return all(_is_tensor_tree(x) for x in val)
+    if isinstance(val, dict):
+        return all(_is_tensor_tree(v) for v in val.values())
+    return False
+
+
+def _stack_state_value(vals: list[Any], repeats: list[int]) -> tuple[bool, Any, bool]:
+    """Stack per-prompt recurrent/conv state values into batch dim 0.
+
+    Returns `(ok, stacked_value, saw_tensor)`.
+    """
+    if all(v is None for v in vals):
+        return True, None, False
+    if any(v is None for v in vals):
+        return False, None, False
+    v0 = vals[0]
+    if isinstance(v0, torch.Tensor):
+        if not all(isinstance(v, torch.Tensor) for v in vals):
+            return False, None, False
+        if v0.numel() == 0:
+            if not all(v.numel() == 0 for v in vals):
+                return False, None, False
+            return True, v0.clone(), False
+        if v0.ndim < 1 or v0.shape[0] != 1:
+            return False, None, False
+        trail = v0.shape[1:]
+        if not all(
+            v.ndim == v0.ndim and v.shape[0] == 1 and v.shape[1:] == trail and v.dtype == v0.dtype
+            for v in vals
+        ):
+            return False, None, False
+        parts = [v.clone() if r == 1 else v.repeat_interleave(r, dim=0) for v, r in zip(vals, repeats)]
+        stacked = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+        return True, stacked.contiguous(), True
+    if isinstance(v0, list):
+        if not all(isinstance(v, list) and len(v) == len(v0) for v in vals):
+            return False, None, False
+        out_l: list[Any] = []
+        saw = False
+        for i in range(len(v0)):
+            ok, item, s = _stack_state_value([v[i] for v in vals], repeats)
+            if not ok:
+                return False, None, False
+            out_l.append(item)
+            saw = saw or s
+        return True, out_l, saw
+    if isinstance(v0, tuple):
+        if not all(isinstance(v, tuple) and len(v) == len(v0) for v in vals):
+            return False, None, False
+        out_t: list[Any] = []
+        saw = False
+        for i in range(len(v0)):
+            ok, item, s = _stack_state_value([v[i] for v in vals], repeats)
+            if not ok:
+                return False, None, False
+            out_t.append(item)
+            saw = saw or s
+        return True, tuple(out_t), saw
+    if isinstance(v0, dict):
+        keys = list(v0.keys())
+        if not all(isinstance(v, dict) and set(v.keys()) == set(keys) for v in vals):
+            return False, None, False
+        out_d: dict[Any, Any] = {}
+        saw = False
+        for k in keys:
+            ok, item, s = _stack_state_value([v[k] for v in vals], repeats)
+            if not ok:
+                return False, None, False
+            out_d[k] = item
+            saw = saw or s
+        return True, out_d, saw
+    return False, None, False
+
+
+def _stack_left_padded_kv(vals: list[Any], repeats: list[int], max_len: int) -> tuple[bool, Any, bool]:
+    """Left-pad full-attention KV tensors `[1, G, L_p, D]` with zeros to `[B, G, max_len, D]`.
+
+    Returns `(ok, stacked_kv, saw_tensor)`.
+    """
+    if all(v is None for v in vals):
+        return True, None, False
+    if any(v is None for v in vals):
+        return False, None, False
+    if not all(isinstance(v, torch.Tensor) for v in vals):
+        return False, None, False
+    v0 = vals[0]
+    if v0.numel() == 0:
+        if not all(v.numel() == 0 for v in vals):
+            return False, None, False
+        return True, v0.clone(), False
+    if v0.ndim != 4 or v0.shape[0] != 1:
+        return False, None, False
+    g, d = int(v0.shape[1]), int(v0.shape[3])
+    for v in vals:
+        if v.ndim != 4 or v.shape[0] != 1 or int(v.shape[1]) != g or int(v.shape[3]) != d:
+            return False, None, False
+        if int(v.shape[2]) > max_len or v.dtype != v0.dtype:
+            return False, None, False
+    total_b = sum(repeats)
+    out = v0.new_zeros((total_b, g, max_len, d))
+    row_off = 0
+    for v, r in zip(vals, repeats):
+        seq_l = int(v.shape[2])
+        if seq_l > 0:
+            out[row_off : row_off + r, :, max_len - seq_l :, :] = v
+        row_off += r
+    return True, out, True
+
+
+def _is_stackable_cache(cache: Any) -> bool:
+    """Fast check whether a B=1 prefill cache supports unpadded hybrid stacking."""
+    if cache is None or isinstance(cache, (dict, list, tuple, set, str, bytes, int, float, bool)):
+        return False
+    if not hasattr(cache, "__dict__"):
+        return False
+    # Reject quantized slot caches (`QuantizedHybridCache`) whose slots are custom quant wrappers
+    k_slots = getattr(cache, "_k_slots", None)
+    if isinstance(k_slots, list) and any(s is not None for s in k_slots):
+        return False
+
+    has_top_kv = _is_writable_list(cache, "key_cache") and _is_writable_list(cache, "value_cache")
+    has_top_lin = _is_writable_list(cache, "conv_states") or _is_writable_list(cache, "recurrent_states")
+    layers = getattr(cache, "layers", None)
+    has_layers = isinstance(layers, list) and len(layers) > 0
+
+    if not (has_top_kv or has_top_lin or has_layers):
+        return False
+
+    for attr in ("conv_states", "recurrent_states"):
+        if _is_writable_list(cache, attr) and not all(_is_tensor_tree(x) for x in getattr(cache, attr)):
+            return False
+
+    if hasattr(cache, "engram_conv_states") and not _is_tensor_tree(cache.engram_conv_states):
+        return False
+
+    if has_layers:
+        saw_layer_state = False
+        for lyr in layers:
+            if not hasattr(lyr, "__dict__"):
+                return False
+            if hasattr(lyr, "_quantized_keys") and getattr(lyr, "_quantized_keys", None) is not None:
+                return False
+            if hasattr(lyr, "keys") or hasattr(lyr, "values"):
+                saw_layer_state = True
+            for attr in ("conv_states", "conv_state", "recurrent_states", "recurrent_state"):
+                if hasattr(lyr, attr):
+                    saw_layer_state = True
+                    if not _is_tensor_tree(getattr(lyr, attr)):
+                        return False
+        if not saw_layer_state and not has_top_kv and not has_top_lin:
+            return False
+
+    return True
+
+
+def _shallow_copy_metadata(val: Any) -> Any:
+    if isinstance(val, list):
+        return list(val)
+    if isinstance(val, set):
+        return set(val)
+    if isinstance(val, dict):
+        return dict(val)
+    return val
+
+
+def _stack_hybrid_caches(caches: list[Any], repeats: list[int], prompt_lens: list[int]) -> Any | None:
+    """Stack `B=1` unpadded prefill caches into one batched hybrid cache (`B = sum(repeats)`).
+
+    Supports `ToyHybridCache`, HF `Qwen3_5DynamicCache`, HF `DynamicCache` (both top-level list
+    and `.layers[l]` representations). Full-attention KV caches are left-padded to `max(prompt_lens)`
+    with zeros; linear-attention `conv_states` / `recurrent_states` are stacked/repeated cleanly with
+    ZERO padding tokens. Returns `None` if the cache type cannot be safely stacked.
+    """
+    if not caches or not all(_is_stackable_cache(c) for c in caches):
+        return None
+    cls = type(caches[0])
+    if not all(type(c) is cls for c in caches):
+        return None
+    max_len = max(prompt_lens)
+    total_b = sum(repeats)
+
+    try:
+        dst = cls.__new__(cls)
+    except Exception:
+        return None
+
+    c0 = caches[0]
+    handled_top = {"key_cache", "value_cache", "conv_states", "recurrent_states", "layers", "engram_conv_states"}
+    for k_attr, v_attr in vars(c0).items():
+        if k_attr in handled_top:
+            continue
+        dst.__dict__[k_attr] = _shallow_copy_metadata(v_attr)
+
+    saw_any_tensor = False
+
+    # 1. Top-level writable KV caches (`ToyHybridCache`, `Qwen3_5DynamicCache`, legacy HF `DynamicCache`)
+    if _is_writable_list(c0, "key_cache") and _is_writable_list(c0, "value_cache"):
+        n_slots = len(c0.key_cache)
+        if not all(
+            _is_writable_list(c, "key_cache")
+            and _is_writable_list(c, "value_cache")
+            and len(c.key_cache) == n_slots
+            and len(c.value_cache) == n_slots
+            for c in caches
+        ):
+            return None
+        new_kc: list[Any] = []
+        new_vc: list[Any] = []
+        for l_idx in range(n_slots):
+            ok_k, stk_k, sk = _stack_left_padded_kv([c.key_cache[l_idx] for c in caches], repeats, max_len)
+            ok_v, stk_v, sv = _stack_left_padded_kv([c.value_cache[l_idx] for c in caches], repeats, max_len)
+            if not (ok_k and ok_v):
+                return None
+            new_kc.append(stk_k)
+            new_vc.append(stk_v)
+            saw_any_tensor = saw_any_tensor or sk or sv
+        dst.__dict__["key_cache"] = new_kc
+        dst.__dict__["value_cache"] = new_vc
+
+    # 2. Top-level writable linear-attention states (`conv_states`, `recurrent_states`)
+    for state_attr in ("conv_states", "recurrent_states"):
+        if _is_writable_list(c0, state_attr):
+            n_slots = len(getattr(c0, state_attr))
+            if not all(_is_writable_list(c, state_attr) and len(getattr(c, state_attr)) == n_slots for c in caches):
+                return None
+            new_st: list[Any] = []
+            for l_idx in range(n_slots):
+                ok_s, stk_s, ss = _stack_state_value([getattr(c, state_attr)[l_idx] for c in caches], repeats)
+                if not ok_s:
+                    return None
+                new_st.append(stk_s)
+                saw_any_tensor = saw_any_tensor or ss
+            dst.__dict__[state_attr] = new_st
+
+    # 3. Optional `engram_conv_states`
+    if "engram_conv_states" in vars(c0):
+        if not all("engram_conv_states" in vars(c) for c in caches):
+            return None
+        ok_e, stk_e, se = _stack_state_value([c.engram_conv_states for c in caches], repeats)
+        if not ok_e:
+            return None
+        dst.__dict__["engram_conv_states"] = stk_e
+        saw_any_tensor = saw_any_tensor or se
+
+    # 4. HF >= 5.x per-layer `cache.layers[l]` (`DynamicLayer`, `LinearAttentionLayer`, etc.)
+    if isinstance(getattr(c0, "layers", None), list) and len(c0.layers) > 0:
+        n_layers = len(c0.layers)
+        if not all(isinstance(getattr(c, "layers", None), list) and len(c.layers) == n_layers for c in caches):
+            return None
+        new_layers: list[Any] = []
+        layer_handled = {"keys", "values", "conv_states", "conv_state", "recurrent_states", "recurrent_state"}
+        for l_idx in range(n_layers):
+            l0 = c0.layers[l_idx]
+            l_cls = type(l0)
+            if not all(type(c.layers[l_idx]) is l_cls for c in caches):
+                return None
+            try:
+                dst_lyr = l_cls.__new__(l_cls)
+            except Exception:
+                return None
+            for lk, lv in vars(l0).items():
+                if lk in layer_handled:
+                    continue
+                if lk == "batch_size" and isinstance(lv, int):
+                    dst_lyr.__dict__[lk] = total_b
+                elif lk == "max_batch_size" and isinstance(lv, int):
+                    dst_lyr.__dict__[lk] = max(lv, total_b)
+                elif lk == "cumulative_length" and isinstance(lv, int):
+                    dst_lyr.__dict__[lk] = max_len
+                else:
+                    dst_lyr.__dict__[lk] = _shallow_copy_metadata(lv)
+            if "keys" in vars(l0) or "values" in vars(l0):
+                ok_k, stk_k, sk = _stack_left_padded_kv(
+                    [getattr(c.layers[l_idx], "keys", None) for c in caches], repeats, max_len
+                )
+                ok_v, stk_v, sv = _stack_left_padded_kv(
+                    [getattr(c.layers[l_idx], "values", None) for c in caches], repeats, max_len
+                )
+                if not (ok_k and ok_v):
+                    return None
+                if "keys" in vars(l0):
+                    dst_lyr.__dict__["keys"] = stk_k
+                if "values" in vars(l0):
+                    dst_lyr.__dict__["values"] = stk_v
+                saw_any_tensor = saw_any_tensor or sk or sv
+            for s_attr in ("conv_states", "conv_state", "recurrent_states", "recurrent_state"):
+                if s_attr in vars(l0):
+                    ok_s, stk_s, ss = _stack_state_value(
+                        [getattr(c.layers[l_idx], s_attr, None) for c in caches], repeats
+                    )
+                    if not ok_s:
+                        return None
+                    dst_lyr.__dict__[s_attr] = stk_s
+                    saw_any_tensor = saw_any_tensor or ss
+            new_layers.append(dst_lyr)
+        dst.__dict__["layers"] = new_layers
+
+    if not saw_any_tensor:
+        return None
+    if isinstance(dst.__dict__.get("_seen_tokens"), int):
+        dst.__dict__["_seen_tokens"] = max_len
+    return dst
+
+
+def _find_toy_text_model(model: Any) -> Any | None:
+    """Return the underlying `ToyTextModel` if `model` is (or wraps) a toy model, else `None`."""
+    try:
+        from qloop.model.toy import ToyTextModel
+    except Exception:
+        return None
+    cur = model
+    for _ in range(4):
+        if isinstance(cur, ToyTextModel):
+            return cur
+        nxt = getattr(cur, "model", None)
+        if nxt is None:
+            nxt = getattr(cur, "backbone", None)
+        if nxt is None or nxt is cur:
+            break
+        cur = nxt
+    return None
+
+
+@contextlib.contextmanager
+def _unpadded_toy_decode_context(toy_tm: Any | None, state_box: dict[str, torch.Tensor | None]) -> Iterator[None]:
+    """Scoped RoPE `position_ids` + left-pad `attention_mask` bridge for `ToyTextModel` decode steps."""
+    if toy_tm is None:
+        yield
+        return
+    from qloop.model import toy as toy_mod
+
+    rotary = getattr(toy_tm, "rotary_emb", None)
+    impl = str(getattr(getattr(toy_tm, "config", None), "_attn_implementation", "eager"))
+    orig_attn = toy_mod.TOY_ATTENTION_FUNCTIONS.get(impl)
+
+    def _rotary_pre(_mod: Any, args: tuple[Any, ...]) -> tuple[Any, ...] | None:
+        pos = state_box.get("position_ids")
+        if pos is not None and len(args) >= 2:
+            return (args[0], pos, *args[2:])
+        return None
+
+    def _masked_toy_attn(
+        module: Any,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        scaling: float | None = None,
+        dropout: float = 0.0,
+        **kwargs: Any,
+    ) -> Any:
+        active_mask = state_box.get("attention_mask")
+        if active_mask is None or orig_attn is None:
+            assert orig_attn is not None
+            return orig_attn(module, query, key, value, attention_mask, scaling=scaling, dropout=dropout, **kwargs)
+        if orig_attn is toy_mod.dense_causal_attention:
+            h, g = query.shape[1], key.shape[1]
+            tq, tk = query.shape[-2], key.shape[-2]
+            k_rep = key.repeat_interleave(h // g, dim=1)
+            v_rep = value.repeat_interleave(h // g, dim=1)
+            qpos = torch.arange(tk - tq, tk, device=query.device)[:, None]
+            causal = torch.arange(tk, device=query.device)[None, :] <= qpos
+            key_ok = active_mask[:, None, None, :tk].to(dtype=torch.bool, device=query.device)
+            mask = causal[None, None, :, :] & key_ok
+            o = F.scaled_dot_product_attention(query, k_rep, v_rep, attn_mask=mask, scale=scaling)
+            return o.transpose(1, 2), None
+        return orig_attn(module, query, key, value, active_mask, scaling=scaling, dropout=dropout, **kwargs)
+
+    rot_handle = rotary.register_forward_pre_hook(_rotary_pre) if rotary is not None else None
+    if orig_attn is not None:
+        toy_mod.TOY_ATTENTION_FUNCTIONS[impl] = _masked_toy_attn
+    try:
+        yield
+    finally:
+        if rot_handle is not None:
+            rot_handle.remove()
+        if orig_attn is not None:
+            toy_mod.TOY_ATTENTION_FUNCTIONS[impl] = orig_attn
+
+
 class Generator:
     """`generate(prompts, ...) -> list (per prompt) of list (per sample) of GenOut`."""
 
     def __init__(self, model: Any, tokenizer: Any, device: Any = None, loop_controller: Any = None, *,
-                 batch_size: int = 1, padded_batching: bool = False, eos_token_ids: Sequence[int] | None = None,
+                 batch_size: int = 1, padded_batching: bool = False,
+                 unpadded_batched_decode: bool | None = None,
+                 eos_token_ids: Sequence[int] | None = None,
                  max_context: int | None = None, chat_template_kwargs: dict[str, Any] | None = None):
         self.model = model
         self.tokenizer = tokenizer
@@ -118,19 +511,29 @@ class Generator:
         self.loop_controller = loop_controller
         self.batch_size = max(1, int(batch_size))
         self.padded_batching = bool(padded_batching)
+        self._unpadded_explicit: bool | None = (
+            None if unpadded_batched_decode is None else bool(unpadded_batched_decode)
+        )
+        self.unpadded_batched_decode: bool = (
+            bool(unpadded_batched_decode)
+            if unpadded_batched_decode is not None
+            else (not self.padded_batching and self.batch_size > 1)
+        )
         self.max_context = max_context
         self.chat_template_kwargs = dict(chat_template_kwargs or {})
         self.eos_token_ids = self._resolve_eos(eos_token_ids)
         params = _forward_params(model)
         self._accepts_mask = "attention_mask" in params
+        self._accepts_position_ids = "position_ids" in params
         self._logits_kw = next((k for k in ("logits_to_keep", "num_logits_to_keep") if k in params), None)
         self._cache_kw = "cache" if ("cache" in params and "past_key_values" not in params) else "past_key_values"
+        self._toy_tm = _find_toy_text_model(model)
         if self.padded_batching and not self._accepts_mask:
             raise ValueError(f"padded_batching=True but {type(model).__name__}.forward has no attention_mask "
                              "argument; left padding would silently corrupt outputs")
-        log.debug("Generator: device=%s eos=%s batch_size=%d padded=%s logits_kw=%s loop=%s", self.device,
-                  self.eos_token_ids, self.batch_size, self.padded_batching, self._logits_kw,
-                  loop_controller is not None)
+        log.debug("Generator: device=%s eos=%s batch_size=%d padded=%s unpadded_batched=%s logits_kw=%s loop=%s",
+                  self.device, self.eos_token_ids, self.batch_size, self.padded_batching,
+                  self.unpadded_batched_decode, self._logits_kw, loop_controller is not None)
 
     # ------------------------------------------------------------------ tokenizer helpers
     def _resolve_eos(self, explicit: Sequence[int] | None) -> set[int]:
@@ -218,12 +621,24 @@ class Generator:
                 self.model.train()
 
     # ------------------------------------------------------------------ public API
+    def _should_use_unpadded_batch(self, bs: int, override: bool | None) -> bool:
+        if self.padded_batching:
+            return False
+        if override is not None:
+            return bool(override)
+        if self.unpadded_batched_decode:
+            return True
+        if self._unpadded_explicit is False:
+            return False
+        return bs > 1
+
     def generate(self, prompts: Sequence[Prompt], max_new_tokens: int = 256, temperature: float = 0.0,
                  top_p: float = 1.0, n: int = 1, stop: Sequence[str] | None = None,
                  seed: int | Sequence[int] = 0, *, top_k: int = 0, depth: int | None = None,
                  return_logprobs: bool = False, logprob_temperature: float | None = None,
                  chat_template_kwargs: dict[str, Any] | None = None,
-                 batch_size: int | None = None) -> list[list[GenOut]]:
+                 batch_size: int | None = None,
+                 unpadded_batched_decode: bool | None = None) -> list[list[GenOut]]:
         if isinstance(prompts, (str, dict)):
             raise TypeError("generate() takes a LIST of prompts; wrap a single prompt as [prompt]")
         prompts = list(prompts)
@@ -241,7 +656,8 @@ class Generator:
         stops = [s for s in (stop or []) if s]
         encoded = [self.encode_prompt(p, chat_template_kwargs) for p in prompts]
         bs = max(1, int(batch_size or self.batch_size))
-        if not self.padded_batching:
+        use_unpadded = self._should_use_unpadded_batch(bs, unpadded_batched_decode)
+        if not self.padded_batching and not use_unpadded:
             bs = 1
         results: list[list[GenOut]] = [[] for _ in prompts]
         t0 = time.time()
@@ -250,14 +666,29 @@ class Generator:
             order = list(order)
             for c in range(0, len(order), bs):
                 chunk = order[c:c + bs]
-                rows, keys, row_seeds = [], [], []
+                keys, row_seeds = [], []
                 for pi in chunk:
                     for j in range(n):
-                        rows.append(encoded[pi])
                         keys.append(pi)
                         row_seeds.append((seeds[pi] * 7919 + j) % (2**62))
-                outs = self._generate_rows(rows, row_seeds, max_new_tokens, temperature, top_p, top_k, stops,
-                                           return_logprobs, logprob_temperature=logprob_temperature)
+                if use_unpadded and (len(chunk) > 1 or n > 1):
+                    chunk_prompts = [encoded[pi] for pi in chunk]
+                    outs = self._generate_unpadded_batched(
+                        chunk_prompts,
+                        n,
+                        row_seeds,
+                        max_new_tokens,
+                        temperature,
+                        top_p,
+                        top_k,
+                        stops,
+                        return_logprobs,
+                        logprob_temperature=logprob_temperature,
+                    )
+                else:
+                    rows = [encoded[pi] for pi in chunk for _ in range(n)]
+                    outs = self._generate_rows(rows, row_seeds, max_new_tokens, temperature, top_p, top_k, stops,
+                                               return_logprobs, logprob_temperature=logprob_temperature)
                 for pi, o in zip(keys, outs):
                     results[pi].append(o)
         ntok = sum(o.completion_tokens for r in results for o in r)
@@ -267,12 +698,15 @@ class Generator:
         return results
 
     # ------------------------------------------------------------------ internals
-    def _forward(self, ids: torch.Tensor, cache: Any, mask: torch.Tensor | None, prefill: bool) -> Any:
+    def _forward(self, ids: torch.Tensor, cache: Any, mask: torch.Tensor | None, prefill: bool,
+                 position_ids: torch.Tensor | None = None) -> Any:
         kwargs: dict[str, Any] = {"use_cache": True}
         if cache is not None:
             kwargs[self._cache_kw] = cache
-        if mask is not None:
+        if mask is not None and self._accepts_mask:
             kwargs["attention_mask"] = mask
+        if position_ids is not None and self._accepts_position_ids:
+            kwargs["position_ids"] = position_ids
         if prefill and self._logits_kw:
             kwargs[self._logits_kw] = 1
         out = self.model(input_ids=ids, **kwargs)
@@ -310,23 +744,26 @@ class Generator:
                 return s
         return None
 
-    def _generate_rows(self, rows: list[list[int]], seeds: list[int], max_new_tokens: int, temperature: float,
-                       top_p: float, top_k: int, stops: list[str], want_lp: bool,
-                       *, logprob_temperature: float | None = None) -> list[GenOut]:
-        b = len(rows)
-        lens = [len(r) for r in rows]
-        t = max(lens)
-        padded = any(x != t for x in lens)
-        require(not padded or self.padded_batching, "internal: rows of different length without padded batching",
-                lens=lens)
+    def _decode_from_prefill(
+        self,
+        logits: torch.Tensor,
+        cache: Any,
+        lens: list[int],
+        seeds: list[int],
+        attn: torch.Tensor | None,
+        row_pos: torch.Tensor | None,
+        max_new_tokens: int,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        stops: list[str],
+        want_lp: bool,
+        *,
+        logprob_temperature: float | None = None,
+        use_toy_bridge: bool = False,
+    ) -> list[GenOut]:
+        b = len(lens)
         pad = self._pad_id()
-        ids = torch.full((b, t), pad, dtype=torch.long)
-        mask = torch.zeros((b, t), dtype=torch.long)
-        for i, r in enumerate(rows):
-            ids[i, t - len(r):] = torch.tensor(r, dtype=torch.long)
-            mask[i, t - len(r):] = 1
-        ids, mask = ids.to(self.device), mask.to(self.device)
-        attn = mask if padded else None
         sampling = temperature > 0
         gens = None
         if sampling:
@@ -339,48 +776,51 @@ class Generator:
         finish = ["length"] * b
         reason: list[str | int | None] = [None] * b
         done = [False] * b
-        if max_new_tokens == 0:
-            return [GenOut("", [], [] if want_lp else None, "length", lens[i]) for i in range(b)]
-        try:
-            logits, cache = self._forward(ids, None, attn, prefill=True)
-        except Exception as e:
-            raise RuntimeError(f"prefill failed for batch of {b} rows (len {t}): {type(e).__name__}: {e} | "
-                               f"input_ids={describe(ids)}") from e
-        for step in range(max_new_tokens):
-            on_gen_dev = gens is None or gens[0].device == logits.device
-            logits_s = logits if on_gen_dev else logits.to(gens[0].device)
-            nxt = self._sample(logits_s, temperature, top_p, top_k, gens).to(logits.device)
-            lp_vals = None
-            if want_lp:
-                lp_logits = (
-                    logits / float(logprob_temperature)
-                    if (logprob_temperature is not None and float(logprob_temperature) != 1.0)
-                    else logits
-                )
-                lp_vals = torch.log_softmax(lp_logits, dim=-1).gather(1, nxt[:, None]).squeeze(1).tolist()
-            nxt_l = nxt.tolist()
-            for i in range(b):
-                if done[i]:
-                    continue
-                tok = int(nxt_l[i])
-                toks[i].append(tok)
-                if lp_vals is not None:
-                    lps[i].append(float(lp_vals[i]))
-                if tok in self.eos_token_ids:
-                    done[i], finish[i], reason[i] = True, "stop", tok
-                elif stops:
-                    hit = self._hit_stop(toks[i], stops, window)
-                    if hit is not None:
-                        done[i], finish[i], reason[i] = True, "stop", hit
-                if not done[i] and self.max_context is not None and lens[i] + len(toks[i]) >= self.max_context:
-                    done[i] = True  # finish_reason stays "length"
-            if all(done) or step == max_new_tokens - 1:
-                break
-            feed = torch.tensor([[tk[-1] if not d else pad] for tk, d in zip(toks, done)], dtype=torch.long,
-                                device=self.device)
-            if attn is not None:
-                attn = torch.cat([attn, torch.ones((b, 1), dtype=attn.dtype, device=attn.device)], dim=1)
-            logits, cache = self._forward(feed, cache, attn, prefill=False)
+        toy_state: dict[str, torch.Tensor | None] = {"attention_mask": None, "position_ids": None}
+        ctx = _unpadded_toy_decode_context(self._toy_tm if use_toy_bridge else None, toy_state)
+        with ctx:
+            for step in range(max_new_tokens):
+                on_gen_dev = gens is None or gens[0].device == logits.device
+                logits_s = logits if on_gen_dev else logits.to(gens[0].device)
+                nxt = self._sample(logits_s, temperature, top_p, top_k, gens).to(logits.device)
+                lp_vals = None
+                if want_lp:
+                    lp_logits = (
+                        logits / float(logprob_temperature)
+                        if (logprob_temperature is not None and float(logprob_temperature) != 1.0)
+                        else logits
+                    )
+                    lp_vals = torch.log_softmax(lp_logits, dim=-1).gather(1, nxt[:, None]).squeeze(1).tolist()
+                nxt_l = nxt.tolist()
+                for i in range(b):
+                    if done[i]:
+                        continue
+                    tok = int(nxt_l[i])
+                    toks[i].append(tok)
+                    if lp_vals is not None:
+                        lps[i].append(float(lp_vals[i]))
+                    if tok in self.eos_token_ids:
+                        done[i], finish[i], reason[i] = True, "stop", tok
+                    elif stops:
+                        hit = self._hit_stop(toks[i], stops, window)
+                        if hit is not None:
+                            done[i], finish[i], reason[i] = True, "stop", hit
+                    if not done[i] and self.max_context is not None and lens[i] + len(toks[i]) >= self.max_context:
+                        done[i] = True  # finish_reason stays "length"
+                if all(done) or step == max_new_tokens - 1:
+                    break
+                feed = torch.tensor([[tk[-1] if not d else pad] for tk, d in zip(toks, done)], dtype=torch.long,
+                                    device=self.device)
+                if attn is not None:
+                    attn = torch.cat([attn, torch.ones((b, 1), dtype=attn.dtype, device=attn.device)], dim=1)
+                pos_ids = row_pos[:, None] if row_pos is not None else None
+                if use_toy_bridge:
+                    toy_state["attention_mask"] = attn
+                    toy_state["position_ids"] = pos_ids
+                logits, cache = self._forward(feed, cache, attn, prefill=False, position_ids=pos_ids)
+                if row_pos is not None:
+                    step_inc = torch.tensor([0 if d else 1 for d in done], dtype=row_pos.dtype, device=row_pos.device)
+                    row_pos = row_pos + step_inc
 
         outs = []
         for i in range(b):
@@ -392,3 +832,189 @@ class Generator:
                     text = text[:cut]
             outs.append(GenOut(text, toks[i], lps[i] if want_lp else None, finish[i], lens[i], reason[i]))
         return outs
+
+    def _generate_rows(self, rows: list[list[int]], seeds: list[int], max_new_tokens: int, temperature: float,
+                       top_p: float, top_k: int, stops: list[str], want_lp: bool,
+                       *, logprob_temperature: float | None = None) -> list[GenOut]:
+        b = len(rows)
+        lens = [len(r) for r in rows]
+        t = max(lens)
+        padded = any(x != t for x in lens)
+        require(not padded or self.padded_batching, "internal: rows of different length without padded batching",
+                lens=lens)
+        if max_new_tokens == 0:
+            return [GenOut("", [], [] if want_lp else None, "length", lens[i]) for i in range(b)]
+        pad = self._pad_id()
+        ids = torch.full((b, t), pad, dtype=torch.long)
+        mask = torch.zeros((b, t), dtype=torch.long)
+        for i, r in enumerate(rows):
+            ids[i, t - len(r):] = torch.tensor(r, dtype=torch.long)
+            mask[i, t - len(r):] = 1
+        ids, mask = ids.to(self.device), mask.to(self.device)
+        attn = mask if padded else None
+        try:
+            logits, cache = self._forward(ids, None, attn, prefill=True)
+        except Exception as e:
+            raise RuntimeError(f"prefill failed for batch of {b} rows (len {t}): {type(e).__name__}: {e} | "
+                               f"input_ids={describe(ids)}") from e
+        return self._decode_from_prefill(
+            logits,
+            cache,
+            lens,
+            seeds,
+            attn,
+            None,
+            max_new_tokens,
+            temperature,
+            top_p,
+            top_k,
+            stops,
+            want_lp,
+            logprob_temperature=logprob_temperature,
+        )
+
+    def _generate_unpadded_batched(
+        self,
+        unique_prompts: list[list[int]],
+        n: int,
+        row_seeds: list[int],
+        max_new_tokens: int,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        stops: list[str],
+        want_lp: bool,
+        *,
+        logprob_temperature: float | None = None,
+    ) -> list[GenOut]:
+        """Unpadded `B=1` prefill per unique prompt + stacked hybrid-cache batched `T=1` decode.
+
+        Zero padding tokens ever enter Gated DeltaNet / GDN-2 layers during either prefill or decode.
+        Gracefully falls back to serial per-prompt generation if the cache or model cannot be stacked.
+        """
+        prompt_lens = [len(p) for p in unique_prompts]
+        row_lens = [L for L in prompt_lens for _ in range(n)]
+        if max_new_tokens == 0:
+            return [GenOut("", [], [] if want_lp else None, "length", L) for L in row_lens]
+
+        max_len = max(prompt_lens)
+        has_left_pad = any(seq_len != max_len for seq_len in prompt_lens)
+        can_handle_left_pad = (self._toy_tm is not None) or (self._accepts_mask and self._accepts_position_ids)
+        if has_left_pad and not can_handle_left_pad:
+            outs_fb: list[GenOut] = []
+            for p_idx, p_ids in enumerate(unique_prompts):
+                s_slice = row_seeds[p_idx * n : (p_idx + 1) * n]
+                outs_fb.extend(
+                    self._generate_rows(
+                        [p_ids] * n, s_slice, max_new_tokens, temperature, top_p, top_k, stops, want_lp,
+                        logprob_temperature=logprob_temperature,
+                    )
+                )
+            return outs_fb
+
+        # 1. Unpadded B=1 prefill per unique prompt (check stackability right after prompt 0)
+        prefill_logits: list[torch.Tensor] = []
+        prefill_caches: list[Any] = []
+        for p_idx, p_ids in enumerate(unique_prompts):
+            ids_1 = torch.tensor([p_ids], dtype=torch.long, device=self.device)
+            try:
+                lg_p, cache_p = self._forward(ids_1, None, None, prefill=True)
+            except Exception as e:
+                raise RuntimeError(
+                    f"unpadded prefill failed for prompt {p_idx} (len {len(p_ids)}): {type(e).__name__}: {e} | "
+                    f"input_ids={describe(ids_1)}"
+                ) from e
+            if p_idx == 0 and not _is_stackable_cache(cache_p):
+                log.debug(
+                    "unpadded_batched_decode: cache type %s is not stackable; falling back to serial",
+                    type(cache_p).__name__,
+                )
+                outs_fb = []
+                if n == 1:
+                    outs_fb.extend(
+                        self._decode_from_prefill(
+                            lg_p, cache_p, [len(p_ids)], [row_seeds[0]], None, None,
+                            max_new_tokens, temperature, top_p, top_k, stops, want_lp,
+                            logprob_temperature=logprob_temperature,
+                        )
+                    )
+                else:
+                    outs_fb.extend(
+                        self._generate_rows(
+                            [p_ids] * n, row_seeds[:n], max_new_tokens, temperature, top_p, top_k, stops, want_lp,
+                            logprob_temperature=logprob_temperature,
+                        )
+                    )
+                for rem_idx in range(1, len(unique_prompts)):
+                    s_slice = row_seeds[rem_idx * n : (rem_idx + 1) * n]
+                    outs_fb.extend(
+                        self._generate_rows(
+                            [unique_prompts[rem_idx]] * n, s_slice, max_new_tokens, temperature, top_p, top_k,
+                            stops, want_lp, logprob_temperature=logprob_temperature,
+                        )
+                    )
+                return outs_fb
+            prefill_logits.append(lg_p)
+            prefill_caches.append(cache_p)
+
+        # 2. Stack hybrid caches (left-pad ONLY full-attention KV; stack/repeat linear states verbatim)
+        repeats = [n] * len(unique_prompts)
+        stacked_cache = _stack_hybrid_caches(prefill_caches, repeats, prompt_lens)
+        if stacked_cache is None:
+            log.debug(
+                "unpadded_batched_decode: stacking %d caches of type %s failed; falling back to serial",
+                len(prefill_caches),
+                type(prefill_caches[0]).__name__,
+            )
+            outs_fb = []
+            for p_idx, p_ids in enumerate(unique_prompts):
+                s_slice = row_seeds[p_idx * n : (p_idx + 1) * n]
+                if n == 1:
+                    outs_fb.extend(
+                        self._decode_from_prefill(
+                            prefill_logits[p_idx], prefill_caches[p_idx], [len(p_ids)], s_slice, None, None,
+                            max_new_tokens, temperature, top_p, top_k, stops, want_lp,
+                            logprob_temperature=logprob_temperature,
+                        )
+                    )
+                else:
+                    outs_fb.extend(
+                        self._generate_rows(
+                            [p_ids] * n, s_slice, max_new_tokens, temperature, top_p, top_k, stops, want_lp,
+                            logprob_temperature=logprob_temperature,
+                        )
+                    )
+            return outs_fb
+
+        logits = torch.cat(
+            [lg if n == 1 else lg.expand(n, -1) for lg in prefill_logits],
+            dim=0,
+        ).contiguous()
+        del prefill_logits, prefill_caches
+
+        total_b = len(row_lens)
+        attn: torch.Tensor | None = None
+        row_pos: torch.Tensor | None = None
+        if has_left_pad:
+            attn = torch.zeros((total_b, max_len), dtype=torch.long, device=self.device)
+            for i, seq_l in enumerate(row_lens):
+                attn[i, max_len - seq_l :] = 1
+            row_pos = torch.tensor(row_lens, dtype=torch.long, device=self.device)
+
+        # 3. Unpadded T=1 batched decode
+        return self._decode_from_prefill(
+            logits,
+            stacked_cache,
+            row_lens,
+            row_seeds,
+            attn,
+            row_pos,
+            max_new_tokens,
+            temperature,
+            top_p,
+            top_k,
+            stops,
+            want_lp,
+            logprob_temperature=logprob_temperature,
+            use_toy_bridge=bool(has_left_pad and self._toy_tm is not None),
+        )

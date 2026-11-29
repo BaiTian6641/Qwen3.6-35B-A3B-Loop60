@@ -20,8 +20,10 @@ from qloop.infer.engine import (
     OptimizedLoopInferenceEngine,
     QuantizedHybridCache,
     StaticQuantizedHybridCache,
+    _CapturedGraphSlot,
     _InPlaceTensorList,
     _measure_any_cache_bytes,
+    _model_supports_fused_fp8_static_kv,
     _toy_experts_graph_safe_forward,
     _toy_static_decode_context,
     choose_static_cache_bucket,
@@ -608,6 +610,299 @@ def test_cudagraph_runner_lru_and_failure_caching(monkeypatch: pytest.MonkeyPatc
     runner.clear()
     assert runner.prepare_prefill(cache, 4, depth=1, batch_size=1, max_cache_len=64, kv_mode="native") is None
     assert attempts == 2
+
+
+# ============================================================================ 3b. Verifier regression tests (items 1-6)
+
+
+def test_tf524_dict_backed_linear_attention_layer_extraction_and_dtype_preserve() -> None:
+    """Blocker 1 + Hardening 7: unwrap TF 5.24.1 `{0: tensor}` & `{0: None}` dicts and preserve existing dtype/ptr."""
+    torch.manual_seed(101)
+    conv0 = torch.randn(1, 12, 4, dtype=torch.bfloat16)
+    rec0 = torch.randn(1, 2, 8, 8, dtype=torch.float32)
+    k1 = torch.randn(1, 2, 6, 8, dtype=torch.bfloat16)
+    v1 = torch.randn(1, 2, 6, 8, dtype=torch.bfloat16)
+
+    # Layer 0: active linear_attention with dict {0: tensor}; Layer 1: full_attention;
+    # Layer 2: inactive Pass-2 linear_attention at d=1 with dict {0: None}
+    tf524_cache = _MockHF524DynamicCache(
+        layers=[
+            _MockHF524Layer(conv_states={0: conv0}, recurrent_states={0: rec0}),  # type: ignore[arg-type]
+            _MockHF524Layer(keys=k1, values=v1),
+            _MockHF524Layer(conv_states={0: None}, recurrent_states={0: None}),  # type: ignore[arg-type]
+        ],
+        layer_types=["linear_attention", "full_attention", "linear_attention"],
+    )
+
+    sc = StaticQuantizedHybridCache.from_template_cache(tf524_cache, max_cache_len=32, mode="native")
+    assert isinstance(sc.conv_states[0], torch.Tensor)
+    assert isinstance(sc.recurrent_states[0], torch.Tensor)
+    assert sc.conv_states[2] is None
+    assert sc.recurrent_states[2] is None
+    assert bool(sc.has_previous_state(0)) is True
+    assert bool(sc.has_previous_state(2)) is False
+
+    conv_ptr = sc.conv_states[0].data_ptr()
+    rec_ptr = sc.recurrent_states[0].data_ptr()
+
+    sc.load_from_cache(tf524_cache, seq_len=6)
+    assert sc.conv_states[0].data_ptr() == conv_ptr
+    assert sc.recurrent_states[0].data_ptr() == rec_ptr
+    assert torch.equal(sc.conv_states[0], conv0)
+    assert torch.equal(sc.recurrent_states[0], rec0)
+    assert torch.equal(sc.key_cache[1][:, :, :6, :], k1)
+    assert sc.conv_states[2] is None and sc.recurrent_states[2] is None
+
+    # Hardening 7: source tensor in different dtype (fp32 -> bf16 existing slot) preserves existing dtype & data_ptr!
+    conv0_fp32 = torch.randn(1, 12, 4, dtype=torch.float32)
+    rec0_bf16 = torch.randn(1, 2, 8, 8, dtype=torch.bfloat16)
+    tf524_cache_mixed = _MockHF524DynamicCache(
+        layers=[
+            _MockHF524Layer(conv_states={0: conv0_fp32}, recurrent_states={0: rec0_bf16}),  # type: ignore[arg-type]
+            _MockHF524Layer(keys=k1, values=v1),
+            _MockHF524Layer(conv_states={0: None}, recurrent_states={0: None}),  # type: ignore[arg-type]
+        ],
+        layer_types=["linear_attention", "full_attention", "linear_attention"],
+    )
+    sc.load_from_cache(tf524_cache_mixed, seq_len=6)
+    assert sc.conv_states[0].data_ptr() == conv_ptr
+    assert sc.conv_states[0].dtype == torch.bfloat16
+    assert torch.equal(sc.conv_states[0], conv0_fp32.to(torch.bfloat16))
+    assert sc.recurrent_states[0].data_ptr() == rec_ptr
+    assert sc.recurrent_states[0].dtype == torch.float32
+    assert torch.equal(sc.recurrent_states[0], rec0_bf16.to(torch.float32))
+
+
+def test_generator_cuda_graph_runner_unwraps_text_model_and_blocks_mounted_engram(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocker 2: Generator resolves (tm, head), forwards cache_position/position_ids, & guards mounted Engram."""
+    recorded_tm_calls: list[dict[str, Any]] = []
+
+    class _MockTF524TextModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = type("Cfg", (), {"vocab_size": 16, "hidden_size": 8})()
+            self.embed_tokens = torch.nn.Embedding(16, 8)
+            self.layers = torch.nn.ModuleList([torch.nn.Identity()])
+
+        def forward(
+            self,
+            input_ids: torch.Tensor | None = None,
+            attention_mask: torch.Tensor | None = None,
+            position_ids: torch.Tensor | None = None,
+            cache: Any = None,
+            use_cache: bool = False,
+            cache_position: torch.Tensor | None = None,
+        ) -> Any:
+            recorded_tm_calls.append(
+                {
+                    "input_ids": input_ids,
+                    "attention_mask": attention_mask,
+                    "position_ids": position_ids,
+                    "cache": cache,
+                    "use_cache": use_cache,
+                    "cache_position": cache_position,
+                }
+            )
+            h = self.embed_tokens(input_ids)
+            return type("Out", (), {"last_hidden_state": h, "cache": cache})()
+
+    class _MockMultimodalOuter(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.language_model = _MockTF524TextModel()
+            self.lm_head = torch.nn.Linear(8, 16, bias=False)
+
+        def forward(self, input_ids: torch.Tensor, **kwargs: Any) -> Any:
+            raise AssertionError("Generator CUDA Graph runner must bypass multimodal outer forward!")
+
+    outer = _MockMultimodalOuter().eval()
+    gen = Generator(outer, ByteTokenizer(), "cpu", use_cuda_graphs=True)
+    runner = gen._get_cuda_graph_runner()
+    assert runner.text_model is outer.model.language_model
+    assert runner.lm_head is outer.lm_head
+    assert runner.step_fn is not None
+
+    sc = StaticQuantizedHybridCache(num_layers=1, layer_types=["full_attention"], max_cache_len=32)
+    ids = torch.tensor([[3], [5]], dtype=torch.long)
+    pos_ids = torch.tensor([[11], [11]], dtype=torch.long)
+    cpos = torch.tensor([11], dtype=torch.long)
+    logits = runner.step_fn(ids, pos_ids, cpos, sc)
+    assert logits.shape == (2, 16)
+    assert len(recorded_tm_calls) == 1
+    call = recorded_tm_calls[0]
+    assert call["cache"] is sc
+    assert call["attention_mask"] is None
+    assert call["position_ids"] is pos_ids
+    assert call["cache_position"] is cpos
+    assert call["use_cache"] is True
+
+    # Mounted Engram guard in Generator._decode_from_prefill: must NOT attempt prepare_prefill!
+    from qloop.eval.generate import _has_mounted_engram
+
+    class _FakeEngramBank:
+        def export_ngram_cues(self) -> None:
+            pass
+
+    toy = build_toy(seed=7, vocab_size=ByteTokenizer.vocab_size)
+    assert _has_mounted_engram(toy) is False
+    toy.model.engram = _FakeEngramBank()  # type: ignore[attr-defined]
+    assert _has_mounted_engram(toy) is True
+    gen_eng = Generator(toy, ByteTokenizer(), "cpu", use_cuda_graphs=True)
+    monkeypatch.setattr(
+        gen_eng,
+        "_get_cuda_graph_runner",
+        lambda: (_ for _ in ()).throw(AssertionError("mounted Engram must disable CUDA Graph runner")),
+    )
+    out_eng = gen_eng.generate(["abc"], max_new_tokens=4)[0][0]
+    assert len(out_eng.token_ids) == 4
+    assert gen_eng._last_cuda_graph_used is False
+
+    # Wrapper forwarding `**kwargs` (like Qwen36LoopHSSDForCausalLM / single-class mock) still forwards cache_position
+    seen_varkw: list[dict[str, Any]] = []
+
+    class _MockVarKwSingleModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros(1))
+
+        def forward(self, input_ids: torch.Tensor, **kwargs: Any) -> Any:
+            seen_varkw.append(dict(kwargs))
+            b, t = input_ids.shape
+            return type("O", (), {"logits": torch.zeros(b, t, 16), "past_key_values": kwargs.get("past_key_values")})()
+
+    gen_vk = Generator(_MockVarKwSingleModel(), ByteTokenizer(), "cpu", use_cuda_graphs=True)
+    r_vk = gen_vk._get_cuda_graph_runner()
+    assert r_vk.step_fn is not None
+    _ = r_vk.step_fn(ids, pos_ids, cpos, sc)
+    assert len(seen_varkw) == 1
+    assert seen_varkw[0]["cache_position"] is cpos
+    assert seen_varkw[0]["position_ids"] is pos_ids
+    assert seen_varkw[0]["attention_mask"] is None
+
+
+def test_model_supports_fused_fp8_static_kv_strict_guardrails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Blocker 3: require `_attn_implementation == 'lsa'` AND fast-path-compatible indexer modes."""
+    monkeypatch.setattr(lsa_mod, "static_kv_decode_attention", lambda *a, **kw: None, raising=False)
+    monkeypatch.setattr(lsa_mod, "StaticLSABucketBuffer", object, raising=False)
+
+    model = build_toy(seed=2)
+    attn_mod = model.model.layers[3].self_attn
+
+    def _make_ix(mode: str, *, per_head: bool = False, window: int = 512) -> Any:
+        cfg = type(
+            "Cfg",
+            (),
+            {"mode": mode, "per_head_select": per_head, "window": window, "resolved_window": lambda self: self.window},
+        )()
+        return type("Ix", (), {"cfg": cfg})()
+
+    # Stray lsa_indexer with `_attn_implementation != "lsa"` MUST return False!
+    model.model.config._attn_implementation = "eager"
+    attn_mod.lsa_indexer = _make_ix("dense")
+    assert _model_supports_fused_fp8_static_kv(model, max_cache_len=1024) is False
+
+    # Active `_attn_implementation == "lsa"` checks all indexer modes strictly
+    model.model.config._attn_implementation = "lsa"
+    for ok_mode in ("off", "dense", "distill"):
+        attn_mod.lsa_indexer = _make_ix(ok_mode)
+        assert _model_supports_fused_fp8_static_kv(model, max_cache_len=1024) is True
+
+    # `hybrid` falls through -> MUST be False
+    attn_mod.lsa_indexer = _make_ix("hybrid")
+    assert _model_supports_fused_fp8_static_kv(model, max_cache_len=1024) is False
+
+    # `sparse` with `per_head_select=False` and `StaticLSABucketBuffer` present -> True
+    attn_mod.lsa_indexer = _make_ix("sparse", per_head=False, window=512)
+    assert _model_supports_fused_fp8_static_kv(model, max_cache_len=1024) is True
+
+    # `sparse` with `per_head_select=True`: False when max_cache_len > window, True when <= window
+    attn_mod.lsa_indexer = _make_ix("sparse", per_head=True, window=512)
+    assert _model_supports_fused_fp8_static_kv(model, max_cache_len=1024) is False
+    assert _model_supports_fused_fp8_static_kv(model, max_cache_len=512) is True
+
+
+def test_static_cache_update_respects_tf524_nested_kwargs_cache_position() -> None:
+    """Hardening 4: `StaticQuantizedHybridCache.update(..., kwargs={'cache_position': ...})`."""
+    torch.manual_seed(13)
+    sc = StaticQuantizedHybridCache(
+        num_layers=2, layer_types=["linear_attention", "full_attention"], max_cache_len=16, mode="native"
+    )
+    k1 = torch.randn(1, 2, 1, 8)
+    v1 = torch.randn(1, 2, 1, 8)
+    sc.update(k1, v1, 1, kwargs={"cache_position": torch.tensor([7])})
+    assert torch.equal(sc.key_cache[1][:, :, 7:8, :], k1)
+    assert torch.equal(sc.value_cache[1][:, :, 7:8, :], v1)
+    assert torch.equal(sc.key_cache[1][:, :, 0:1, :], torch.zeros_like(k1))
+
+    k3 = torch.randn(1, 2, 3, 8)
+    v3 = torch.randn(1, 2, 3, 8)
+    sc.update(k3, v3, 1, kwargs={"cache_position": torch.tensor([2, 3, 4])})
+    assert torch.equal(sc.key_cache[1][:, :, 2:5, :], k3)
+    assert torch.equal(sc.value_cache[1][:, :, 2:5, :], v3)
+
+
+def test_cudagraph_runner_replay_step_zero_sync_oob_guard() -> None:
+    """Hardening 5: `replay_step()` rejects `seq_len >= max_cache_len` BEFORE calling `graph.replay()`."""
+    replays = 0
+
+    class _DummyGraph:
+        def replay(self) -> None:
+            nonlocal replays
+            replays += 1
+
+    model = build_toy(seed=1)
+    runner = CUDAGraphDecodeRunner(model.model, model.lm_head)
+    sc = StaticQuantizedHybridCache(num_layers=1, layer_types=["full_attention"], max_cache_len=8, mode="native")
+    sc.cache_position.fill_(7)
+    sc.valid_len.fill_(8)
+    sc._seq_len_py = 7
+    slot = _CapturedGraphSlot(
+        key=(1, 1, 8, "native"),
+        graph=_DummyGraph(),
+        static_cache=sc,
+        static_input_ids=torch.zeros((1, 1), dtype=torch.int64),
+        static_position_ids=torch.zeros((1, 1), dtype=torch.int64),
+        static_logits=torch.zeros((1, 1, 16)),
+        max_cache_len=8,
+    )
+
+    # Slot 7 (< 8) succeeds and advances `_seq_len_py` to 8
+    _ = runner.replay_step(slot, torch.tensor([[1]]), position=7)
+    assert replays == 1
+    assert sc._seq_len_py == 8
+
+    # Slot 8 (== max_cache_len) MUST raise BEFORE calling `graph.replay()`
+    with pytest.raises(AssertionError, match="capacity exceeded"):
+        runner.replay_step(slot, torch.tensor([[2]]), position=8)
+    assert replays == 1
+
+
+def test_engine_benchmark_respects_cfg_collect_expert_stats(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hardening 6: `benchmark()` passes `self.cfg.collect_expert_stats` so CUDA Graphs stay active."""
+    model, ctl = _build_perturbed_loop_toy(seed=19, num_passes=2)
+    tok = ByteTokenizer()
+    eng = OptimizedLoopInferenceEngine(
+        model,
+        tok,
+        cfg=InferenceConfig(use_cuda_graphs=True, collect_expert_stats=False),
+        loop_controller=ctl,
+    )
+    seen_collect: list[Any] = []
+    orig_gen = eng.generate
+
+    def _spy_gen(*args: Any, **kwargs: Any) -> Any:
+        if "collect_expert_stats" in kwargs:
+            seen_collect.append(kwargs["collect_expert_stats"])
+        return orig_gen(*args, **kwargs)
+
+    monkeypatch.setattr(eng, "generate", _spy_gen)
+    res = eng.benchmark(prompt_len=12, gen_len=4, depths=(1, 2))
+    assert seen_collect == [False, False]
+    assert res[1]["unique_experts_per_tok"] > 0.0
+    assert res[2]["unique_experts_per_tok"] > 0.0
 
 
 # ============================================================================ 4. Real CUDA Graph tests (GPU only)

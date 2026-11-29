@@ -625,35 +625,104 @@ class Generator:
     def _get_cuda_graph_runner(self) -> Any:
         if self._cuda_graph_runner is None:
             from qloop.infer.engine import CUDAGraphDecodeRunner
+            from qloop.model._cache_compat import cache_kwarg_name
+            from qloop.model.introspect import find_lm_head, find_text_model
 
-            def _step_fn(
-                input_ids: torch.Tensor,
-                position_ids: torch.Tensor,
-                cache_position: torch.Tensor,
-                static_cache: Any,
-            ) -> torch.Tensor:
-                kwargs: dict[str, Any] = {
-                    self._cache_kw: static_cache,
-                    "use_cache": True,
-                }
-                if self._accepts_mask:
-                    kwargs["attention_mask"] = None
-                if self._accepts_position_ids:
-                    kwargs["position_ids"] = position_ids
-                if self._accepts_cache_position:
-                    kwargs["cache_position"] = cache_position
-                out = self.model(input_ids=input_ids, **kwargs)
-                lg = getattr(out, "logits", None)
-                if lg is None and isinstance(out, (tuple, list)):
-                    lg = out[0]
-                require(lg is not None and lg.dim() == 3, "model output has no [B,T,V] .logits", out=out)
-                return lg[:, -1, :].float()
+            tm: Any = None
+            head: Any = None
+            if isinstance(self.model, torch.nn.Module):
+                try:
+                    cand_tm = find_text_model(self.model)
+                    if cand_tm is not self.model:
+                        vocab_sz = getattr(getattr(cand_tm, "config", None), "vocab_size", None)
+                        cand_head = find_lm_head(self.model, vocab_sz)
+                        if cand_head is not None:
+                            tm, head = cand_tm, cand_head
+                except Exception:
+                    tm, head = None, None
 
-            self._cuda_graph_runner = CUDAGraphDecodeRunner(
-                text_model=self._toy_tm,
-                lm_head=None,
-                step_fn=_step_fn,
-            )
+            def _inspect_forward_flags(mod: Any) -> tuple[str, bool, bool, bool]:
+                ckw = cache_kwarg_name(mod)
+                try:
+                    sig = inspect.signature(mod.forward)
+                    explicit = {
+                        n
+                        for n, p in sig.parameters.items()
+                        if p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+                    }
+                    has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                except (TypeError, ValueError, AttributeError):
+                    explicit, has_varkw = set(), False
+                return (
+                    ckw,
+                    ("attention_mask" in explicit) or has_varkw,
+                    ("position_ids" in explicit) or has_varkw,
+                    ("cache_position" in explicit) or has_varkw,
+                )
+
+            if tm is not None and head is not None:
+                tm_cache_kw, tm_mask, tm_pos, tm_cpos = _inspect_forward_flags(tm)
+
+                def _step_fn_tm(
+                    input_ids: torch.Tensor,
+                    position_ids: torch.Tensor,
+                    cache_position: torch.Tensor,
+                    static_cache: Any,
+                ) -> torch.Tensor:
+                    kwargs: dict[str, Any] = {
+                        tm_cache_kw: static_cache,
+                        "use_cache": True,
+                    }
+                    if tm_mask:
+                        kwargs["attention_mask"] = None
+                    if tm_pos:
+                        kwargs["position_ids"] = position_ids
+                    if tm_cpos:
+                        kwargs["cache_position"] = cache_position
+                    tm_out = tm(input_ids=input_ids, **kwargs)
+                    h_last = getattr(tm_out, "last_hidden_state", None)
+                    if h_last is None and isinstance(tm_out, (tuple, list)):
+                        h_last = tm_out[0]
+                    require(h_last is not None and h_last.dim() == 3, "text_model output has no [B,T,H] hidden state")
+                    lg = head(h_last[:, -1:, :])
+                    return lg[:, -1, :].float()
+
+                self._cuda_graph_runner = CUDAGraphDecodeRunner(
+                    text_model=tm,
+                    lm_head=head,
+                    step_fn=_step_fn_tm,
+                )
+            else:
+                m_cache_kw, m_mask, m_pos, m_cpos = _inspect_forward_flags(self.model)
+
+                def _step_fn_outer(
+                    input_ids: torch.Tensor,
+                    position_ids: torch.Tensor,
+                    cache_position: torch.Tensor,
+                    static_cache: Any,
+                ) -> torch.Tensor:
+                    kwargs: dict[str, Any] = {
+                        m_cache_kw: static_cache,
+                        "use_cache": True,
+                    }
+                    if m_mask:
+                        kwargs["attention_mask"] = None
+                    if m_pos:
+                        kwargs["position_ids"] = position_ids
+                    if m_cpos:
+                        kwargs["cache_position"] = cache_position
+                    out = self.model(input_ids=input_ids, **kwargs)
+                    lg = getattr(out, "logits", None)
+                    if lg is None and isinstance(out, (tuple, list)):
+                        lg = out[0]
+                    require(lg is not None and lg.dim() == 3, "model output has no [B,T,V] .logits", out=out)
+                    return lg[:, -1, :].float()
+
+                self._cuda_graph_runner = CUDAGraphDecodeRunner(
+                    text_model=self._toy_tm,
+                    lm_head=None,
+                    step_fn=_step_fn_outer,
+                )
         return self._cuda_graph_runner
 
     def clear_cuda_graphs(self) -> None:
@@ -914,6 +983,7 @@ class Generator:
             and not isinstance(cache, (dict, list, tuple, set, str, bytes, int, float, bool))
             and getattr(cache, "mode", None) != "hadamard_int4"
             and getattr(cache, "_pending_replay", None) is None
+            and not _has_mounted_engram(self.model)
             and all(lens[0] == seq_l for seq_l in lens)
         )
         cg_slot: Any = None

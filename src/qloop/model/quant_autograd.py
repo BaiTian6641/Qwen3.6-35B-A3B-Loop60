@@ -123,11 +123,21 @@ _MOE_DN_FP8_SCALE_ATTRS: tuple[str, ...] = (
     "w2_weight_scale_inv",
     "w2_weight_scale",
 )
-_MOE_CHUNK_EXPERTS: int = 64
+_MOE_CHUNK_EXPERTS: int = 256
+_MOE_ZERO_SYNC_REQUIRE_CUDA: bool = True
+_MOE_RECOMP_WEIGHT_MIN_FREE_BYTES: int = 6 * (1024 ** 3)
 _MOE_PADDED_BMM_MIN_EXPERTS: int = 4
 _MOE_PADDED_BMM_MIN_FILL: float = 0.4
 _MOE_PADDED_BMM_MAX_ROWS: int = 32768
 _GROUPED_MM_CACHE: dict[tuple[Any, ...], bool] = {}
+_GROUPED_MM_ZERO_LEN_CACHE: dict[tuple[Any, ...], bool] = {}
+_GROUPED_MM_RUNTIME_WARNED: set[tuple[str, str]] = set()
+_HAS_TL_INTERLEAVE: bool = bool(_HAS_TRITON and tl is not None and hasattr(tl, "interleave"))
+_TRITON_FP8_DTYPES: tuple[torch.dtype, ...] = tuple(
+    getattr(torch, name)
+    for name in ("float8_e4m3fn", "float8_e5m2")
+    if hasattr(torch, name)
+)
 
 
 def _get_e2m1_lut(device: torch.device) -> torch.Tensor:
@@ -357,6 +367,201 @@ def _fp8_scale_fits_bf16(scale_inv: torch.Tensor | None) -> bool:
     return s_min > 1e-30
 
 
+def _resolve_triton_fp8_scale(
+    weight_shape: tuple[int, ...],
+    scale_inv: torch.Tensor | None,
+    device: torch.device,
+    block_size: tuple[int, int] | None,
+) -> tuple[torch.Tensor, int, int, int, int, int, int] | None:
+    """Resolve 2D/3D FP8 `scale_inv` to `(s_3d_contig, stride_se, stride_sm, s0, s1, bm, bn)` or `None`."""
+    if scale_inv is None or scale_inv.device != device:
+        return None
+    if scale_inv.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+        return None
+
+    s = scale_inv
+    hint0 = block_size[0] if block_size is not None else None
+    hint1 = block_size[1] if block_size is not None else None
+
+    if len(weight_shape) == 2:
+        e_cnt, m, k = 1, int(weight_shape[0]), int(weight_shape[1])
+        if s.ndim == 0 or s.numel() == 1:
+            s_3d = s.reshape(1, 1, 1)
+            es, s0, s1, bm, bn = 1, 1, 1, max(m, 1), max(k, 1)
+        elif s.ndim == 1:
+            if int(s.shape[0]) == m:
+                s_3d = s.reshape(1, m, 1)
+                es, s0, s1, bm, bn = 1, m, 1, 1, max(k, 1)
+            elif int(s.shape[0]) == k:
+                s_3d = s.reshape(1, 1, k)
+                es, s0, s1, bm, bn = 1, 1, k, max(m, 1), 1
+            else:
+                s0 = int(s.shape[0])
+                b0 = _infer_block_dim(m, s0, hint0)
+                if math.ceil(m / b0) != s0:
+                    return None
+                s_3d = s.reshape(1, s0, 1)
+                es, s1, bm, bn = 1, 1, b0, max(k, 1)
+        elif s.ndim == 2:
+            s0, s1 = int(s.shape[0]), int(s.shape[1])
+            if s0 in (1, m) and s1 in (1, k):
+                bm = max(m, 1) if s0 == 1 else 1
+                bn = max(k, 1) if s1 == 1 else 1
+                s_3d = s.reshape(1, s0, s1)
+                es = 1
+            else:
+                b0 = _infer_block_dim(m, s0, hint0)
+                b1 = _infer_block_dim(k, s1, hint1)
+                if math.ceil(m / b0) != s0 or math.ceil(k / b1) != s1:
+                    return None
+                s_3d = s.reshape(1, s0, s1)
+                es, bm, bn = 1, b0, b1
+        else:
+            return None
+    elif len(weight_shape) == 3:
+        e_cnt, m, k = int(weight_shape[0]), int(weight_shape[1]), int(weight_shape[2])
+        if (
+            s.ndim == 2
+            and e_cnt > 1
+            and s.shape not in ((e_cnt, m), (e_cnt, k))
+            and int(s.shape[0]) % e_cnt == 0
+        ):
+            sub_s0 = int(s.shape[0]) // e_cnt
+            is_flat_3d = (
+                (hint0 is not None and math.ceil(m / hint0) == sub_s0)
+                or (math.ceil(m / 128) == sub_s0 and math.ceil(m / 128) != int(s.shape[0]))
+                or (
+                    not _can_infer_block_dim(m, int(s.shape[0]), hint0)
+                    and _can_infer_block_dim(m, sub_s0, hint0)
+                )
+            )
+            if is_flat_3d:
+                s = s.reshape(e_cnt, sub_s0, int(s.shape[1]))
+
+        if s.ndim == 0 or s.numel() == 1:
+            s_3d = s.reshape(1, 1, 1)
+            es, s0, s1, bm, bn = 1, 1, 1, max(m, 1), max(k, 1)
+        elif s.ndim == 1 and int(s.shape[0]) == e_cnt:
+            s_3d = s.reshape(e_cnt, 1, 1)
+            es, s0, s1, bm, bn = e_cnt, 1, 1, max(m, 1), max(k, 1)
+        elif s.ndim == 2:
+            if s.shape == (e_cnt, m):
+                s_3d = s.reshape(e_cnt, m, 1)
+                es, s0, s1, bm, bn = e_cnt, m, 1, 1, max(k, 1)
+            elif s.shape == (e_cnt, k):
+                s_3d = s.reshape(e_cnt, 1, k)
+                es, s0, s1, bm, bn = e_cnt, 1, k, max(m, 1), 1
+            else:
+                s0, s1 = int(s.shape[0]), int(s.shape[1])
+                b0 = _infer_block_dim(m, s0, hint0)
+                b1 = _infer_block_dim(k, s1, hint1)
+                if math.ceil(m / b0) != s0 or math.ceil(k / b1) != s1:
+                    return None
+                s_3d = s.reshape(1, s0, s1)
+                es, bm, bn = 1, b0, b1
+        elif s.ndim == 3:
+            es, s0, s1 = int(s.shape[0]), int(s.shape[1]), int(s.shape[2])
+            if es not in (1, e_cnt):
+                return None
+            if s0 in (1, m) and s1 in (1, k):
+                bm = max(m, 1) if s0 == 1 else 1
+                bn = max(k, 1) if s1 == 1 else 1
+                s_3d = s
+            else:
+                b0 = _infer_block_dim(m, s0, hint0)
+                b1 = _infer_block_dim(k, s1, hint1)
+                if math.ceil(m / b0) != s0 or math.ceil(k / b1) != s1:
+                    return None
+                s_3d = s
+                bm, bn = b0, b1
+        else:
+            return None
+    else:
+        return None
+
+    if bm <= 0 or bn <= 0 or s0 <= 0 or s1 <= 0:
+        return None
+    s_c = s_3d.contiguous()
+    stride_se = 0 if es == 1 else (s0 * s1)
+    stride_sm = s1
+    return s_c, stride_se, stride_sm, s0, s1, bm, bn
+
+
+def _maybe_triton_dequant_fp8(
+    weight: torch.Tensor,
+    scale_inv: torch.Tensor | None,
+    dtype: torch.dtype,
+    *,
+    block_size: tuple[int, int] | None = None,
+) -> torch.Tensor | None:
+    """Single-kernel fused FP8 -> bf16/fp16/fp32 dequant on CUDA (3 B/elem vs 7 B/elem eager)."""
+    if (
+        not _HAS_TRITON
+        or not weight.is_cuda
+        or weight.ndim not in (2, 3)
+        or weight.dtype not in _TRITON_FP8_DTYPES
+        or dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        or not weight.is_contiguous()
+        or scale_inv is None
+    ):
+        return None
+
+    if weight.numel() == 0:
+        return torch.empty(weight.shape, device=weight.device, dtype=dtype)
+
+    if weight.ndim == 2:
+        e_cnt, m, k = 1, int(weight.shape[0]), int(weight.shape[1])
+    else:
+        e_cnt, m, k = int(weight.shape[0]), int(weight.shape[1]), int(weight.shape[2])
+    if e_cnt > 65535:
+        return None
+
+    resolved = _resolve_triton_fp8_scale(tuple(int(d) for d in weight.shape), scale_inv, weight.device, block_size)
+    if resolved is None:
+        return None
+    s_c, stride_se, stride_sm, s0, s1, bm, bn = resolved
+
+    block_n = 128 if k >= 128 else (64 if k >= 64 else 32)
+    block_m = 32 if m >= 32 else 16
+    m_uniform = (s0 == 1) or (bm % block_m == 0)
+    n_uniform = (s1 == 1) or (bn % block_n == 0)
+    if m_uniform and n_uniform:
+        scale_mode = 0
+    elif n_uniform:
+        scale_mode = 1
+    else:
+        scale_mode = 2
+
+    cast_scale_bf16 = bool(dtype == torch.bfloat16 and _fp8_scale_fits_bf16(scale_inv))
+    out = torch.empty(weight.shape, device=weight.device, dtype=dtype)
+    grid = (
+        (m + block_m - 1) // block_m,
+        (k + block_n - 1) // block_n,
+        e_cnt,
+    )
+    _fp8_dequant_fused_kernel[grid](
+        weight,
+        s_c,
+        out,
+        m,
+        k,
+        m * k,
+        k,
+        stride_se,
+        stride_sm,
+        bm,
+        bn,
+        SCALE_MODE=scale_mode,
+        S0_IS_ONE=(s0 == 1),
+        S1_IS_ONE=(s1 == 1),
+        CAST_SCALE_BF16=cast_scale_bf16,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        num_warps=4,
+    )
+    return out
+
+
 def dequantize_fp8_tensor(
     weight: torch.Tensor,
     scale_inv: torch.Tensor | None,
@@ -370,13 +575,16 @@ def dequantize_fp8_tensor(
     `[128, 128]` in `Qwen/Qwen3.6-35B-A3B-FP8`) `scale_inv` / `weight_scale` multipliers,
     slicing partial edge blocks cleanly when dimensions are not exact multiples of block size.
 
-    When `dtype == torch.bfloat16` and `weight.dtype in FP8_DTYPES` (and `scale_inv` fits normal
-    `bf16` range), promotes directly to `torch.bfloat16` (`float8_e4m3fn` has 3 mantissa bits and
-    exponent `[-6, 8]`, which is 100% lossless in `bf16`), cutting transient memory & HBM traffic
-    in half without allocating a `4x` `float32` intermediate.
+    On CUDA, dispatches to a single-pass fused Triton kernel (`3 B/elem` GDDR7 traffic vs
+    `7 B/elem` eager). On CPU or exotic non-contiguous layouts, promotes directly to `bfloat16`
+    when `dtype == torch.bfloat16` and `scale_inv` fits normal `bf16` range.
     """
     if weight.ndim not in (2, 3):
         raise ValueError(f"dequantize_fp8_tensor expects 2D or 3D weight, got shape {tuple(weight.shape)}")
+
+    fused_out = _maybe_triton_dequant_fp8(weight, scale_inv, dtype, block_size=block_size)
+    if fused_out is not None:
+        return fused_out
 
     if dtype == torch.bfloat16 and weight.dtype in FP8_DTYPES and _fp8_scale_fits_bf16(scale_inv):
         work_dtype = torch.bfloat16
@@ -487,6 +695,84 @@ def dequantize_fp8_tensor(
 if _HAS_TRITON:
 
     @triton.jit
+    def _fp8_dequant_fused_kernel(
+        W_ptr,
+        S_ptr,
+        Out_ptr,
+        M,
+        K,
+        stride_e,
+        stride_m,
+        stride_se,
+        stride_sm,
+        BM,
+        BN,
+        SCALE_MODE: tl.constexpr,
+        S0_IS_ONE: tl.constexpr,
+        S1_IS_ONE: tl.constexpr,
+        CAST_SCALE_BF16: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_n = tl.program_id(1).to(tl.int64)
+        e_id = tl.program_id(2).to(tl.int64)
+
+        m0 = pid_m * BLOCK_M
+        n0 = pid_n * BLOCK_N
+        offs_m = m0 + tl.arange(0, BLOCK_M).to(tl.int64)
+        offs_n = n0 + tl.arange(0, BLOCK_N).to(tl.int64)
+        mask_m = offs_m < M
+        mask_n = offs_n < K
+        mask_2d = mask_m[:, None] & mask_n[None, :]
+
+        w_offs = e_id * stride_e + offs_m[:, None] * stride_m + offs_n[None, :]
+        w_f = tl.load(W_ptr + w_offs, mask=mask_2d).to(tl.float32)
+
+        s_e_base = S_ptr + e_id * stride_se
+        if SCALE_MODE == 0:
+            if S0_IS_ONE:  # noqa: SIM108
+                sm_off = 0
+            else:
+                sm_off = (m0 // BM) * stride_sm
+            if S1_IS_ONE:  # noqa: SIM108
+                sn_off = 0
+            else:
+                sn_off = n0 // BN
+            sc = tl.load(s_e_base + sm_off + sn_off).to(tl.float32)
+        elif SCALE_MODE == 1:
+            if S0_IS_ONE:  # noqa: SIM108
+                sm_off_1d = tl.zeros([BLOCK_M], dtype=tl.int64)
+            else:
+                sm_off_1d = (offs_m // BM) * stride_sm
+            if S1_IS_ONE:  # noqa: SIM108
+                sn_off = 0
+            else:
+                sn_off = n0 // BN
+            sc = tl.load(s_e_base + sm_off_1d + sn_off, mask=mask_m, other=0.0).to(tl.float32)[:, None]
+        else:
+            if S0_IS_ONE:  # noqa: SIM108
+                sm_off_1d = tl.zeros([BLOCK_M], dtype=tl.int64)
+            else:
+                sm_off_1d = (offs_m // BM) * stride_sm
+            if S1_IS_ONE:  # noqa: SIM108
+                sn_off_1d = tl.zeros([BLOCK_N], dtype=tl.int64)
+            else:
+                sn_off_1d = offs_n // BN
+            sc = tl.load(
+                s_e_base + sm_off_1d[:, None] + sn_off_1d[None, :],
+                mask=mask_2d,
+                other=0.0,
+            ).to(tl.float32)
+
+        if CAST_SCALE_BF16:
+            sc = sc.to(tl.bfloat16).to(tl.float32)
+
+        out_ty = Out_ptr.dtype.element_ty
+        out_val = (w_f * sc).to(out_ty)
+        tl.store(Out_ptr + w_offs, out_val, mask=mask_2d)
+
+    @triton.jit
     def _e2m1_decode_nibble(nibble):
         mag = nibble & 7
         exp_bits = mag >> 1
@@ -516,6 +802,7 @@ if _HAS_TRITON:
         HAS_GS: tl.constexpr,
         GS_IS_SCALAR: tl.constexpr,
         IS_DIVISOR: tl.constexpr,
+        USE_INTERLEAVE: tl.constexpr,
         BYTES_PER_GROUP: tl.constexpr,
         BLOCK_BYTES: tl.constexpr,
     ):
@@ -535,25 +822,67 @@ if _HAS_TRITON:
             0.0,
         )
 
-        v_lo = _e2m1_decode_nibble(lo) * sc
-        v_hi = _e2m1_decode_nibble(hi) * sc
-
+        # Hoist scalar/per-row `inv_gs = 1.0 / gs` out of per-element division (`v * eff_scale`).
         if HAS_GS:
             if GS_IS_SCALAR:  # noqa: SIM108
                 gs = tl.load(GS_ptr).to(tl.float32)
             else:
                 gs = tl.load(GS_ptr + (row // gs_div)).to(tl.float32)
             if IS_DIVISOR:
-                v_lo = v_lo / gs
-                v_hi = v_hi / gs
+                inv_gs = 1.0 / gs
+                eff_scale = sc * inv_gs
             else:
-                v_lo = v_lo * gs
-                v_hi = v_hi * gs
+                eff_scale = sc * gs
+        else:
+            eff_scale = sc
+
+        v_lo = _e2m1_decode_nibble(lo) * eff_scale
+        v_hi = _e2m1_decode_nibble(hi) * eff_scale
 
         out_base = Out_ptr + row * stride_o_r
         out_ty = Out_ptr.dtype.element_ty
-        tl.store(out_base + (2 * offs_b), v_lo.to(out_ty), mask=mask_b)
-        tl.store(out_base + (2 * offs_b + 1), v_hi.to(out_ty), mask=mask_b)
+        if USE_INTERLEAVE:
+            v_pair = tl.interleave(v_lo.to(out_ty), v_hi.to(out_ty))
+            offs_out = (2 * b_blk * BLOCK_BYTES) + tl.arange(0, 2 * BLOCK_BYTES).to(tl.int64)
+            mask_out = offs_out < (2 * K_bytes)
+            tl.store(out_base + offs_out, v_pair, mask=mask_out)
+        else:
+            tl.store(out_base + (2 * offs_b), v_lo.to(out_ty), mask=mask_b)
+            tl.store(out_base + (2 * offs_b + 1), v_hi.to(out_ty), mask=mask_b)
+
+    @triton.jit
+    def _swiglu_bwd_fused_kernel(
+        GU_ptr,
+        GM_ptr,
+        Out_ptr,
+        I_dim,
+        stride_gu_r,
+        stride_gm_r,
+        stride_out_r,
+        BLOCK_I: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        blk = tl.program_id(1).to(tl.int64)
+        offs = blk * BLOCK_I + tl.arange(0, BLOCK_I).to(tl.int64)
+        mask = offs < I_dim
+
+        gu_row = GU_ptr + row * stride_gu_r
+        gm_row = GM_ptr + row * stride_gm_r
+        out_row = Out_ptr + row * stride_out_r
+
+        g = tl.load(gu_row + offs, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(gu_row + I_dim + offs, mask=mask, other=0.0).to(tl.float32)
+        gm = tl.load(gm_row + offs, mask=mask, other=0.0).to(tl.float32)
+
+        sig = tl.sigmoid(g)
+        silu_g = g * sig
+        dsilu = sig * (1.0 + g * (1.0 - sig))
+        d_gate = gm * u * dsilu
+        d_up = gm * silu_g
+
+        out_ty = Out_ptr.dtype.element_ty
+        tl.store(out_row + offs, d_gate.to(out_ty), mask=mask)
+        tl.store(out_row + I_dim + offs, d_up.to(out_ty), mask=mask)
 
 
 def _resolve_triton_nvfp4_gs(
@@ -645,6 +974,7 @@ def _maybe_triton_dequant_nvfp4(
         HAS_GS=has_gs,
         GS_IS_SCALAR=gs_is_scalar,
         IS_DIVISOR=(global_scale_mode == "divisor"),
+        USE_INTERLEAVE=_HAS_TL_INTERLEAVE,
         BYTES_PER_GROUP=bytes_per_group,
         BLOCK_BYTES=block_bytes,
         num_warps=4,
@@ -669,9 +999,9 @@ def dequantize_nvfp4_tensor(
     Global scale convention (`global_scale_mode`):
       * `"divisor"` (default, `compressed-tensors` `weight_global_scale` convention):
         `weight_global_scale` stores the quantization scale `(448 * 6) / amax`, so
-        `dequant = fp4_val * weight_scale.float() / weight_global_scale.float()`.
+        `dequant = fp4_val * (weight_scale.float() * (1.0 / weight_global_scale.float()))`.
       * `"multiplier"` (ModelOpt `weight_scale_2` or pre-inverted runtime scale convention):
-        `dequant = fp4_val * weight_scale.float() * weight_global_scale.float()`.
+        `dequant = fp4_val * (weight_scale.float() * weight_global_scale.float())`.
     """
     if group_size <= 0:
         raise ValueError(f"group_size must be > 0, got {group_size}")
@@ -694,11 +1024,82 @@ def dequantize_nvfp4_tensor(
     lo = u8 & 0x0F
     hi = (u8 >> 4) & 0x0F
     k_unpacked = int(u8.shape[-1]) * 2
-    nibbles = torch.stack((lo, hi), dim=-1).reshape(*u8.shape[:-1], k_unpacked)
+    unpacked_shape = (*u8.shape[:-1], k_unpacked)
+    nibbles = torch.stack((lo, hi), dim=-1).reshape(unpacked_shape)
     lut = _get_e2m1_lut(u8.device)
     fp4_val = lut[nibbles.long()]
 
     s = weight_scale.to(device=u8.device, dtype=torch.float32)
+
+    # Resolve & validate global scale upfront; hoist into `s` when broadcasting along group dim
+    # so eager & fused Triton compute identical `v * (sc * inv_gs)` with 0.0 max abs diff.
+    gs_post: torch.Tensor | float | None = None
+    if weight_global_scale is not None:
+        if isinstance(weight_global_scale, torch.Tensor):
+            gs_t = weight_global_scale.to(device=u8.device, dtype=torch.float32)
+            if gs_t.ndim == 0 or gs_t.numel() == 1:
+                gs_val: torch.Tensor | float = gs_t.reshape(())
+                gs_broadcast_on_s = True
+            elif fp4_val.ndim == 2:
+                if gs_t.ndim == 1 and gs_t.shape[0] == fp4_val.shape[0]:
+                    gs_val = gs_t.reshape(fp4_val.shape[0], 1)
+                    gs_broadcast_on_s = True
+                elif (
+                    gs_t.ndim == 2
+                    and gs_t.shape[0] in (1, fp4_val.shape[0])
+                    and gs_t.shape[1] in (1, fp4_val.shape[1])
+                ):
+                    gs_val = gs_t
+                    gs_broadcast_on_s = gs_t.shape[1] == 1
+                else:
+                    raise ValueError(
+                        f"NVFP4 weight_global_scale shape {tuple(gs_t.shape)} incompatible with 2D unpacked "
+                        f"shape {tuple(fp4_val.shape)}"
+                    )
+            elif fp4_val.ndim == 3:
+                if gs_t.ndim == 1 and gs_t.shape[0] == fp4_val.shape[0]:
+                    gs_val = gs_t.reshape(fp4_val.shape[0], 1, 1)
+                    gs_broadcast_on_s = True
+                elif (
+                    gs_t.ndim == 2
+                    and gs_t.shape[0] in (1, fp4_val.shape[0])
+                    and gs_t.shape[1] in (1, fp4_val.shape[1])
+                ):
+                    gs_val = gs_t.unsqueeze(-1)
+                    gs_broadcast_on_s = True
+                elif (
+                    gs_t.ndim == 3
+                    and gs_t.shape[0] in (1, fp4_val.shape[0])
+                    and gs_t.shape[1] in (1, fp4_val.shape[1])
+                    and gs_t.shape[2] in (1, fp4_val.shape[2])
+                ):
+                    gs_val = gs_t
+                    gs_broadcast_on_s = gs_t.shape[2] == 1
+                else:
+                    raise ValueError(
+                        f"NVFP4 weight_global_scale shape {tuple(gs_t.shape)} incompatible with 3D unpacked "
+                        f"shape {tuple(fp4_val.shape)}"
+                    )
+            else:
+                gs_val = gs_t
+                gs_broadcast_on_s = False
+        else:
+            gs_val = float(weight_global_scale)
+            gs_broadcast_on_s = True
+
+        can_fold_into_s = gs_broadcast_on_s and (
+            (s.ndim == fp4_val.ndim and s.shape[:-1] == fp4_val.shape[:-1])
+            or ((s.ndim == 0 or s.numel() == 1) and (not isinstance(gs_val, torch.Tensor) or gs_val.ndim == 0))
+        )
+        if can_fold_into_s:
+            if global_scale_mode == "divisor":
+                inv_gs = (1.0 / gs_val) if isinstance(gs_val, torch.Tensor) else (1.0 / float(gs_val))
+                s = s * inv_gs
+            else:
+                s = s * gs_val
+        else:
+            gs_post = gs_val
+
     if s.ndim == 0 or s.numel() == 1:
         deq = fp4_val * s.reshape(())
     elif s.shape[:-1] == fp4_val.shape[:-1]:
@@ -724,51 +1125,8 @@ def dequantize_nvfp4_tensor(
             f"NVFP4 weight_scale shape {tuple(s.shape)} incompatible with unpacked shape {tuple(fp4_val.shape)}"
         )
 
-    if weight_global_scale is not None:
-        if isinstance(weight_global_scale, torch.Tensor):
-            gs_t = weight_global_scale.to(device=u8.device, dtype=torch.float32)
-            if gs_t.ndim == 0 or gs_t.numel() == 1:
-                gs: torch.Tensor | float = gs_t.reshape(())
-            elif deq.ndim == 2:
-                if gs_t.ndim == 1 and gs_t.shape[0] == deq.shape[0]:
-                    gs = gs_t.reshape(deq.shape[0], 1)
-                elif (
-                    gs_t.ndim == 2
-                    and gs_t.shape[0] in (1, deq.shape[0])
-                    and gs_t.shape[1] in (1, deq.shape[1])
-                ):
-                    gs = gs_t
-                else:
-                    raise ValueError(
-                        f"NVFP4 weight_global_scale shape {tuple(gs_t.shape)} incompatible with 2D unpacked "
-                        f"shape {tuple(deq.shape)}"
-                    )
-            elif deq.ndim == 3:
-                if gs_t.ndim == 1 and gs_t.shape[0] == deq.shape[0]:
-                    gs = gs_t.reshape(deq.shape[0], 1, 1)
-                elif (
-                    gs_t.ndim == 2
-                    and gs_t.shape[0] in (1, deq.shape[0])
-                    and gs_t.shape[1] in (1, deq.shape[1])
-                ):
-                    gs = gs_t.unsqueeze(-1)
-                elif (
-                    gs_t.ndim == 3
-                    and gs_t.shape[0] in (1, deq.shape[0])
-                    and gs_t.shape[1] in (1, deq.shape[1])
-                    and gs_t.shape[2] in (1, deq.shape[2])
-                ):
-                    gs = gs_t
-                else:
-                    raise ValueError(
-                        f"NVFP4 weight_global_scale shape {tuple(gs_t.shape)} incompatible with 3D unpacked "
-                        f"shape {tuple(deq.shape)}"
-                    )
-            else:
-                gs = gs_t
-        else:
-            gs = float(weight_global_scale)
-        deq = deq / gs if global_scale_mode == "divisor" else deq * gs
+    if gs_post is not None:
+        deq = deq / gs_post if global_scale_mode == "divisor" else deq * gs_post
 
     return deq.to(dtype=dtype)
 
@@ -1347,7 +1705,7 @@ def _dequant_experts_chunk(
     *,
     nvfp4_mode_override: str | None = None,
 ) -> tuple[torch.Tensor | list[torch.Tensor], torch.Tensor | list[torch.Tensor]]:
-    """Batch-dequantize a chunk of `<= 64` active experts `[C, 2I, H]` & `[C, H, I]` in one 3D call."""
+    """Batch-dequantize a chunk of `<= _MOE_CHUNK_EXPERTS` active experts `[C, 2I, H]` & `[C, H, I]` in one 3D call."""
     kind = _classify_quant_module(experts_mod)
     id_slice = _contiguous_id_slice(expert_ids)
 
@@ -1597,14 +1955,99 @@ def _swiglu_backward_from_gate_up(
     return torch.cat((d_gate, d_up), dim=-1)
 
 
+def _maybe_triton_swiglu_backward(
+    gu_out: torch.Tensor,
+    grad_mid: torch.Tensor,
+) -> torch.Tensor | None:
+    """Single-pass CUDA Triton fused SwiGLU backward writing `grad_gu [..., 2I]` directly."""
+    if (
+        not _HAS_TRITON
+        or not gu_out.is_cuda
+        or not grad_mid.is_cuda
+        or gu_out.device != grad_mid.device
+        or gu_out.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        or grad_mid.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        or gu_out.ndim < 1
+        or gu_out.shape[:-1] != grad_mid.shape[:-1]
+    ):
+        return None
+    i_dim = int(grad_mid.shape[-1])
+    if int(gu_out.shape[-1]) != 2 * i_dim:
+        return None
+    if grad_mid.numel() == 0 or i_dim == 0:
+        return torch.empty(gu_out.shape, device=grad_mid.device, dtype=grad_mid.dtype)
+
+    n_rows = int(grad_mid.numel() // i_dim)
+    gu_c = gu_out.contiguous()
+    gm_c = grad_mid.contiguous()
+    out = torch.empty(gu_c.shape, device=gm_c.device, dtype=gm_c.dtype)
+
+    block_i = min(1024, max(32, triton.next_power_of_2(i_dim)))
+    grid = (n_rows, (i_dim + block_i - 1) // block_i)
+    _swiglu_bwd_fused_kernel[grid](
+        gu_c,
+        gm_c,
+        out,
+        i_dim,
+        2 * i_dim,
+        i_dim,
+        2 * i_dim,
+        BLOCK_I=block_i,
+        num_warps=4,
+    )
+    return out
+
+
 def _swiglu_backward_analytic(gu_out: torch.Tensor, grad_mid: torch.Tensor) -> torch.Tensor:
     """Analytic SwiGLU backward from fused `gu_out` (`[..., 2I]`) and `grad_mid` (`[..., I]`)."""
+    fused = _maybe_triton_swiglu_backward(gu_out, grad_mid)
+    if fused is not None:
+        return fused
     gate, up = gu_out.chunk(2, dim=-1)
     return _swiglu_backward_from_gate_up(gate, up, grad_mid)
 
 
+def _warn_grouped_mm_fallback_once(where: str, exc: BaseException) -> None:
+    """Log a one-time warning when `torch._grouped_mm` raises at runtime so fallback is never silent."""
+    key = (where, type(exc).__name__)
+    if key in _GROUPED_MM_RUNTIME_WARNED:
+        return
+    _GROUPED_MM_RUNTIME_WARNED.add(key)
+    log.warning(
+        "torch._grouped_mm failed at runtime in %s (%s: %s); falling back cleanly.",
+        where,
+        type(exc).__name__,
+        exc,
+    )
+
+
+def _probe_grouped_mm_zero_len(gmm: Any, device: torch.device, dtype: torch.dtype) -> bool:
+    """Probe whether `gmm` safely handles empty/zero-length expert groups (`offs = [0, 2, 2, 4]`)."""
+    try:
+        with torch.inference_mode(False), torch.no_grad():
+            a_p = torch.zeros((4, 16), device=device, dtype=dtype)
+            b_z = torch.zeros((4, 16, 16), device=device, dtype=dtype)
+            offs_z = torch.tensor([0, 2, 2, 4], device=device, dtype=torch.int32)
+            yz1 = gmm(a_p, b_z, offs=offs_z)
+            yz2 = gmm(a_p, b_z.transpose(1, 2), offs=offs_z)
+            return bool(
+                isinstance(yz1, torch.Tensor)
+                and isinstance(yz2, torch.Tensor)
+                and tuple(yz1.shape) == (4, 16)
+                and tuple(yz2.shape) == (4, 16)
+                and yz1.dtype == dtype
+                and yz2.dtype == dtype
+            )
+    except Exception:
+        return False
+
+
 def _supports_grouped_mm(device: torch.device, dtype: torch.dtype) -> bool:
-    """Probe once per `(fn, device, dtype)` whether `torch._grouped_mm(a_2d, b_3d, offs)` works."""
+    """Probe once per `(fn, device, dtype)` whether `torch._grouped_mm(a_2d, b_3d, offs)` works.
+
+    Also probes zero-length groups (`offs = [0, 2, 2, 4]` on 4 experts) and caches the result
+    for `_supports_grouped_mm_zero_len(device, dtype)`.
+    """
     gmm = getattr(torch, "_grouped_mm", None)
     if gmm is None or not callable(gmm) or device.type == "meta":
         return False
@@ -1630,8 +2073,26 @@ def _supports_grouped_mm(device: torch.device, dtype: torch.dtype) -> bool:
             )
     except Exception:
         ok = False
+    ok_zero = _probe_grouped_mm_zero_len(gmm, device, dtype) if ok else False
     _GROUPED_MM_CACHE[cache_key] = ok
+    _GROUPED_MM_ZERO_LEN_CACHE[cache_key] = ok_zero
     return ok
+
+
+def _supports_grouped_mm_zero_len(device: torch.device, dtype: torch.dtype) -> bool:
+    """Return `True` when `torch._grouped_mm` safely handles empty/zero-length expert groups."""
+    if not _supports_grouped_mm(device, dtype):
+        return False
+    gmm = getattr(torch, "_grouped_mm", None)
+    if gmm is None or not callable(gmm) or device.type == "meta":
+        return False
+    cache_key = (gmm, str(device), dtype)
+    cached = _GROUPED_MM_ZERO_LEN_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    ok_zero = _probe_grouped_mm_zero_len(gmm, device, dtype)
+    _GROUPED_MM_ZERO_LEN_CACHE[cache_key] = ok_zero
+    return ok_zero
 
 
 def _should_use_padded_bmm(
@@ -1707,8 +2168,8 @@ def _moe_chunk_forward_silu(
                 mid_sub = (F.silu(gate) * up).contiguous()
                 y_sub = gmm(mid_sub, dn_c.transpose(1, 2), offs=offs)
                 return gu_sub, y_sub
-            except (RuntimeError, NotImplementedError, TypeError, ValueError):
-                pass
+            except (RuntimeError, NotImplementedError, TypeError, ValueError) as exc:
+                _warn_grouped_mm_fallback_once("_moe_chunk_forward_silu", exc)
 
     if is_3d:
         use_bmm, max_cnt = _should_use_padded_bmm(chunk_spans, int(x_sub.shape[0]))
@@ -1793,8 +2254,8 @@ def _moe_chunk_backward_dx(
                 grad_gu_sub = _swiglu_backward_analytic(gu_sub, grad_mid_sub)
                 grad_x_sub = gmm(grad_gu_sub.contiguous(), gu_c, offs=offs)
                 return grad_x_sub
-            except (RuntimeError, NotImplementedError, TypeError, ValueError):
-                pass
+            except (RuntimeError, NotImplementedError, TypeError, ValueError) as exc:
+                _warn_grouped_mm_fallback_once("_moe_chunk_backward_dx", exc)
 
     if is_3d:
         use_bmm, max_cnt = _should_use_padded_bmm(chunk_spans, int(grad_y_sub.shape[0]))
@@ -1956,6 +2417,131 @@ def _build_moe_dispatch_plan(
     return perm_valid, tok_valid, slot_valid, active_spans
 
 
+def _has_stacked_3d_experts(experts_mod: nn.Module) -> bool:
+    """Return `True` when `experts_mod` stores weights as stacked 3D `[E, ...]` tensors."""
+    kind = _classify_quant_module(experts_mod)
+    if kind in ("moe_fp8", "moe_nvfp4"):
+        return True
+    if kind is None:
+        gu = getattr(experts_mod, "gate_up_proj", None)
+        dn = getattr(experts_mod, "down_proj", None)
+        if (
+            isinstance(gu, torch.Tensor)
+            and isinstance(dn, torch.Tensor)
+            and gu.ndim == 3
+            and dn.ndim == 3
+            and gu.is_floating_point()
+            and dn.is_floating_point()
+        ):
+            return True
+    return False
+
+
+def _should_retain_recompute_weights(device: torch.device) -> bool:
+    """Return `True` if transient single-layer `(gu_w, dn_w)` can be kept across recompute -> backward."""
+    if device.type != "cuda":
+        return True
+    if not torch.cuda.is_available():
+        return False
+    try:
+        free_b, _total_b = torch.cuda.mem_get_info(device)
+        cached_free = max(
+            0,
+            int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device)),
+        )
+        return (int(free_b) + cached_free) >= _MOE_RECOMP_WEIGHT_MIN_FREE_BYTES
+    except Exception:
+        return False
+
+
+def _can_use_zero_sync_moe(
+    flat_hidden: torch.Tensor,
+    top_k_index: torch.Tensor,
+    experts_mod: nn.Module,
+    n_exp: int,
+    c_step: int,
+    is_std_silu: bool,
+) -> bool:
+    """Return `True` when single-chunk zero-sync GPU `offs` `_grouped_mm` dispatch can run."""
+    if not is_std_silu or n_exp <= 0 or n_exp > c_step:
+        return False
+    if _MOE_ZERO_SYNC_REQUIRE_CUDA and not flat_hidden.is_cuda:
+        return False
+    n_total = int(top_k_index.numel())
+    k_slots = int(top_k_index.shape[1]) if top_k_index.ndim >= 2 else 1
+    if n_total <= 0 or n_total > 2_147_483_647 or k_slots <= 0:
+        return False
+    if not _has_stacked_3d_experts(experts_mod):
+        return False
+    return _supports_grouped_mm_zero_len(flat_hidden.device, flat_hidden.dtype)
+
+
+def _build_moe_dispatch_plan_zero_sync(
+    top_k_index: torch.Tensor,
+    n_exp: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Zero-sync GPU-resident MoE dispatch plan (`0` `.tolist()`, `0` H2D copies, `0` Python loops).
+
+    Out-of-range sentinel expert indices (`< 0` or `>= n_exp`) are routed to expert `0` so
+    `offs[-1] == N` holds for `torch._grouped_mm`, while `valid_sorted` zeroes their forward
+    routing weights and backward `(grad_w, grad_y)` contributions exactly.
+    """
+    k_slots = int(top_k_index.shape[1]) if top_k_index.ndim >= 2 else 1
+    flat_idx = top_k_index.reshape(-1).to(device=device, dtype=torch.long)
+    valid = (flat_idx >= 0) & (flat_idx < n_exp)
+    safe_idx = torch.where(valid, flat_idx, flat_idx.new_zeros(()))
+    sorted_e, perm = safe_idx.sort(dim=0, stable=True)
+    valid_sorted = valid.index_select(0, perm)
+    tok_sorted = torch.div(perm, k_slots, rounding_mode="floor")
+    slot_sorted = perm % k_slots
+    counts = torch.bincount(sorted_e, minlength=n_exp)
+    offs = counts.cumsum(0).to(torch.int32)
+    return perm, tok_sorted, slot_sorted, valid_sorted, offs
+
+
+def _moe_zero_sync_backward_dx(
+    gu_all: torch.Tensor,
+    grad_y: torch.Tensor,
+    gu_w: torch.Tensor,
+    dn_w: torch.Tensor,
+    offs: torch.Tensor,
+) -> torch.Tensor:
+    """Zero-sync single-chunk analytic `dL/dx` backward using GPU-resident `offs`."""
+    gmm = getattr(torch, "_grouped_mm", None)
+    if gmm is not None:
+        try:
+            grad_mid = gmm(grad_y.contiguous(), dn_w, offs=offs)
+            grad_gu = _swiglu_backward_analytic(gu_all, grad_mid)
+            del grad_mid
+            return gmm(grad_gu.contiguous(), gu_w, offs=offs)
+        except (RuntimeError, NotImplementedError, TypeError, ValueError) as exc:
+            _warn_grouped_mm_fallback_once("_moe_zero_sync_backward_dx", exc)
+
+    # Safe fallback if `_grouped_mm` raises unexpectedly during backward
+    offs_list = [int(v) for v in offs.tolist()]
+    active_spans: list[tuple[int, int, int]] = []
+    prev = 0
+    for eid, end_off in enumerate(offs_list):
+        cnt = end_off - prev
+        if cnt > 0:
+            active_spans.append((eid, prev, cnt))
+        prev = end_off
+    if not active_spans:
+        return torch.zeros_like(grad_y)
+    gm_parts: list[torch.Tensor] = []
+    for eid, off, cnt in active_spans:
+        gm_parts.append(torch.matmul(grad_y[off : off + cnt], dn_w[eid]))
+    grad_mid = gm_parts[0] if len(gm_parts) == 1 else torch.cat(gm_parts, dim=0)
+    del gm_parts
+    grad_gu = _swiglu_backward_analytic(gu_all, grad_mid)
+    del grad_mid
+    gx_parts: list[torch.Tensor] = []
+    for eid, off, cnt in active_spans:
+        gx_parts.append(torch.matmul(grad_gu[off : off + cnt], gu_w[eid]))
+    return gx_parts[0] if len(gx_parts) == 1 else torch.cat(gx_parts, dim=0)
+
+
 def _moe_routed_forward_impl(
     flat_hidden: torch.Tensor,
     top_k_index: torch.Tensor,
@@ -1971,29 +2557,97 @@ def _moe_routed_forward_impl(
         return out, None
 
     n_exp = _num_experts_of(experts_mod)
-    perm_valid, tok_valid, slot_valid, active_spans = _build_moe_dispatch_plan(top_k_index, n_exp)
     act_fn = getattr(experts_mod, "act_fn", None) or F.silu
     is_std_silu = _is_standard_silu(act_fn)
     do_cache = bool(capture_recompute_cache and is_std_silu)
+    c_step = max(1, int(_MOE_CHUNK_EXPERTS if chunk_experts is None else chunk_experts))
+
+    # Zero-Sync Single-Chunk GPU `offs` Path (`B1` + `B5` + `B2`):
+    # 0 `counts.tolist()` GPU->CPU syncs, 0 H2D `offs` copies, 0 `active_spans` Python loops.
+    if _can_use_zero_sync_moe(flat_hidden, top_k_index, experts_mod, n_exp, c_step, is_std_silu):
+        gmm = getattr(torch, "_grouped_mm", None)
+        if gmm is not None:
+            gu_w_raw, dn_w_raw = _dequant_experts_chunk(
+                experts_mod,
+                list(range(n_exp)),
+                dtype=flat_hidden.dtype,
+                nvfp4_mode_override=nvfp4_mode_override,
+            )
+            if (
+                isinstance(gu_w_raw, torch.Tensor)
+                and isinstance(dn_w_raw, torch.Tensor)
+                and gu_w_raw.ndim == 3
+                and dn_w_raw.ndim == 3
+            ):
+                gu_w = gu_w_raw.to(device=flat_hidden.device, dtype=flat_hidden.dtype)
+                dn_w = dn_w_raw.to(device=flat_hidden.device, dtype=flat_hidden.dtype)
+                del gu_w_raw, dn_w_raw
+                perm, tok_sorted, _slot_sorted, valid_sorted, offs = _build_moe_dispatch_plan_zero_sync(
+                    top_k_index, n_exp, flat_hidden.device
+                )
+                flat_w = top_k_weights.reshape(-1)
+                w_raw = flat_w.index_select(0, perm.to(device=flat_w.device)).to(device=flat_hidden.device)
+                w_sorted = torch.where(valid_sorted, w_raw, w_raw.new_zeros(()))
+                del w_raw
+                x_sorted = flat_hidden.index_select(0, tok_sorted).contiguous()
+                try:
+                    gu_all_zs = gmm(x_sorted, gu_w.transpose(1, 2), offs=offs)
+                    del x_sorted
+                    gate, up = gu_all_zs.chunk(2, dim=-1)
+                    mid_all = (F.silu(gate) * up).contiguous()
+                    del gate, up
+                    y_all_zs = gmm(mid_all, dn_w.transpose(1, 2), offs=offs)
+                    del mid_all
+                except (RuntimeError, NotImplementedError, TypeError, ValueError) as exc:
+                    _warn_grouped_mm_fallback_once("_moe_routed_forward_impl_zero_sync", exc)
+                    del gu_w, dn_w
+                else:
+                    contrib = (y_all_zs * w_sorted.unsqueeze(-1).to(y_all_zs.dtype)).contiguous()
+                    out.index_add_(0, tok_sorted, contrib)
+                    del contrib
+                    if do_cache:
+                        retain_w = _should_retain_recompute_weights(flat_hidden.device)
+                        cache_zs = (
+                            gu_w.detach() if retain_w else None,
+                            gu_all_zs.detach(),
+                            y_all_zs.detach(),
+                            perm.detach(),
+                            tok_sorted.detach(),
+                            w_sorted.detach(),
+                            None,
+                            dn_w.detach() if retain_w else None,
+                            offs.detach(),
+                            valid_sorted.detach(),
+                        )
+                        del gu_w, dn_w, gu_all_zs, y_all_zs
+                        return out, cache_zs
+                    del gu_w, dn_w, gu_all_zs, y_all_zs
+                    return out, None
+            else:
+                del gu_w_raw, dn_w_raw
+
+    perm_valid, tok_valid, slot_valid, active_spans = _build_moe_dispatch_plan(top_k_index, n_exp)
 
     if not active_spans:
         if do_cache:
             empty_x = flat_hidden[:0].detach()
             empty_w = top_k_weights.reshape(-1)[:0].detach()
             return out, (
-                empty_x,
+                None,
                 empty_x,
                 empty_x,
                 perm_valid.detach(),
                 tok_valid.detach(),
                 empty_w,
                 [],
+                None,
+                None,
+                None,
             )
         return out, None
 
     tok_valid_dev = tok_valid.to(device=flat_hidden.device)
     w_sorted = top_k_weights[tok_valid, slot_valid].to(device=flat_hidden.device)
-    c_step = max(1, int(_MOE_CHUNK_EXPERTS if chunk_experts is None else chunk_experts))
 
     total_routed = int(tok_valid_dev.shape[0])
     h_dim = int(flat_hidden.shape[1])
@@ -2003,6 +2657,15 @@ def _moe_routed_forward_impl(
         if do_cache
         else None
     )
+    single_chunk_keep_w = bool(
+        do_cache
+        and is_std_silu
+        and n_exp <= c_step
+        and len(active_spans) <= c_step
+        and _should_retain_recompute_weights(flat_hidden.device)
+    )
+    saved_gu_w: torch.Tensor | list[torch.Tensor] | None = None
+    saved_dn_w: torch.Tensor | list[torch.Tensor] | None = None
 
     for c0 in range(0, len(active_spans), c_step):
         chunk_spans = active_spans[c0 : c0 + c_step]
@@ -2040,6 +2703,17 @@ def _moe_routed_forward_impl(
                 gu_all[c_start:c_end] = gu_sub
                 assert y_all is not None
                 y_all[c_start:c_end] = y_sub
+                if single_chunk_keep_w:
+                    saved_gu_w = (
+                        gu_chunk.detach()
+                        if isinstance(gu_chunk, torch.Tensor)
+                        else [t.detach() for t in gu_chunk]
+                    )
+                    saved_dn_w = (
+                        dn_chunk.detach()
+                        if isinstance(dn_chunk, torch.Tensor)
+                        else [t.detach() for t in dn_chunk]
+                    )
             contrib = (y_sub * w_sub.unsqueeze(-1).to(y_sub.dtype)).contiguous()
             out.index_add_(0, tok_sub, contrib)
             del gu_sub, y_sub, contrib
@@ -2059,13 +2733,16 @@ def _moe_routed_forward_impl(
 
     if do_cache and gu_all is not None and y_all is not None:
         cache = (
-            None,
+            saved_gu_w,
             gu_all.detach(),
             y_all.detach(),
             perm_valid.detach(),
             tok_valid_dev.detach(),
             w_sorted.detach(),
             active_spans,
+            saved_dn_w,
+            None,
+            None,
         )
         return out, cache
     return out, None
@@ -2093,14 +2770,15 @@ def _moe_routed_forward_chunked(
 
 
 class _QuantMoERoutedAutogradFn(torch.autograd.Function):
-    """Single-sync sorted + chunked-3D active-expert MoE autograd (`_grouped_mm` + analytic SwiGLU).
+    """Zero-sync single-chunk (`E <= 256`) & chunked-3D MoE autograd (`_grouped_mm` + analytic SwiGLU).
 
     When invoked during single-layer checkpoint backward recomputation (`_in_backward() == True`),
-    caches `(x_sorted, gu_all, y_all, perm_valid, tok_valid, w_sorted, active_spans)` on a 0-byte
-    saved-tensor carrier + `ctx` so the immediately-following `.backward()` skips BOTH the second
-    `_build_moe_dispatch_plan` host sync AND all forward GEMMs (`gu_all`, `y_all`), freeing the
-    cache as soon as that single layer's backward completes. Outside backward recomputation
-    (`_in_backward() == False`), saves zero extra activation memory across layers.
+    caches routing + forward activations (and transient single-layer `(gu_w, dn_w)` weights when
+    single-chunk and free CUDA VRAM >= 6 GiB, or CPU) on a 0-byte saved-tensor carrier + `ctx`
+    so the immediately-following `.backward()` skips redundant host syncs, forward GEMMs, and
+    the 3rd full weight dequant pass (`-33%` dequant traffic), freeing all transient tensors in
+    `finally:` as soon as that single layer's backward completes. Outside backward recomputation
+    (`_in_backward() == False`), saves zero extra activation or weight memory across layers.
     """
 
     @staticmethod
@@ -2132,192 +2810,371 @@ class _QuantMoERoutedAutogradFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Tensor | None, ...]:  # type: ignore[override]
         flat_hidden, top_k_index, top_k_weights, carrier = ctx.saved_tensors
-        recomp_cache = getattr(ctx, "_qloop_moe_recomp", None)
+        recomp_cache: tuple[Any, ...] | None = getattr(ctx, "_qloop_moe_recomp", None)
         if recomp_cache is None:
             recomp_cache = getattr(carrier, "_qloop_moe_recomp", None)
         ctx._qloop_moe_recomp = None
         if hasattr(carrier, "__dict__"):
             carrier.__dict__.pop("_qloop_moe_recomp", None)
 
-        need_h = bool(ctx.needs_input_grad[0])
-        need_w = bool(ctx.needs_input_grad[2])
-        if not (need_h or need_w):
-            del recomp_cache
-            return None, None, None, None
+        saved_gu_w: torch.Tensor | list[torch.Tensor] | None = None
+        saved_dn_w: torch.Tensor | list[torch.Tensor] | None = None
+        gu_all: torch.Tensor | None = None
+        y_all: torch.Tensor | None = None
+        gu_chunk: torch.Tensor | list[torch.Tensor] | None = None
+        dn_chunk: torch.Tensor | list[torch.Tensor] | None = None
 
-        grad_h = torch.zeros_like(flat_hidden) if need_h else None
-        grad_w = (
-            torch.zeros(top_k_weights.shape, dtype=top_k_weights.dtype, device=top_k_weights.device)
-            if need_w
-            else None
-        )
-        if flat_hidden.numel() == 0 or top_k_index.numel() == 0:
-            del recomp_cache
-            return grad_h, None, grad_w, None
+        try:
+            need_h = bool(ctx.needs_input_grad[0])
+            need_w = bool(ctx.needs_input_grad[2])
+            if not (need_h or need_w):
+                return None, None, None, None
 
-        experts_mod = ctx.experts_mod
-        acc_dt = (
-            torch.float64
-            if torch.float64 in (flat_hidden.dtype, top_k_weights.dtype)
-            else torch.float32
-        )
-        c_step = max(1, int(_MOE_CHUNK_EXPERTS))
-
-        # Fast path A: inside single-layer checkpoint recomputation (`recomp_cache` populated in forward)
-        if recomp_cache is not None:
-            _x_sorted, gu_all, y_all, perm_valid, tok_valid_dev, w_sorted, active_spans = recomp_cache
-            del recomp_cache, _x_sorted
-            if not active_spans:
-                del gu_all, y_all
+            grad_h = torch.zeros_like(flat_hidden) if need_h else None
+            grad_w = (
+                torch.zeros(top_k_weights.shape, dtype=top_k_weights.dtype, device=top_k_weights.device)
+                if need_w
+                else None
+            )
+            if flat_hidden.numel() == 0 or top_k_index.numel() == 0:
                 return grad_h, None, grad_w, None
 
-            flat_grad_w = grad_w.view(-1) if grad_w is not None else None
-            perm_valid_w = perm_valid.to(device=top_k_weights.device) if flat_grad_w is not None else None
+            experts_mod = ctx.experts_mod
+            acc_dt = (
+                torch.float64
+                if torch.float64 in (flat_hidden.dtype, top_k_weights.dtype)
+                else torch.float32
+            )
+            c_step = max(1, int(_MOE_CHUNK_EXPERTS))
             w_dot_step = 16384
-            for c0 in range(0, len(active_spans), c_step):
-                chunk_spans = active_spans[c0 : c0 + c_step]
-                c_start = chunk_spans[0][1]
-                c_end = chunk_spans[-1][1] + chunk_spans[-1][2]
-                tok_sub = tok_valid_dev[c_start:c_end]
-                go_sub = grad_out.index_select(0, tok_sub)
-                if flat_grad_w is not None and perm_valid_w is not None:
-                    n_sub = c_end - c_start
-                    for r0 in range(0, n_sub, w_dot_step):
-                        r1 = min(n_sub, r0 + w_dot_step)
-                        gw_r = (
-                            (go_sub[r0:r1].to(acc_dt) * y_all[c_start + r0 : c_start + r1].to(acc_dt))
-                            .sum(dim=-1)
-                            .to(device=top_k_weights.device, dtype=top_k_weights.dtype)
+
+            # Fast path A: inside single-layer checkpoint recomputation (`recomp_cache` populated in forward)
+            if recomp_cache is not None:
+                (
+                    saved_gu_w,
+                    gu_all,
+                    y_all,
+                    perm_valid,
+                    tok_valid_dev,
+                    w_sorted,
+                    active_spans,
+                    saved_dn_w,
+                    offs,
+                    valid_sorted,
+                ) = recomp_cache
+                recomp_cache = None
+                if not need_h:
+                    saved_gu_w = None
+                    saved_dn_w = None
+
+                # Sub-path A1: Zero-Sync Single-Chunk GPU `offs` recompute backward
+                if active_spans is None:
+                    assert gu_all is not None and y_all is not None and offs is not None
+                    go_all = grad_out.index_select(0, tok_valid_dev)
+                    flat_grad_w = grad_w.view(-1) if grad_w is not None else None
+                    perm_valid_w = perm_valid.to(device=top_k_weights.device) if flat_grad_w is not None else None
+                    if flat_grad_w is not None and perm_valid_w is not None:
+                        n_total = int(tok_valid_dev.shape[0])
+                        for r0 in range(0, n_total, w_dot_step):
+                            r1 = min(n_total, r0 + w_dot_step)
+                            gw_r = (go_all[r0:r1].to(acc_dt) * y_all[r0:r1].to(acc_dt)).sum(dim=-1)
+                            if valid_sorted is not None:
+                                gw_r = torch.where(valid_sorted[r0:r1], gw_r, gw_r.new_zeros(()))
+                            flat_grad_w.index_copy_(
+                                0,
+                                perm_valid_w[r0:r1],
+                                gw_r.to(device=top_k_weights.device, dtype=top_k_weights.dtype),
+                            )
+                            del gw_r
+                    y_all = None
+
+                    if need_h and grad_h is not None:
+                        if isinstance(saved_gu_w, torch.Tensor) and isinstance(saved_dn_w, torch.Tensor):
+                            gu_chunk = saved_gu_w
+                            dn_chunk = saved_dn_w
+                            saved_gu_w = None
+                            saved_dn_w = None
+                        else:
+                            n_exp_zs = _num_experts_of(experts_mod)
+                            gu_chunk, dn_chunk = _dequant_experts_chunk(
+                                experts_mod, list(range(n_exp_zs)), dtype=flat_hidden.dtype
+                            )
+                        assert isinstance(gu_chunk, torch.Tensor) and isinstance(dn_chunk, torch.Tensor)
+                        gu_w_b = gu_chunk.to(device=flat_hidden.device, dtype=flat_hidden.dtype)
+                        dn_w_b = dn_chunk.to(device=flat_hidden.device, dtype=flat_hidden.dtype)
+                        gu_chunk = None
+                        dn_chunk = None
+                        grad_y_all = (
+                            go_all.to(dtype=flat_hidden.dtype)
+                            * w_sorted.unsqueeze(-1).to(dtype=flat_hidden.dtype)
                         )
-                        flat_grad_w.index_copy_(0, perm_valid_w[c_start + r0 : c_start + r1], gw_r)
-                        del gw_r
-                if need_h and grad_h is not None:
-                    grad_y_sub = go_sub.to(dtype=flat_hidden.dtype) * w_sorted[c_start:c_end].unsqueeze(-1).to(
-                        dtype=flat_hidden.dtype
+                        grad_x_all = _moe_zero_sync_backward_dx(gu_all, grad_y_all, gu_w_b, dn_w_b, offs)
+                        del gu_w_b, dn_w_b, grad_y_all
+                        grad_h.index_add_(
+                            0,
+                            tok_valid_dev,
+                            grad_x_all.contiguous().to(dtype=flat_hidden.dtype),
+                        )
+                        del grad_x_all
+                    del go_all
+                    return grad_h, None, grad_w, None
+
+                # Sub-path A2: Chunked active-spans recompute backward (reuses single-chunk weights if retained)
+                if not active_spans:
+                    return grad_h, None, grad_w, None
+                assert gu_all is not None and y_all is not None
+                flat_grad_w = grad_w.view(-1) if grad_w is not None else None
+                perm_valid_w = perm_valid.to(device=top_k_weights.device) if flat_grad_w is not None else None
+                single_chunk_reused = (
+                    len(active_spans) <= c_step
+                    and saved_gu_w is not None
+                    and saved_dn_w is not None
+                )
+                for c0 in range(0, len(active_spans), c_step):
+                    chunk_spans = active_spans[c0 : c0 + c_step]
+                    c_start = chunk_spans[0][1]
+                    c_end = chunk_spans[-1][1] + chunk_spans[-1][2]
+                    tok_sub = tok_valid_dev[c_start:c_end]
+                    go_sub = grad_out.index_select(0, tok_sub)
+                    if flat_grad_w is not None and perm_valid_w is not None:
+                        n_sub = c_end - c_start
+                        for r0 in range(0, n_sub, w_dot_step):
+                            r1 = min(n_sub, r0 + w_dot_step)
+                            gw_r = (
+                                (go_sub[r0:r1].to(acc_dt) * y_all[c_start + r0 : c_start + r1].to(acc_dt))
+                                .sum(dim=-1)
+                                .to(device=top_k_weights.device, dtype=top_k_weights.dtype)
+                            )
+                            flat_grad_w.index_copy_(0, perm_valid_w[c_start + r0 : c_start + r1], gw_r)
+                            del gw_r
+                    if need_h and grad_h is not None:
+                        grad_y_sub = go_sub.to(dtype=flat_hidden.dtype) * w_sorted[c_start:c_end].unsqueeze(-1).to(
+                            dtype=flat_hidden.dtype
+                        )
+                        if single_chunk_reused and saved_gu_w is not None and saved_dn_w is not None:
+                            gu_chunk = saved_gu_w
+                            dn_chunk = saved_dn_w
+                            saved_gu_w = None
+                            saved_dn_w = None
+                        else:
+                            chunk_eids = [eid for eid, _, _ in chunk_spans]
+                            gu_chunk, dn_chunk = _dequant_experts_chunk(
+                                experts_mod, chunk_eids, dtype=flat_hidden.dtype
+                            )
+                        grad_x_sub = _moe_chunk_backward_dx(
+                            gu_all[c_start:c_end],
+                            grad_y_sub,
+                            gu_chunk,
+                            dn_chunk,
+                            chunk_spans,
+                            c_start,
+                        )
+                        grad_h.index_add_(
+                            0,
+                            tok_sub,
+                            grad_x_sub.contiguous().to(dtype=flat_hidden.dtype),
+                        )
+                        gu_chunk = None
+                        dn_chunk = None
+                        del grad_x_sub, grad_y_sub
+                    del go_sub
+                return grad_h, None, grad_w, None
+
+            # Fast path B: uncheckpointed backward (0 extra forward activation memory saved across layers)
+            n_exp = _num_experts_of(experts_mod)
+            act_fn = getattr(experts_mod, "act_fn", None) or F.silu
+            is_std_silu = _is_standard_silu(act_fn)
+            flat_grad_w = grad_w.view(-1) if grad_w is not None else None
+
+            # Zero-Sync Single-Chunk GPU `offs` uncheckpointed backward
+            if _can_use_zero_sync_moe(flat_hidden, top_k_index, experts_mod, n_exp, c_step, is_std_silu):
+                gmm = getattr(torch, "_grouped_mm", None)
+                if gmm is not None:
+                    gu_chunk, dn_chunk = _dequant_experts_chunk(
+                        experts_mod, list(range(n_exp)), dtype=flat_hidden.dtype
                     )
+                    if (
+                        isinstance(gu_chunk, torch.Tensor)
+                        and isinstance(dn_chunk, torch.Tensor)
+                        and gu_chunk.ndim == 3
+                        and dn_chunk.ndim == 3
+                    ):
+                        gu_w_u = gu_chunk.to(device=flat_hidden.device, dtype=flat_hidden.dtype)
+                        dn_w_u = dn_chunk.to(device=flat_hidden.device, dtype=flat_hidden.dtype)
+                        gu_chunk = None
+                        dn_chunk = None
+                        perm_u, tok_u, _slot_u, valid_u, offs_u = _build_moe_dispatch_plan_zero_sync(
+                            top_k_index, n_exp, flat_hidden.device
+                        )
+                        flat_w = top_k_weights.reshape(-1)
+                        w_raw = flat_w.index_select(0, perm_u.to(device=flat_w.device)).to(
+                            device=flat_hidden.device
+                        )
+                        w_u = torch.where(valid_u, w_raw, w_raw.new_zeros(()))
+                        del w_raw
+                        x_u = flat_hidden.index_select(0, tok_u).contiguous()
+                        try:
+                            gu_all = gmm(x_u, gu_w_u.transpose(1, 2), offs=offs_u)
+                            del x_u
+                            if flat_grad_w is not None:
+                                gate, up = gu_all.chunk(2, dim=-1)
+                                mid_u = (F.silu(gate) * up).contiguous()
+                                del gate, up
+                                y_all = gmm(mid_u, dn_w_u.transpose(1, 2), offs=offs_u)
+                                del mid_u
+                        except (RuntimeError, NotImplementedError, TypeError, ValueError) as exc:
+                            _warn_grouped_mm_fallback_once("_QuantMoERoutedAutogradFn_zero_sync_bwd", exc)
+                            del gu_w_u, dn_w_u
+                            gu_all = None
+                            y_all = None
+                        else:
+                            go_u = grad_out.index_select(0, tok_u)
+                            if flat_grad_w is not None and y_all is not None:
+                                perm_u_w = perm_u.to(device=top_k_weights.device)
+                                n_total = int(tok_u.shape[0])
+                                for r0 in range(0, n_total, w_dot_step):
+                                    r1 = min(n_total, r0 + w_dot_step)
+                                    gw_r = (go_u[r0:r1].to(acc_dt) * y_all[r0:r1].to(acc_dt)).sum(dim=-1)
+                                    gw_r = torch.where(valid_u[r0:r1], gw_r, gw_r.new_zeros(()))
+                                    flat_grad_w.index_copy_(
+                                        0,
+                                        perm_u_w[r0:r1],
+                                        gw_r.to(device=top_k_weights.device, dtype=top_k_weights.dtype),
+                                    )
+                                    del gw_r
+                            y_all = None
+                            if need_h and grad_h is not None:
+                                grad_y_u = (
+                                    go_u.to(dtype=flat_hidden.dtype)
+                                    * w_u.unsqueeze(-1).to(dtype=flat_hidden.dtype)
+                                )
+                                grad_x_u = _moe_zero_sync_backward_dx(gu_all, grad_y_u, gu_w_u, dn_w_u, offs_u)
+                                grad_h.index_add_(
+                                    0,
+                                    tok_u,
+                                    grad_x_u.contiguous().to(dtype=flat_hidden.dtype),
+                                )
+                                del grad_y_u, grad_x_u
+                            del gu_w_u, dn_w_u, go_u
+                            return grad_h, None, grad_w, None
+                    else:
+                        gu_chunk = None
+                        dn_chunk = None
+
+            perm_valid, tok_valid, slot_valid, active_spans = _build_moe_dispatch_plan(top_k_index, n_exp)
+            if not active_spans:
+                return grad_h, None, grad_w, None
+
+            tok_valid_dev = tok_valid.to(device=flat_hidden.device)
+            w_sorted = top_k_weights[tok_valid, slot_valid].to(device=flat_hidden.device)
+            perm_valid_w = perm_valid.to(device=top_k_weights.device) if flat_grad_w is not None else None
+
+            if is_std_silu:
+                for c0 in range(0, len(active_spans), c_step):
+                    chunk_spans = active_spans[c0 : c0 + c_step]
+                    c_start = chunk_spans[0][1]
+                    c_end = chunk_spans[-1][1] + chunk_spans[-1][2]
+                    tok_sub = tok_valid_dev[c_start:c_end]
+                    x_sub = flat_hidden.index_select(0, tok_sub)
+                    go_sub = grad_out.index_select(0, tok_sub)
                     chunk_eids = [eid for eid, _, _ in chunk_spans]
                     gu_chunk, dn_chunk = _dequant_experts_chunk(experts_mod, chunk_eids, dtype=flat_hidden.dtype)
-                    grad_x_sub = _moe_chunk_backward_dx(
-                        gu_all[c_start:c_end],
-                        grad_y_sub,
+                    gu_sub, y_sub = _moe_chunk_forward_silu(
+                        x_sub,
                         gu_chunk,
                         dn_chunk,
                         chunk_spans,
                         c_start,
+                        need_y=(flat_grad_w is not None),
                     )
-                    grad_h.index_add_(
-                        0,
-                        tok_sub,
-                        grad_x_sub.contiguous().to(dtype=flat_hidden.dtype),
-                    )
-                    del gu_chunk, dn_chunk, grad_x_sub, grad_y_sub
-                del go_sub
-            del gu_all, y_all
-            return grad_h, None, grad_w, None
+                    del x_sub
+                    if flat_grad_w is not None and perm_valid_w is not None:
+                        assert y_sub is not None
+                        n_sub = c_end - c_start
+                        for r0 in range(0, n_sub, w_dot_step):
+                            r1 = min(n_sub, r0 + w_dot_step)
+                            gw_r = (
+                                (go_sub[r0:r1].to(acc_dt) * y_sub[r0:r1].to(acc_dt))
+                                .sum(dim=-1)
+                                .to(device=top_k_weights.device, dtype=top_k_weights.dtype)
+                            )
+                            flat_grad_w.index_copy_(0, perm_valid_w[c_start + r0 : c_start + r1], gw_r)
+                            del gw_r
+                    del y_sub
 
-        # Fast path B: uncheckpointed backward (0 extra forward activation memory saved across layers)
-        n_exp = _num_experts_of(experts_mod)
-        perm_valid, tok_valid, slot_valid, active_spans = _build_moe_dispatch_plan(top_k_index, n_exp)
-        if not active_spans:
-            return grad_h, None, grad_w, None
+                    if need_h and grad_h is not None:
+                        grad_y_sub = go_sub.to(dtype=flat_hidden.dtype) * w_sorted[c_start:c_end].unsqueeze(-1).to(
+                            dtype=flat_hidden.dtype
+                        )
+                        grad_x_sub = _moe_chunk_backward_dx(
+                            gu_sub,
+                            grad_y_sub,
+                            gu_chunk,
+                            dn_chunk,
+                            chunk_spans,
+                            c_start,
+                        )
+                        grad_h.index_add_(
+                            0,
+                            tok_sub,
+                            grad_x_sub.contiguous().to(dtype=flat_hidden.dtype),
+                        )
+                        del grad_x_sub, grad_y_sub
+                    gu_chunk = None
+                    dn_chunk = None
+                    del gu_sub, go_sub
+                return grad_h, None, grad_w, None
 
-        act_fn = getattr(experts_mod, "act_fn", None) or F.silu
-        tok_valid_dev = tok_valid.to(device=flat_hidden.device)
-        w_sorted = top_k_weights[tok_valid, slot_valid].to(device=flat_hidden.device)
-        flat_grad_w = grad_w.view(-1) if grad_w is not None else None
-        perm_valid_w = perm_valid.to(device=top_k_weights.device) if flat_grad_w is not None else None
-
-        if _is_standard_silu(act_fn):
-            w_dot_step = 16384
+            # Exotic custom `act_fn` fallback
             for c0 in range(0, len(active_spans), c_step):
                 chunk_spans = active_spans[c0 : c0 + c_step]
-                c_start = chunk_spans[0][1]
-                c_end = chunk_spans[-1][1] + chunk_spans[-1][2]
-                tok_sub = tok_valid_dev[c_start:c_end]
-                x_sub = flat_hidden.index_select(0, tok_sub)
-                go_sub = grad_out.index_select(0, tok_sub)
                 chunk_eids = [eid for eid, _, _ in chunk_spans]
                 gu_chunk, dn_chunk = _dequant_experts_chunk(experts_mod, chunk_eids, dtype=flat_hidden.dtype)
-                gu_sub, y_sub = _moe_chunk_forward_silu(
-                    x_sub,
-                    gu_chunk,
-                    dn_chunk,
-                    chunk_spans,
-                    c_start,
-                    need_y=(flat_grad_w is not None),
-                )
-                del x_sub
-                if flat_grad_w is not None and perm_valid_w is not None:
-                    assert y_sub is not None
-                    n_sub = c_end - c_start
-                    for r0 in range(0, n_sub, w_dot_step):
-                        r1 = min(n_sub, r0 + w_dot_step)
-                        gw_r = (
-                            (go_sub[r0:r1].to(acc_dt) * y_sub[r0:r1].to(acc_dt))
-                            .sum(dim=-1)
-                            .to(device=top_k_weights.device, dtype=top_k_weights.dtype)
+                for local_i, (_eid, off, cnt) in enumerate(chunk_spans):
+                    tok_e = tok_valid_dev[off : off + cnt]
+                    x_saved = flat_hidden.index_select(0, tok_e)
+                    w_saved = w_sorted[off : off + cnt]
+                    go_e = grad_out.index_select(0, tok_e)
+                    gu_e = gu_chunk[local_i].to(device=x_saved.device, dtype=x_saved.dtype)
+                    dn_e = dn_chunk[local_i].to(device=x_saved.device, dtype=x_saved.dtype)
+
+                    if need_h and grad_h is not None:
+                        with torch.enable_grad():
+                            xe = x_saved.detach().requires_grad_(True)
+                            gate, up = F.linear(xe, gu_e).chunk(2, dim=-1)
+                            y_e = F.linear(act_fn(gate) * up, dn_e)
+                            grad_y = go_e.to(y_e.dtype) * w_saved.unsqueeze(-1).to(y_e.dtype)
+                            grad_xe = torch.autograd.grad(y_e, xe, grad_y, retain_graph=False)[0].to(
+                                flat_hidden.dtype
+                            )
+                            y_det = y_e.detach()
+                        grad_h.index_add_(0, tok_e, grad_xe)
+                    else:
+                        gate, up = F.linear(x_saved, gu_e).chunk(2, dim=-1)
+                        y_det = F.linear(act_fn(gate) * up, dn_e)
+
+                    if flat_grad_w is not None and perm_valid_w is not None:
+                        grad_we = (go_e.to(acc_dt) * y_det.to(acc_dt)).sum(dim=-1).to(
+                            device=top_k_weights.device,
+                            dtype=top_k_weights.dtype,
                         )
-                        flat_grad_w.index_copy_(0, perm_valid_w[c_start + r0 : c_start + r1], gw_r)
-                        del gw_r
-                del y_sub
+                        flat_grad_w.index_copy_(0, perm_valid_w[off : off + cnt], grad_we)
+                    del x_saved, go_e, gate, up, y_det
+                gu_chunk = None
+                dn_chunk = None
 
-                if need_h and grad_h is not None:
-                    grad_y_sub = go_sub.to(dtype=flat_hidden.dtype) * w_sorted[c_start:c_end].unsqueeze(-1).to(
-                        dtype=flat_hidden.dtype
-                    )
-                    grad_x_sub = _moe_chunk_backward_dx(
-                        gu_sub,
-                        grad_y_sub,
-                        gu_chunk,
-                        dn_chunk,
-                        chunk_spans,
-                        c_start,
-                    )
-                    grad_h.index_add_(
-                        0,
-                        tok_sub,
-                        grad_x_sub.contiguous().to(dtype=flat_hidden.dtype),
-                    )
-                    del grad_x_sub, grad_y_sub
-                del gu_chunk, dn_chunk, gu_sub, go_sub
             return grad_h, None, grad_w, None
-
-        # Exotic custom `act_fn` fallback
-        for c0 in range(0, len(active_spans), c_step):
-            chunk_spans = active_spans[c0 : c0 + c_step]
-            chunk_eids = [eid for eid, _, _ in chunk_spans]
-            gu_chunk, dn_chunk = _dequant_experts_chunk(experts_mod, chunk_eids, dtype=flat_hidden.dtype)
-            for local_i, (_eid, off, cnt) in enumerate(chunk_spans):
-                tok_e = tok_valid_dev[off : off + cnt]
-                x_saved = flat_hidden.index_select(0, tok_e)
-                w_saved = w_sorted[off : off + cnt]
-                go_e = grad_out.index_select(0, tok_e)
-                gu_e = gu_chunk[local_i].to(device=x_saved.device, dtype=x_saved.dtype)
-                dn_e = dn_chunk[local_i].to(device=x_saved.device, dtype=x_saved.dtype)
-
-                if need_h and grad_h is not None:
-                    with torch.enable_grad():
-                        xe = x_saved.detach().requires_grad_(True)
-                        gate, up = F.linear(xe, gu_e).chunk(2, dim=-1)
-                        y_e = F.linear(act_fn(gate) * up, dn_e)
-                        grad_y = go_e.to(y_e.dtype) * w_saved.unsqueeze(-1).to(y_e.dtype)
-                        grad_xe = torch.autograd.grad(y_e, xe, grad_y, retain_graph=False)[0].to(flat_hidden.dtype)
-                        y_det = y_e.detach()
-                    grad_h.index_add_(0, tok_e, grad_xe)
-                else:
-                    gate, up = F.linear(x_saved, gu_e).chunk(2, dim=-1)
-                    y_det = F.linear(act_fn(gate) * up, dn_e)
-
-                if flat_grad_w is not None and perm_valid_w is not None:
-                    grad_we = (go_e.to(acc_dt) * y_det.to(acc_dt)).sum(dim=-1).to(
-                        device=top_k_weights.device,
-                        dtype=top_k_weights.dtype,
-                    )
-                    flat_grad_w.index_copy_(0, perm_valid_w[off : off + cnt], grad_we)
-                del x_saved, go_e, gate, up, y_det
-            del gu_chunk, dn_chunk
-
-        return grad_h, None, grad_w, None
+        finally:
+            ctx._qloop_moe_recomp = None
+            if hasattr(carrier, "__dict__"):
+                carrier.__dict__.pop("_qloop_moe_recomp", None)
+            recomp_cache = None
+            saved_gu_w = None
+            saved_dn_w = None
+            gu_chunk = None
+            dn_chunk = None
+            gu_all = None
+            y_all = None
 
 
 # ============================================================================ bridge micro-probing & installation

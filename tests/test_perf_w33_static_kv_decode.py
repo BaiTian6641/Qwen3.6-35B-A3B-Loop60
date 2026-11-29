@@ -15,10 +15,12 @@ from qloop.model.loop import SharedKVView
 from qloop.model.lsa import (
     LSAConfig,
     LSAIndexer,
+    LSAManager,
     StaticLSABucketBuffer,
     _choose_static_decode_num_splits,
     _make_attn_pkv_pre_hook,
     _pytorch_static_kv_decode_attention,
+    _resolve_active_static_pkv,
     _unwrap_pkv_for_cache,
     lsa_attention,
     static_kv_decode_attention,
@@ -801,6 +803,195 @@ def test_lsa_attention_static_cache_guardrails_fallthrough(monkeypatch: pytest.M
         lsa_attention(mod, q, k, v, attention_mask=mask, past_key_values=cache_padded)
     assert len(called_static) == 1
     assert len(dense_calls) == 1
+
+
+@pytest.mark.skipif(not _HAS_FP8, reason="requires torch.float8_e4m3fn")
+def test_lsa_attention_static_fp8_fallthrough_preserves_scales_and_masks_poisoned_tail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for #865 Finding 1: raw FP8 k_buf/v_buf with poisoned 0x7F/NaN tail on fallthrough."""
+    torch.manual_seed(617)
+    b, g, h, dh = 2, 2, 16, 64
+    valid_len = 700
+    max_len = 1024
+    window, sinks, block_size = 512, 64, 256
+
+    def _masked_dense_ref(
+        _m: nn.Module,
+        q_: torch.Tensor,
+        k_: torch.Tensor,
+        v_: torch.Tensor,
+        mask_: torch.Tensor | None,
+        **kw: Any,
+    ) -> tuple[torch.Tensor, None]:
+        sc = q_.shape[-1] ** -0.5 if kw.get("scaling") is None else float(kw["scaling"])
+        k_rep = k_.repeat_interleave(q_.shape[1] // k_.shape[1], dim=1)
+        v_rep = v_.repeat_interleave(q_.shape[1] // v_.shape[1], dim=1)
+        scores = torch.einsum("bhqd,bhkd->bhqk", q_.float(), k_rep.float()) * sc
+        if mask_ is not None:
+            scores = scores + mask_.float()
+        attn = torch.softmax(scores, dim=-1)
+        out = torch.einsum("bhqk,bhkd->bhqd", attn, v_rep.float())
+        return out.transpose(1, 2).contiguous().to(q_.dtype), None
+
+    monkeypatch.setattr(lsa_mod, "_DENSE_FN", [_masked_dense_ref])
+
+    # Non-unit magnitude so dropping k_scale/v_scale is immediately huge (v_max ~ 180 vs raw FP8 448)!
+    q = torch.randn(b, h, 1, dh, dtype=torch.bfloat16)
+    k = torch.randn(b, g, valid_len, dh, dtype=torch.bfloat16) * 1.5
+    v = torch.randn(b, g, valid_len, dh, dtype=torch.bfloat16) * 50.0
+    k_buf, v_buf, k_scale, v_scale = _quantize_kv_static_fp8(k, v, max_len, poison_tail=True)
+    k_deq = (k_buf[:, :, :valid_len, :].float() * k_scale[:, :, :valid_len, :]).to(q.dtype)
+    v_deq = (v_buf[:, :, :valid_len, :].float() * v_scale[:, :, :valid_len, :]).to(q.dtype)
+    vlen_t = torch.tensor([valid_len], dtype=torch.int32)
+
+    # (a) unpadded_decode=False + 4D attention_mask (masking left-pad [0..8) and tail [valid_len..max_len))
+    idx_dense = _make_lsa_indexer(h=h, g=g, dh=dh, block_size=block_size, window=window, sinks=sinks)
+    idx_dense.cfg.mode = "dense"
+    mod_dense = nn.Module()
+    mod_dense.lsa_indexer = idx_dense
+    mod_dense.layer_idx = 0
+    mod_dense.eval()
+
+    cache_masked = _MockStaticHybridCache(
+        {0: k_buf},
+        {0: v_buf},
+        vlen_t,
+        k_scales={0: k_scale},
+        v_scales={0: v_scale},
+        unpadded_decode=False,
+        max_cache_len=max_len,
+    )
+    mask_full = torch.zeros((b, 1, 1, max_len), dtype=q.dtype)
+    mask_full[:, :, :, :8] = -1e4
+    mask_full[:, :, :, valid_len:] = -1e4
+
+    guard = _ZeroHostSyncGuard()
+    with torch.no_grad(), guard:
+        out_masked, _ = lsa_attention(
+            mod_dense, q, k_buf, v_buf, attention_mask=mask_full, past_key_values=cache_masked
+        )
+    assert not guard.violations, f"Masked static fallthrough must remain zero-sync: {guard.violations}"
+    assert torch.isfinite(out_masked).all(), "Poisoned 0x7F/NaN tail leaked on unpadded_decode=False fallthrough!"
+    ref_masked, _ = _masked_dense_ref(mod_dense, q, k_deq, v_deq, mask_full[:, :, :, :valid_len])
+    assert torch.allclose(out_masked.float(), ref_masked.float(), atol=5e-2, rtol=1e-2)
+    assert _cosine(out_masked, ref_masked) > 0.9999
+
+    # (b) sparse mode with lsa_slot=None (max_cache_len=1024 > window=512) & raw FP8 k_buf/v_buf
+    idx_sparse = _make_lsa_indexer(h=h, g=g, dh=dh, block_size=block_size, window=window, sinks=sinks, num_select=16)
+    mod_sparse = nn.Module()
+    mod_sparse.lsa_indexer = idx_sparse
+    mod_sparse.layer_idx = 0
+    mod_sparse.eval()
+
+    cache_no_slot = _MockStaticHybridCache(
+        {0: k_buf},
+        {0: v_buf},
+        vlen_t,
+        k_scales={0: k_scale},
+        v_scales={0: v_scale},
+        lsa_slots={0: None},
+        unpadded_decode=True,
+        max_cache_len=max_len,
+    )
+    with torch.no_grad():
+        out_sp_fall, _ = lsa_attention(mod_sparse, q, k_buf, v_buf, past_key_values=cache_no_slot)
+        ref_sp_eager, _ = lsa_attention(mod_sparse, q, k_deq, v_deq)
+    assert torch.isfinite(out_sp_fall).all(), "Poisoned FP8 tail leaked on sparse-no-slot fallthrough!"
+    assert torch.allclose(out_sp_fall.float(), ref_sp_eager.float(), atol=1e-2, rtol=1e-2)
+    assert _cosine(out_sp_fall, ref_sp_eager) > 0.99995
+
+    # (c) sparse mode with per_head_select=True & raw FP8 k_buf/v_buf
+    cfg_ph = LSAConfig(
+        mode="sparse",
+        index_dim=32,
+        index_on="nope",
+        rotary_dim=dh // 4,
+        pool=4,
+        block_size=block_size,
+        avg_bucket_keys=8,
+        max_bucket_keys=32,
+        num_select=12,
+        window=window,
+        sinks=sinks,
+        per_head_select=True,
+        max_selected_keys=4096,
+    )
+    idx_ph = LSAIndexer(h, g, dh, cfg_ph, layer_id=0)
+    mod_ph = nn.Module()
+    mod_ph.lsa_indexer = idx_ph
+    mod_ph.layer_idx = 0
+    mod_ph.eval()
+    with torch.no_grad():
+        out_ph_fall, _ = lsa_attention(mod_ph, q, k_buf, v_buf, past_key_values=cache_no_slot)
+        ref_ph_eager, _ = lsa_attention(mod_ph, q, k_deq, v_deq)
+    assert torch.isfinite(out_ph_fall).all()
+    assert torch.allclose(out_ph_fall.float(), ref_ph_eager.float(), atol=1e-2, rtol=1e-2)
+    assert _cosine(out_ph_fall, ref_ph_eager) > 0.99995
+
+    # (d) Tq > 1 (query.shape[2] == 4) fallthrough with raw FP8 k_buf/v_buf & poisoned tail
+    q_multi = torch.randn(b, h, 4, dh, dtype=torch.bfloat16)
+    with torch.no_grad():
+        out_multi, _ = lsa_attention(mod_dense, q_multi, k_buf, v_buf, past_key_values=cache_no_slot)
+        ref_multi, _ = lsa_attention(mod_dense, q_multi, k_deq, v_deq)
+    assert torch.isfinite(out_multi).all()
+    assert out_multi.shape == (b, 4, h, dh)
+    assert torch.allclose(out_multi.float(), ref_multi.float(), atol=5e-2, rtol=1e-2)
+    assert _cosine(out_multi, ref_multi) > 0.9999
+
+
+def test_lsa_manager_clear_cache_and_uninstall_clears_active_pkv_ref() -> None:
+    """Regression test for #865 Finding 2: idx._active_pkv is authoritative and _active_pkv_ref is cleared."""
+    idx = _make_lsa_indexer(h=8, g=2, dh=32, block_size=64, window=128, sinks=16)
+    mod_indexed = nn.Module()
+    mod_indexed.lsa_indexer = idx
+    mod_indexed.layer_idx = 0
+    object.__setattr__(idx, "_owners", [mod_indexed])
+
+    mod_unindexed = nn.Module()
+    mod_unindexed.layer_idx = 1
+
+    k_buf = torch.zeros((1, 2, 64, 32), dtype=torch.float32)
+    static_cache = _MockStaticHybridCache({0: k_buf, 1: k_buf}, {0: k_buf, 1: k_buf}, torch.tensor([8]))
+
+    h_idx = mod_indexed.register_forward_pre_hook(_make_attn_pkv_pre_hook(idx), with_kwargs=True)
+    h_unidx = mod_unindexed.register_forward_pre_hook(_make_attn_pkv_pre_hook(None), with_kwargs=True)
+
+    # Trigger pre-hooks directly
+    _make_attn_pkv_pre_hook(idx)(mod_indexed, (), {"past_key_values": static_cache})
+    _make_attn_pkv_pre_hook(None)(mod_unindexed, (), {"past_key_values": static_cache})
+    assert _resolve_active_static_pkv(mod_indexed, idx, {}) is static_cache
+    assert _resolve_active_static_pkv(mod_unindexed, None, {}) is static_cache
+
+    # Even if mod_indexed._active_pkv_ref were stale, clearing idx._active_pkv alone invalidates resolution
+    idx._active_pkv = (None, None, False)
+    assert _resolve_active_static_pkv(mod_indexed, idx, {}) is None
+
+    # Restore and test LSAManager.clear_cache() + uninstall() on BOTH indexed & non-indexed hooked modules
+    _make_attn_pkv_pre_hook(idx)(mod_indexed, (), {"past_key_values": static_cache})
+    _make_attn_pkv_pre_hook(None)(mod_unindexed, (), {"past_key_values": static_cache})
+    mgr = LSAManager(
+        nn.Module(),
+        idx.cfg,
+        {0: idx},
+        prev_impl="sdpa",
+        set_impl=lambda _n: None,
+        hooks=[h_idx, h_unidx],
+        hooked_modules=[mod_indexed, mod_unindexed],
+    )
+    mgr.clear_cache()
+    assert _resolve_active_static_pkv(mod_indexed, idx, {}) is None
+    assert _resolve_active_static_pkv(mod_unindexed, None, {}) is None
+    assert getattr(mod_indexed, "_active_pkv_ref", None) is None
+    assert getattr(mod_unindexed, "_active_pkv_ref", None) is None
+
+    # Re-populate then uninstall -> removes _active_pkv_ref from BOTH modules cleanly
+    _make_attn_pkv_pre_hook(idx)(mod_indexed, (), {"past_key_values": static_cache})
+    _make_attn_pkv_pre_hook(None)(mod_unindexed, (), {"past_key_values": static_cache})
+    mgr.uninstall()
+    assert not hasattr(mod_indexed, "lsa_indexer")
+    assert not hasattr(mod_indexed, "_active_pkv_ref")
+    assert not hasattr(mod_unindexed, "_active_pkv_ref")
 
 
 # ============================================================================ 5. CUDA + Triton + CUDAGraph Tests

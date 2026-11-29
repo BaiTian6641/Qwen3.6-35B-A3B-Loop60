@@ -6272,17 +6272,83 @@ def _resolve_active_static_pkv(
             return root_pkv
         return None
     if idx is not None:
+        # When an LSAIndexer is attached, idx._active_pkv is authoritative so LSAManager.clear_cache()
+        # immediately invalidates any previously recorded static cache without stale module fallback.
         pkv_ref, _pkv_id, pkv_ok = idx._active_pkv
         if pkv_ok and pkv_ref is not None:
             root_pkv = pkv_ref()
             if root_pkv is not None and bool(getattr(root_pkv, "is_static_hybrid_cache", False)):
                 return root_pkv
+        return None
     mod_ref = getattr(module, "_active_pkv_ref", None)
     if callable(mod_ref):
         root_pkv = mod_ref()
         if root_pkv is not None and bool(getattr(root_pkv, "is_static_hybrid_cache", False)):
             return root_pkv
     return None
+
+
+def _prepare_static_kv_fallthrough(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    target_dtype: torch.dtype,
+    bufs: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor],
+    attention_mask: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Safely dequantize FP8 scales and mask/slice poisoned tail when static-KV falls through to eager."""
+    k_buf, v_buf, k_scale, v_scale, valid_len_t = bufs
+    tk_k = int(key.shape[2])
+    tk_v = int(value.shape[2])
+    max_len_buf = int(k_buf.shape[2])
+    b_k = int(key.shape[0])
+
+    if attention_mask is None and tk_k == max_len_buf and tk_v == int(v_buf.shape[2]):
+        capturing = (
+            key.is_cuda
+            and hasattr(torch.cuda, "is_current_stream_capturing")
+            and bool(torch.cuda.is_current_stream_capturing())
+        )
+        if capturing:
+            raise RuntimeError(
+                "StaticQuantizedHybridCache fell through to eager lsa_attention() with unsliced "
+                "static KV buffers during CUDA Graph capture; attach StaticLSABucketBuffer for "
+                "sparse decode or run outside CUDA Graph capture."
+            )
+        vlen_py = max(0, min(int(valid_len_t.reshape(()).item()), tk_k))
+        key = key[:, :, :vlen_py, :]
+        value = value[:, :, :vlen_py, :]
+        if key.dtype in _LSA_FP8_DTYPES and k_scale is not None and int(k_scale.shape[2]) >= vlen_py:
+            ks = k_scale[:b_k, :, :vlen_py, :].to(device=key.device, dtype=torch.float32)
+            key = (key.float() * ks).to(target_dtype)
+        if value.dtype in _LSA_FP8_DTYPES and v_scale is not None and int(v_scale.shape[2]) >= vlen_py:
+            vs = v_scale[:b_k, :, :vlen_py, :].to(device=value.device, dtype=torch.float32)
+            value = (value.float() * vs).to(target_dtype)
+        return key, value
+
+    if tk_k == max_len_buf and tk_v == int(v_buf.shape[2]):
+        vlen_s = valid_len_t.reshape(()).to(device=key.device, dtype=torch.long).clamp(min=0, max=tk_k)
+        valid_pos = (torch.arange(tk_k, device=key.device, dtype=torch.long) < vlen_s).view(1, 1, tk_k, 1)
+        if key.dtype in _LSA_FP8_DTYPES and k_scale is not None and int(k_scale.shape[2]) == tk_k:
+            kf = torch.where(valid_pos, key.float(), 0.0)
+            ks = torch.where(valid_pos, k_scale[:b_k].to(device=key.device, dtype=torch.float32), 0.0)
+            key = (kf * ks).to(target_dtype)
+        else:
+            key = torch.where(valid_pos, key, 0.0)
+        if value.dtype in _LSA_FP8_DTYPES and v_scale is not None and int(v_scale.shape[2]) == tk_v:
+            vf = torch.where(valid_pos, value.float(), 0.0)
+            vs = torch.where(valid_pos, v_scale[:b_k].to(device=value.device, dtype=torch.float32), 0.0)
+            value = (vf * vs).to(target_dtype)
+        else:
+            value = torch.where(valid_pos, value, 0.0)
+        return key, value
+
+    if key.dtype in _LSA_FP8_DTYPES and k_scale is not None and int(k_scale.shape[2]) >= tk_k:
+        ks = k_scale[:b_k, :, :tk_k, :].to(device=key.device, dtype=torch.float32)
+        key = (key.float() * ks).to(target_dtype)
+    if value.dtype in _LSA_FP8_DTYPES and v_scale is not None and int(v_scale.shape[2]) >= tk_v:
+        vs = v_scale[:b_k, :, :tk_v, :].to(device=value.device, dtype=torch.float32)
+        value = (value.float() * vs).to(target_dtype)
+    return key, value
 
 
 def lsa_attention(
@@ -6297,17 +6363,23 @@ def lsa_attention(
 ) -> tuple[torch.Tensor, None]:
     """HF attention-interface function. `q [B,H,Tq,D]`, `k/v [B,G,Tk,D]` -> `([B,Tq,H,D], None)`."""
     idx: LSAIndexer | None = getattr(module, "lsa_indexer", None)
-    # Wave 3.3 fast path: CUDA-Graph-safe static-KV (native or FP8) T=1 decode BEFORE _ensure_attn_kv_dtype!
-    if query.shape[2] == 1 and not torch.is_grad_enabled() and dropout == 0.0:
-        pkv_static = _resolve_active_static_pkv(module, idx, kwargs)
-        if pkv_static is not None and (
-            attention_mask is None or bool(getattr(pkv_static, "unpadded_decode", False))
-        ):
-            get_bufs = getattr(pkv_static, "get_static_kv_buffers", None)
-            if callable(get_bufs):
-                layer_idx = int(getattr(module, "layer_idx", idx.layer_id if idx is not None else 0))
-                bufs = get_bufs(layer_idx)
-                if bufs is not None and len(bufs) == 5 and bufs[0] is not None and bufs[1] is not None:
+    # Wave 3.3 static-KV resolution BEFORE _ensure_attn_kv_dtype: serves the zero-sync T=1 decode fast path
+    # AND safely dequantizes FP8 scales / masks poisoned tail on any guardrail fallthrough!
+    pkv_static = _resolve_active_static_pkv(module, idx, kwargs)
+    static_bufs: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor] | None = None
+    if pkv_static is not None:
+        get_bufs = getattr(pkv_static, "get_static_kv_buffers", None)
+        if callable(get_bufs):
+            layer_idx = int(getattr(module, "layer_idx", idx.layer_id if idx is not None else 0))
+            bufs = get_bufs(layer_idx)
+            if bufs is not None and len(bufs) == 5 and bufs[0] is not None and bufs[1] is not None:
+                static_bufs = bufs
+                if (
+                    query.shape[2] == 1
+                    and not torch.is_grad_enabled()
+                    and dropout == 0.0
+                    and (attention_mask is None or bool(getattr(pkv_static, "unpadded_decode", False)))
+                ):
                     k_buf, v_buf, k_scale, v_scale, valid_len_t = bufs
                     sc = query.shape[-1] ** -0.5 if scaling is None else float(scaling)
                     if idx is not None and idx.cfg.mode == "sparse":
@@ -6358,6 +6430,8 @@ def lsa_attention(
     dense = _DENSE_FN[0]
     if dense is None:
         raise RuntimeError("lsa_attention called before install_lsa() registered a dense fallback")
+    if static_bufs is not None:
+        key, value = _prepare_static_kv_fallthrough(key, value, query.dtype, static_bufs, attention_mask)
     key = _ensure_attn_kv_dtype(module, key, query.dtype, is_key=True)
     value = _ensure_attn_kv_dtype(module, value, query.dtype, is_key=False)
     if idx is None or idx.cfg.mode in ("off", "dense"):
@@ -6694,10 +6768,12 @@ class LSAManager:
         prev_impl: str,
         set_impl: Callable[[str], None],
         hooks: list[Any] | None = None,
+        hooked_modules: list[nn.Module] | None = None,
     ):
         self.model, self.cfg, self.indexers = model, cfg, indexers
         self._prev_impl, self._set_impl = prev_impl, set_impl
         self._hooks: list[Any] = list(hooks or [])
+        self._hooked_modules: list[nn.Module] = list(hooked_modules or [])
         self._step: int = 0
         self.last_recall: float = 0.0
         self.recall_ready: bool = bool(cfg.recall_threshold <= 0.0)
@@ -6807,6 +6883,12 @@ class LSAManager:
             ix._cache.clear()
             ix._active_pkv = (None, None, False)
             ix.last_selected_buckets.clear()
+            for attn in getattr(ix, "_owners", []):
+                if hasattr(attn, "_active_pkv_ref"):
+                    attn._active_pkv_ref = None
+        for attn in self._hooked_modules:
+            if hasattr(attn, "_active_pkv_ref"):
+                attn._active_pkv_ref = None
 
     def stats(self) -> dict[str, float]:
         out: dict[str, float] = {
@@ -6838,6 +6920,10 @@ class LSAManager:
                     del attn.lsa_indexer
                 if hasattr(attn, "_active_pkv_ref"):
                     del attn._active_pkv_ref
+        for attn in self._hooked_modules:
+            if hasattr(attn, "_active_pkv_ref"):
+                del attn._active_pkv_ref
+        self._hooked_modules.clear()
         self._set_impl(self._prev_impl)
         log.info("D-LSA removed; attention implementation restored to %s", self._prev_impl)
 
@@ -6969,6 +7055,7 @@ def install_lsa(model: nn.Module, cfg: LSAConfig | dict[str, Any]) -> LSAManager
     head_dim = getattr(tc, "head_dim", None) or tc.hidden_size // tc.num_attention_heads
     indexers: dict[int, LSAIndexer] = {}
     hooks: list[Any] = []
+    hooked_modules: list[nn.Module] = []
     ref = parts.text_model.embed_tokens.weight
     for i in layers:
         attn = attention_module(parts.layers[i], FULL)
@@ -6978,11 +7065,13 @@ def install_lsa(model: nn.Module, cfg: LSAConfig | dict[str, Any]) -> LSAManager
         object.__setattr__(ix, "_owners", [attn])
         object.__setattr__(ix, "_tm_ref", weakref.ref(parts.text_model))
         hooks.append(attn.register_forward_pre_hook(_make_attn_pkv_pre_hook(ix), with_kwargs=True))
+        hooked_modules.append(attn)
         indexers[i] = ix
     for i in full:
         if i not in indexers:
             attn = attention_module(parts.layers[i], FULL)
             hooks.append(attn.register_forward_pre_hook(_make_attn_pkv_pre_hook(None), with_kwargs=True))
+            hooked_modules.append(attn)
     set_impl(LSA_IMPL_NAME)
     log.info(
         "D-LSA installed on layers %s (mode=%s, index_dim=%d on %s dims, block=%d, pool=%d, buckets~%d keys, "
@@ -7001,4 +7090,4 @@ def install_lsa(model: nn.Module, cfg: LSAConfig | dict[str, Any]) -> LSAManager
         cfg.per_head_select,
         cfg.compact_active_slots,
     )
-    return LSAManager(model, cfg, indexers, prev, set_impl, hooks=hooks)
+    return LSAManager(model, cfg, indexers, prev, set_impl, hooks=hooks, hooked_modules=hooked_modules)

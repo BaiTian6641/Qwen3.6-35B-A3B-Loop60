@@ -135,6 +135,7 @@ _GROUPED_MM_ZERO_LEN_CACHE: dict[tuple[Any, ...], bool] = {}
 _GROUPED_MM_RUNTIME_WARNED: set[tuple[str, str]] = set()
 _W2_TRITON_MOE_DECODE_MAX_TOKENS: int = 256
 _W2_TRITON_W8A8_MIN_TOKENS: int = 512
+_W2_NVFP4_AUTO_MAX_NTOK: int = 16384
 _W2_TRITON_MOE_RUNTIME_WARNED: set[tuple[str, str]] = set()
 _W2_CUDA_CC_CACHE: dict[tuple[Any, int], tuple[int, int]] = {}
 _HAS_TL_INTERLEAVE: bool = bool(_HAS_TRITON and tl is not None and hasattr(tl, "interleave"))
@@ -3326,6 +3327,35 @@ def _w2_triton_moe_enabled(device: torch.device) -> bool:
     return bool(_HAS_TRITON and device.type == "cuda")
 
 
+def _w2_nvfp4_auto_max_ntok() -> int:
+    """Return max routed token-slots (`N_tok`) for NVFP4 `auto` Triton W4A16 dispatch.
+
+    Empirically calibrated on Blackwell `sm_120`: NVFP4 `W4A16` is `5.8x-8.5x` faster than Wave 1
+    `_grouped_mm` across decode/RL batches (`N_tok <= 16384`), while giant dense training batches
+    (`N_tok > 16384`) run faster via cuBLAS `_grouped_mm`. Override via integer env var
+    `QLOOP_W2_NVFP4_MAX_NTOK`, or force `W4A16` at all sizes with `QLOOP_W2_TRITON_MOE=1`.
+    """
+    raw = os.environ.get("QLOOP_W2_NVFP4_MAX_NTOK")
+    if raw is None:
+        return _W2_NVFP4_AUTO_MAX_NTOK
+    val = str(raw).strip()
+    if not val:
+        return _W2_NVFP4_AUTO_MAX_NTOK
+    try:
+        return max(0, int(val))
+    except ValueError:
+        return _W2_NVFP4_AUTO_MAX_NTOK
+
+
+def _w2_nvfp4_exceeds_auto_crossover(spec: _W2TritonMoESpec, n_total: int) -> bool:
+    """Return `True` when `auto` mode should hand large NVFP4 batches to Wave 1 `_grouped_mm`."""
+    return (
+        spec.kind == "moe_nvfp4"
+        and _parse_w2_env_toggle("QLOOP_W2_TRITON_MOE", "auto") == "auto"
+        and n_total > _w2_nvfp4_auto_max_ntok()
+    )
+
+
 def _w2_triton_w8a8_eligible(
     device: torch.device,
     x_dtype: torch.dtype,
@@ -4169,6 +4199,8 @@ def _resolve_w2_triton_moe_dispatch(
     )
     if spec is None or spec.n_exp != n_exp:
         return None
+    if _w2_nvfp4_exceeds_auto_crossover(spec, n_total):
+        return None
     return spec
 
 
@@ -4192,6 +4224,8 @@ def _maybe_w2_triton_moe_backward_dx(
         require_cuda_triton=True,
     )
     if spec is None or int(offs.shape[0]) != spec.n_exp:
+        return None
+    if _w2_nvfp4_exceeds_auto_crossover(spec, int(grad_y_all.shape[0])):
         return None
     grad_mid = _w2_triton_proj_bwd_dx(grad_y_all, spec.dn, offs)
     if grad_mid is None:

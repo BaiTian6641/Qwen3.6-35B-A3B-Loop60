@@ -36,14 +36,18 @@ from torch.utils.checkpoint import checkpoint
 
 import qloop.model.quant_autograd as qa
 from qloop.model.quant_autograd import (
+    _W2_NVFP4_AUTO_MAX_NTOK,
     _fp8_grouped_gemm_bwd_dx,
     _fp8_grouped_gemm_fwd,
+    _maybe_w2_triton_moe_backward_dx,
     _nvfp4_grouped_gemm_bwd_dx,
     _nvfp4_grouped_gemm_fwd,
     _quantize_act_fp8_block128,
     _resolve_w2_fp8_proj,
     _resolve_w2_nvfp4_proj,
+    _resolve_w2_triton_moe_dispatch,
     _resolve_w2_triton_moe_spec,
+    _w2_nvfp4_auto_max_ntok,
     _w2_triton_moe_enabled,
     _w2_triton_moe_launch_cfg,
     _w2_triton_w8a8_eligible,
@@ -442,6 +446,168 @@ def test_w2_launch_configs_and_sm120_smem_budget() -> None:
     assert (bm_b, bn_b, bk_b, nw_b, ns_b) == (64, 128, 64, 4, 2)
     assert gz_b >= 2
     assert (bm_b * bn_b * 1 + bn_b * bk_b * 1) * ns_b == 32_768 <= max_sm120_smem
+
+
+def test_w2_nvfp4_auto_crossover_threshold_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch.manual_seed(111)
+    n_exp, h_dim, i_dim = 4, 32, 16
+    gu = torch.randn(n_exp, 2 * i_dim, h_dim) / math.sqrt(h_dim)
+    dn = torch.randn(n_exp, h_dim, i_dim) / math.sqrt(i_dim)
+
+    nvfp4_mod = _MockNVFP4Experts(gu, dn, group_size=16, gs_kind="scalar", scale_mode="divisor")
+    fp8_mod = _MockFP8Experts(gu, dn, block_size=(16, 16), scale_kind="block")
+
+    monkeypatch.setattr(qa, "_w2_triton_moe_enabled", lambda _dev: True)
+    bwd_calls: list[tuple[str, tuple[int, ...]]] = []
+
+    def _spy_bwd_dx(
+        dy: torch.Tensor,
+        proj: qa._W2NVFP4ProjSpec | qa._W2FP8ProjSpec,
+        _offs: torch.Tensor,
+    ) -> torch.Tensor:
+        kind = "nvfp4" if isinstance(proj, qa._W2NVFP4ProjSpec) else "fp8"
+        bwd_calls.append((kind, tuple(dy.shape)))
+        return torch.zeros((int(dy.shape[0]), proj.k_dim), device=dy.device, dtype=dy.dtype)
+
+    monkeypatch.setattr(qa, "_w2_triton_proj_bwd_dx", _spy_bwd_dx)
+
+    x_stub = torch.zeros((1, h_dim), dtype=torch.bfloat16)
+    gu_stub = torch.zeros((1, 2 * i_dim), dtype=torch.bfloat16)
+    gy_stub = torch.zeros((1, h_dim), dtype=torch.bfloat16)
+
+    def _fwd_spec(mod: nn.Module, n_total: int) -> qa._W2TritonMoESpec | None:
+        top_idx = torch.zeros((n_total, 1), dtype=torch.long)
+        return _resolve_w2_triton_moe_dispatch(x_stub, top_idx, mod, n_exp, 256, True)
+
+    def _bwd_out(mod: nn.Module, n_total: int) -> torch.Tensor | None:
+        bwd_calls.clear()
+        offs = torch.tensor([n_total] * n_exp, dtype=torch.int32)
+        return _maybe_w2_triton_moe_backward_dx(
+            mod,
+            gu_stub.expand(n_total, 2 * i_dim),
+            gy_stub.expand(n_total, h_dim),
+            offs,
+        )
+
+    # 1) Default `auto` threshold is 16384: NVFP4 allowed for n_total <= 16384, returns None for n_total > 16384
+    monkeypatch.delenv("QLOOP_W2_TRITON_MOE", raising=False)
+    monkeypatch.delenv("QLOOP_W2_NVFP4_MAX_NTOK", raising=False)
+    assert _W2_NVFP4_AUTO_MAX_NTOK == 16384
+    assert _w2_nvfp4_auto_max_ntok() == 16384
+
+    for mode_val in (None, "auto"):
+        if mode_val is None:
+            monkeypatch.delenv("QLOOP_W2_TRITON_MOE", raising=False)
+        else:
+            monkeypatch.setenv("QLOOP_W2_TRITON_MOE", mode_val)
+
+        spec_ok = _fwd_spec(nvfp4_mod, 16384)
+        assert spec_ok is not None and spec_ok.kind == "moe_nvfp4"
+        dx_ok = _bwd_out(nvfp4_mod, 16384)
+        assert dx_ok is not None and dx_ok.shape == (16384, h_dim)
+        assert [c[0] for c in bwd_calls] == ["nvfp4", "nvfp4"]
+
+        for giant_ntok in (16385, 131072):
+            assert _fwd_spec(nvfp4_mod, giant_ntok) is None
+            assert _bwd_out(nvfp4_mod, giant_ntok) is None
+            assert bwd_calls == []
+
+    # 2) `QLOOP_W2_TRITON_MOE=1` overrides crossover and allows NVFP4 for n_total > 16384
+    monkeypatch.setenv("QLOOP_W2_TRITON_MOE", "1")
+    for giant_ntok in (16385, 131072):
+        spec_forced = _fwd_spec(nvfp4_mod, giant_ntok)
+        assert spec_forced is not None and spec_forced.kind == "moe_nvfp4"
+        dx_forced = _bwd_out(nvfp4_mod, giant_ntok)
+        assert dx_forced is not None and dx_forced.shape == (giant_ntok, h_dim)
+        assert [c[0] for c in bwd_calls] == ["nvfp4", "nvfp4"]
+
+    # 3) `QLOOP_W2_NVFP4_MAX_NTOK` customizes threshold cleanly (with invalid/empty fallback to 16384)
+    monkeypatch.setenv("QLOOP_W2_TRITON_MOE", "auto")
+    monkeypatch.setenv("QLOOP_W2_NVFP4_MAX_NTOK", "64")
+    assert _w2_nvfp4_auto_max_ntok() == 64
+    spec_c_ok = _fwd_spec(nvfp4_mod, 64)
+    assert spec_c_ok is not None and spec_c_ok.kind == "moe_nvfp4"
+    dx_c_ok = _bwd_out(nvfp4_mod, 64)
+    assert dx_c_ok is not None and dx_c_ok.shape == (64, h_dim)
+    assert _fwd_spec(nvfp4_mod, 65) is None
+    assert _bwd_out(nvfp4_mod, 65) is None
+    assert bwd_calls == []
+
+    monkeypatch.setenv("QLOOP_W2_NVFP4_MAX_NTOK", "0")
+    assert _w2_nvfp4_auto_max_ntok() == 0
+    assert _fwd_spec(nvfp4_mod, 1) is None
+    assert _bwd_out(nvfp4_mod, 1) is None
+
+    for bad_val in ("", "not_an_int"):
+        monkeypatch.setenv("QLOOP_W2_NVFP4_MAX_NTOK", bad_val)
+        assert _w2_nvfp4_auto_max_ntok() == 16384
+
+    # 4) `moe_fp8` stays enabled in `auto` even when n_total > 16384 (and ignores NVFP4 threshold)
+    monkeypatch.setenv("QLOOP_W2_TRITON_MOE", "auto")
+    for max_ntok_env in (None, "64"):
+        if max_ntok_env is None:
+            monkeypatch.delenv("QLOOP_W2_NVFP4_MAX_NTOK", raising=False)
+        else:
+            monkeypatch.setenv("QLOOP_W2_NVFP4_MAX_NTOK", max_ntok_env)
+        for giant_ntok in (16385, 131072):
+            spec_fp8 = _fwd_spec(fp8_mod, giant_ntok)
+            assert spec_fp8 is not None and spec_fp8.kind == "moe_fp8"
+            dx_fp8 = _bwd_out(fp8_mod, giant_ntok)
+            assert dx_fp8 is not None and dx_fp8.shape == (giant_ntok, h_dim)
+            assert [c[0] for c in bwd_calls] == ["fp8", "fp8"]
+
+    # 5) End-to-end autograd fwd+bwd consistency (checkpointed & uncheckpointed) across crossover
+    install_quantized_autograd_bridge(nvfp4_mod)
+    install_quantized_autograd_bridge(fp8_mod)
+    w2_calls: list[tuple[str, str, tuple[int, ...]]] = []
+    mock_fwd, mock_bwd = _make_cpu_mock_w2_kernels(w2_calls)
+    monkeypatch.setattr(qa, "_w2_triton_proj_fwd", mock_fwd)
+    monkeypatch.setattr(qa, "_w2_triton_proj_bwd_dx", mock_bwd)
+    monkeypatch.setenv("QLOOP_W2_NVFP4_MAX_NTOK", "8")
+
+    top_idx = torch.tensor([[0, 1, 2, 3], [3, 2, 1, 0], [1, 1, 2, 3], [2, 0, 3, -1]], dtype=torch.long)  # n_total=16
+    x_base = (torch.randn(4, h_dim) * 0.5).to(torch.bfloat16)
+    w_base = torch.rand(4, 4, dtype=torch.float32) * 0.4 + 0.1
+
+    # Reference NVFP4 gradients
+    x_ref = x_base.detach().clone().requires_grad_(True)
+    w_ref = w_base.detach().clone().requires_grad_(True)
+    _reference_moe_autograd(x_ref, top_idx, w_ref, nvfp4_mod).float().sum().backward()
+
+    # NVFP4 + auto with n_total=16 > 8: both fwd & bwd bypass Wave 2 cleanly (0 Wave 2 calls)
+    monkeypatch.setenv("QLOOP_W2_TRITON_MOE", "auto")
+    for use_ck in (False, True):
+        w2_calls.clear()
+        x_a = x_base.detach().clone().requires_grad_(True)
+        w_a = w_base.detach().clone().requires_grad_(True)
+        out_a = (
+            checkpoint(lambda hx, wx: nvfp4_mod(hx, top_idx, wx), x_a, w_a, use_reentrant=False)
+            if use_ck
+            else nvfp4_mod(x_a, top_idx, w_a)
+        )
+        out_a.float().sum().backward()
+        assert w2_calls == []
+        assert x_a.grad is not None and w_a.grad is not None
+        torch.testing.assert_close(x_a.grad.float(), x_ref.grad.float(), atol=3e-2, rtol=3e-2)  # type: ignore[union-attr]
+        torch.testing.assert_close(w_a.grad, w_ref.grad, atol=3e-2, rtol=3e-2)  # type: ignore[union-attr]
+
+    # NVFP4 + QLOOP_W2_TRITON_MOE=1 overrides crossover (uses Wave 2 for both fwd & bwd)
+    monkeypatch.setenv("QLOOP_W2_TRITON_MOE", "1")
+    w2_calls.clear()
+    x_f = x_base.detach().clone().requires_grad_(True)
+    w_f = w_base.detach().clone().requires_grad_(True)
+    checkpoint(lambda hx, wx: nvfp4_mod(hx, top_idx, wx), x_f, w_f, use_reentrant=False).float().sum().backward()
+    assert len(w2_calls) == 6
+    assert all(c[1] == "nvfp4" for c in w2_calls)
+
+    # FP8 + auto ignores NVFP4 crossover (stays on Wave 2 for both fwd & bwd)
+    monkeypatch.setenv("QLOOP_W2_TRITON_MOE", "auto")
+    w2_calls.clear()
+    x_fp8 = x_base.detach().clone().requires_grad_(True)
+    w_fp8 = w_base.detach().clone().requires_grad_(True)
+    checkpoint(lambda hx, wx: fp8_mod(hx, top_idx, wx), x_fp8, w_fp8, use_reentrant=False).float().sum().backward()
+    assert len(w2_calls) == 6
+    assert all(c[1] == "fp8" for c in w2_calls)
 
 
 # ==============================================================================

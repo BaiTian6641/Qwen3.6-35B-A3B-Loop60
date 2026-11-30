@@ -23,6 +23,7 @@ from __future__ import annotations
 import ast
 import json
 import logging
+import math
 import os
 import re
 from collections.abc import Sequence
@@ -34,7 +35,14 @@ from torch import nn
 
 from ..debug import require
 from ..eval.code_exec import extract_code
-from ..eval.scoring import clean_answer, last_boxed, normalize_math, parse_int_answer, parse_number
+from ..eval.scoring import (
+    clean_answer,
+    last_boxed,
+    normalize_math,
+    parse_int_answer,
+    parse_number,
+    strip_thinking,
+)
 from ..model.experts import param_group_of
 
 log = logging.getLogger("qloop")
@@ -49,8 +57,9 @@ REGRET_UNSOLVED_CHRONIC = "UNSOLVED_CHRONIC"
 REGRET_UNSOLVED_NOVEL = "UNSOLVED_NOVEL"
 REGRET_PINNED_PASS = "PINNED_PASS"
 
-# Curated anti-slop patterns inspected strictly on final-answer prose (never inside <think>).
+# Curated bilingual EN+ZH anti-slop ("反死人感") patterns inspected strictly on final-answer prose (never <think>).
 DEFAULT_SLOP_PATTERNS: tuple[str, ...] = (
+    # --- Legacy 21 EN patterns (kept verbatim for strict backward compatibility) ---
     r"\bcertainly!\s*(?:let'?s\s+delve|here(?:'s|\s+is)|i(?:'d|\s+would)\s+be\s+happy|let\s+me)\b",
     r"\b(?:absolutely|of\s+course|sure\s+thing)!\s*(?:let'?s\s+delve|here(?:'s|\s+is)|i(?:'d|\s+would)\s+be\s+happy)\b",
     r"\bgreat\s+question!\b",
@@ -72,12 +81,86 @@ DEFAULT_SLOP_PATTERNS: tuple[str, ...] = (
     r"\bin\s+conclusion,\s+to\s+summarize\b",
     r"\bfeel\s+free\s+to\s+(?:ask|reach\s+out)\s+if\s+you\s+have\s+any\s+(?:more|further|other)\s+questions\b",
     r"\bi\s+hope\s+this\s+helps!\s*(?:let\s+me\s+know|feel\s+free)\b",
+    # --- Modern EN GPT/SFT "dead-voice" tells ---
+    r"\bthat(?:'s|\s+is)\s+a\s+(?:really\s+|truly\s+|very\s+)?(?:great|excellent|wonderful|fantastic|insightful|thoughtful|fascinating|brilliant)\s+question\b",
+    r"\bwhat\s+a\s+(?:great|excellent|wonderful|insightful|thoughtful|fascinating)\s+question\b",
+    r"\bit(?:'s|\s+is)\s+not\s+(?:just|merely|only)\s+[^.!?\n]{1,48}[,;—–-]\s*it(?:'s|\s+is)\b",
+    r"\bhere(?:'s|\s+is)\s+a\s+(?:comprehensive|detailed|complete|thorough)\s+(?:breakdown|overview|guide|analysis)\b",
+    r"\blet'?s\s+break\s+(?:this|it)\s+down\s+step[- ]by[- ]step\b",
+    r"(?m)^[ \t]*#{1,4}[ \t]*[✅🎯💡🚀📌✨🔥🌟⚡🔑📋🎉]",
+    r"\bhope\s+that\s+helps[!.]?\s*(?:let\s+me\s+know|feel\s+free|please\s+let\s+me\s+know|if\s+you)\b",
+    r"(?<!i\s)\bhope\s+this\s+helps[!.]?\s*(?:let\s+me\s+know|feel\s+free|if\s+you)\b",
+    r"\b(?:please\s+)?(?:do\s+not|don'?t)\s+hesitate\s+to\s+(?:ask|reach\s+out|let\s+me\s+know)\b",
+    r"\blet\s+me\s+know\s+if\s+you(?:'d|\s+would)\s+like\s+me\s+to\s+(?:dive\s+deeper|elaborate|explore\s+further|expand\s+on)\b",
+    # --- Modern ZH 客服腔 / 公文腔 / 翻译腔 ("反死人感") tells ---
+    r"这是一个(?:非常|很|相当)?(?:好|棒|深刻|有意思|值得探讨|精彩)的问题",
+    r"很高兴为您(?:解答|效劳|提供帮助|服务)",
+    r"(?:非常)?乐意为您",
+    r"值得注意的是",
+    r"需要指出的是",
+    r"(?:总而言之|综上所述)[，,]",
+    r"不仅(?:仅)?是[^。！？\n]{1,20}[，,、]更是",
+    r"希望(?:这些|以上|这)(?:信息|内容|回答|建议)?(?:能)?(?:帮到您|对您有所帮助|对你有帮助)",
+    r"如果您还有任何(?:其他)?问题[，,]?\s*请随时(?:告诉我|提问|联系)",
+    r"让我们一步步来(?:深入探讨|分析|拆解|看看)",
+    r"全方位赋能|打造[^，。！？\n]{0,6}闭环|全面深度赋能|构建全方位[^，。！？\n]{0,8}体系",
+    r"作为(?:一个|一名)(?:人工智能|ai(?:语言)?模型)",
 )
 
 _TOKEN_SPAN_RE = re.compile(r"\S+")
 _SINGLE_CHAR_LOOP_RE = re.compile(r"([^\s\-=_*#])\1{31,}")
 _ANY_CHAR_LOOP_RE = re.compile(r"(\S)\1{63,}")
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+_ANY_FENCE_BLOCK_RE = re.compile(r"```[\s\S]*?```")
+_DIVIDER_CHARS = frozenset("-=_*#|+:")
+
+_EMOJI_HEADING_RE = re.compile(
+    r"(?m)^[ \t]*(?:"
+    r"#{1,6}[ \t]*[✅🎯💡🚀📌✨🔥🌟⚡🔑📋🎉🔹🔸👉]"
+    r"|(?:[-*•][ \t]+)?(?:"
+    r"(?:\*\*|__)[ \t]*[✅🎯💡🚀📌✨🔥🌟⚡🔑📋🎉][ \t]*[^*\n]{2,60}(?:\*\*|__)"
+    r"|[✅🎯💡🚀📌✨🔥🌟⚡🔑📋🎉][ \t]*(?:\*\*|__)[^*\n]{2,60}(?:\*\*|__)"
+    r")"
+    r"|[✅🎯💡🚀📌✨🔥🌟⚡🔑📋🎉][ \t]*[^\n]{2,40}[：:][ \t]*$"
+    r")"
+)
+_LIST_LINE_RE = re.compile(
+    r"^\s*(?:[-*+•]\s+\S|\d+[.)、]\s*\S|[一二三四五六七八九十]+[、.]\s*\S"
+    r"|\([0-9]+\)\s*\S|（[0-9一二三四五六七八九十]+）\s*\S)"
+)
+_SYCOPHANTIC_OPENER_RE = re.compile(
+    r"(?is)^(?:\s*(?:"
+    r"(?:certainly|absolutely|of\s+course|sure\s+thing)\s*[!,.]"
+    r"|great\s+question\s*[!.]?"
+    r"|(?:that(?:'s|\s+is)\s+a\s+(?:really\s+|truly\s+|very\s+)?|what\s+a\s+)"
+    r"(?:great|excellent|wonderful|fantastic|insightful|thoughtful|fascinating|brilliant)\s+question"
+    r"|i(?:'d|\s+would)\s+be\s+(?:happy|delighted|glad|thrilled)\s+to\b"
+    r"|(?:你好|您好)[！!，,\s]*(?:很高兴|非常高兴|非常乐意|乐意)为您"
+    r"|这是一个(?:非常|很|相当)?(?:好|棒|深刻|有意思|值得探讨|精彩)的问题"
+    r"|很高兴为您(?:解答|效劳|提供帮助|服务)"
+    r"|(?:非常)?乐意为您"
+    r"|感谢您的(?:提问|问题|咨询)"
+    r"|当然[！!，,\s]*(?:很高兴|我来为您|让我为您)"
+    r"))"
+)
+_SERVILE_CLOSER_RE = re.compile(
+    r"(?is)(?:"
+    r"\b(?:i\s+)?hope\s+(?:this|that)\s+helps[!.]?"
+    r"|\bfeel\s+free\s+to\s+(?:ask|reach\s+out|let\s+me\s+know)\b"
+    r"|\b(?:please\s+)?(?:do\s+not|don'?t)\s+hesitate\s+to\s+(?:ask|reach\s+out|contact|let\s+me\s+know)\b"
+    r"|\blet\s+me\s+know\s+if\s+you\s+(?:have\s+any\s+(?:more|further|other)?\s*questions|need\s+anything\s+else"
+    r"|(?:'d|\s+would)\s+like\s+me\s+to\b)"
+    r"|希望(?:这些|以上|这)(?:信息|内容|回答|建议)?(?:能)?(?:帮到您|对您有所帮助|对你有帮助)"
+    r"|如果您还有任何(?:其他)?问题[，,]?\s*请随时(?:告诉我|提问|联系)"
+    r"|(?:还有任何问题|如有任何疑问)[，,]?\s*(?:欢迎|请)随时(?:提问|告诉我|联系|沟通)"
+    r"|祝您(?:生活愉快|工作顺利|一切顺利|使用愉快)"
+    r")"
+)
+_ABBREV_DOT_RE = re.compile(r"\b(e\.g|i\.e|dr|mr|mrs|ms|prof|vs|etc|fig|no)\.", re.IGNORECASE)
+_DECIMAL_DOT_RE = re.compile(r"(?<=\d)\.(?=\d)")
+_SENT_SPLIT_RE = re.compile(r"[。！？!?]+(?:\s*)|\.(?=\s+|$)|\n+")
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
+_LATIN_WORD_RE = re.compile(r"[A-Za-z0-9_]+")
 
 _GROUP_ALIASES: dict[str, str] = {
     "loop_adapter": "loop_adapters",
@@ -106,6 +189,7 @@ class SIRSIConfig:
     min_answer_chars: int = 8
     loop_ngram_sizes: tuple[int, ...] = (8, 12)
     loop_min_repeats: int = 3
+    loop_window_tokens: int = 256
     tail_ngram_size: int = 4
     tail_min_tokens: int = 24
     tail_window_tokens: int = 128
@@ -164,6 +248,7 @@ class SIRSIConfig:
             min_answer_chars=int(d.get("min_answer_chars", 8)),
             loop_ngram_sizes=ngrams,
             loop_min_repeats=int(d.get("loop_min_repeats", 3)),
+            loop_window_tokens=int(d.get("loop_window_tokens", 256)),
             tail_ngram_size=int(d.get("tail_ngram_size", 4)),
             tail_min_tokens=int(d.get("tail_min_tokens", 24)),
             tail_window_tokens=int(d.get("tail_window_tokens", 128)),
@@ -187,6 +272,8 @@ class SIRSIConfig:
         )
         require(0.0 < cfg.slap_eps < 0.5, "rl.sirsi.slap_eps must be in (0, 0.5)", slap_eps=cfg.slap_eps)
         require(cfg.slap_weight >= 0.0, "rl.sirsi.slap_weight must be >= 0", slap_weight=cfg.slap_weight)
+        require(cfg.loop_window_tokens >= 0, "rl.sirsi.loop_window_tokens must be >= 0",
+                loop_window_tokens=cfg.loop_window_tokens)
         require(cfg.anti_slop_weight >= 0.0, "rl.sirsi.anti_slop_weight must be >= 0",
                 anti_slop_weight=cfg.anti_slop_weight)
         require(cfg.regret_drop_eps >= 0.0, "rl.sirsi.regret_drop_eps must be >= 0",
@@ -240,23 +327,70 @@ def _detect_loop_onset(text: str, cfg: SIRSIConfig) -> int | None:
     n_tok = len(words)
     onset: int | None = None
 
-    # 1. Exact n-gram cycle detector (e.g., 8-gram or 12-gram repeating >= 3x).
+    # 1. Windowed n-gram cycle detector (default loop_window_tokens=256; 0 = legacy global mode).
     min_rep = max(2, int(cfg.loop_min_repeats))
+    window = max(0, int(cfg.loop_window_tokens))
     for n in cfg.loop_ngram_sizes:
         if n <= 0 or n_tok < n + min_rep - 1:
             continue
+        eff_win = min(window, 160) if (window > 0 and n <= 8) else window
         seen: dict[tuple[str, ...], list[int]] = {}
         for i in range(n_tok - n + 1):
             gram = tuple(words[i : i + n])
             pos_list = seen.get(gram)
             if pos_list is None:
                 seen[gram] = [i]
-            else:
-                pos_list.append(i)
+                continue
+            if eff_win > 0:
+                pos_list = [p for p in pos_list if i - p <= eff_win]
+                seen[gram] = pos_list
+            pos_list.append(i)
+            if len(pos_list) < min_rep:
+                continue
+
+            cand_idx: int | None = None
+            if window == 0:
                 if len(pos_list) == min_rep:
-                    cand = spans[pos_list[1]][0]
-                    if onset is None or cand < onset:
-                        onset = cand
+                    cand_idx = pos_list[1]
+            elif n <= 8:
+                # Short n-grams (n <= 8): require contiguous/tightly-clustered bursts OR verbatim
+                # periodic repeats with uniform period in (n, max_period] (closing the 9-11-word
+                # 3x loop gap between n=8 and n=12) so distant math casework and 10-way MCQ option
+                # elimination do not false-positive.
+                tail = pos_list[-min_rep:]
+                gaps = [tail[k + 1] - tail[k] for k in range(len(tail) - 1)]
+                max_period = max(11, min((sz for sz in cfg.loop_ngram_sizes if sz > n), default=12) - 1)
+                is_tight = all(g <= n for g in gaps) or (
+                    tail[-1] - tail[0] <= 4 * n and any(g <= n for g in gaps)
+                )
+                is_verbatim_periodic = (
+                    bool(gaps)
+                    and n < gaps[0] <= max_period
+                    and all(g == gaps[0] for g in gaps)
+                    and tail[-1] + gaps[0] <= n_tok
+                    and all(
+                        words[t : t + gaps[0]] == words[tail[0] : tail[0] + gaps[0]]
+                        for t in tail[1:]
+                    )
+                )
+                if is_tight or is_verbatim_periodic:
+                    cand_idx = tail[1]
+            else:
+                # Longer clause n-grams (n > 8): within loop_window_tokens, require tight spacing on
+                # symbol-heavy LaTeX fragments (e.g., spaced MCQ formulas), and local clustering or
+                # >= min_rep + 1 occurrences on lexical prose clauses.
+                tail = pos_list[-min_rep:]
+                lex_tokens = sum(1 for w in gram if sum(1 for c in w if c.isalpha()) >= 2)
+                if lex_tokens < max(3, n // 3):
+                    if all(tail[k + 1] - tail[k] <= 2 * n for k in range(len(tail) - 1)):
+                        cand_idx = tail[1]
+                elif (tail[-1] - tail[0] <= min(window, 160)) or len(pos_list) >= min_rep + 1:
+                    cand_idx = pos_list[1]
+
+            if cand_idx is not None:
+                cand = spans[cand_idx][0]
+                if onset is None or cand < onset:
+                    onset = cand
     if onset is not None:
         return onset
 
@@ -288,6 +422,8 @@ def _detect_loop_onset(text: str, cfg: SIRSIConfig) -> int | None:
         m_char = _SINGLE_CHAR_LOOP_RE.search(tok) or _ANY_CHAR_LOOP_RE.search(tok)
         if m_char is not None:
             return m.start() + m_char.start() + 1
+        if all(ch in _DIVIDER_CHARS for ch in tok):
+            continue
         # Non-overlapping 8-char substring repeating >= 4x inside one unspaced token.
         c_n = 8
         c_pos: dict[str, list[int]] = {}
@@ -301,6 +437,134 @@ def _detect_loop_onset(text: str, cfg: SIRSIConfig) -> int | None:
                 if len(lst) == 4:
                     return m.start() + lst[1]
     return None
+
+
+def _match_slop_patterns(prose: str, cfg: SIRSIConfig) -> list[str]:
+    prose_no_code = _ANY_FENCE_BLOCK_RE.sub("\n", prose or "")
+    if not prose_no_code.strip():
+        return []
+    patterns = cfg.slop_patterns if cfg.slop_patterns is not None else DEFAULT_SLOP_PATTERNS
+    hits: list[str] = []
+    for pat in patterns:
+        m = re.search(pat, prose_no_code, flags=re.IGNORECASE)
+        if m is not None:
+            hits.append(m.group(0).strip())
+    return hits
+
+
+def _split_prose_sentences(prose_no_code: str) -> list[float]:
+    """Return weighted token/character unit lengths for each natural EN/ZH prose sentence."""
+    if not prose_no_code.strip():
+        return []
+    masked = _DECIMAL_DOT_RE.sub("_", prose_no_code)
+    masked = _ABBREV_DOT_RE.sub(lambda m: m.group(1) + "_", masked)
+    lengths: list[float] = []
+    for chunk in _SENT_SPLIT_RE.split(masked):
+        s = chunk.strip()
+        if not s:
+            continue
+        unit_len = float(len(_LATIN_WORD_RE.findall(s))) + 0.6 * float(len(_CJK_CHAR_RE.findall(s)))
+        if unit_len >= 1.0:
+            lengths.append(unit_len)
+    return lengths
+
+
+def human_presence_metrics(
+    text: str,
+    *,
+    cfg: SIRSIConfig | dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Pure-Python bilingual EN+ZH anti-slop ("反死人感") & conversational presence metrics.
+
+    Inspects strictly final-answer prose after `strip_thinking` (returning zeroed metrics on
+    empty text or unclosed `<think>` blocks so internal reasoning traces are never scored).
+    """
+    scfg = SIRSIConfig.from_dict(cfg)
+    raw = text or ""
+    last_open = raw.rfind("<think>")
+    last_close = raw.rfind("</think>")
+    prose = "" if last_open != -1 and last_open > last_close else strip_thinking(raw).strip()
+
+    if not prose:
+        return {
+            "slop_hits": [],
+            "slop_count": 0,
+            "emoji_heading_count": 0,
+            "list_line_ratio": 0.0,
+            "sentence_count": 0,
+            "sentence_len_cv": 0.0,
+            "has_sycophantic_opener": False,
+            "has_servile_closer": False,
+            "human_presence_score": 0.0,
+        }
+
+    slop_hits = _match_slop_patterns(prose, scfg)
+    slop_count = len(slop_hits)
+    prose_no_code = _ANY_FENCE_BLOCK_RE.sub("\n", prose).strip()
+
+    emoji_heading_count = len(_EMOJI_HEADING_RE.findall(prose_no_code)) if prose_no_code else 0
+    lines = [ln for ln in prose_no_code.splitlines() if ln.strip()] if prose_no_code else []
+    list_lines = sum(1 for ln in lines if _LIST_LINE_RE.match(ln))
+    list_line_ratio = (float(list_lines) / float(len(lines))) if lines else 0.0
+
+    sent_lens = _split_prose_sentences(prose_no_code)
+    sentence_count = len(sent_lens)
+    if sentence_count >= 2:
+        mean_len = sum(sent_lens) / float(sentence_count)
+        if mean_len > 0.0:
+            var_len = sum((x - mean_len) ** 2 for x in sent_lens) / float(sentence_count)
+            sentence_len_cv = math.sqrt(var_len) / mean_len
+        else:
+            sentence_len_cv = 0.0
+    else:
+        sentence_len_cv = 0.0
+
+    has_sycophantic_opener = (
+        _SYCOPHANTIC_OPENER_RE.search(prose_no_code[:180]) is not None if prose_no_code else False
+    )
+    has_servile_closer = (
+        _SERVILE_CLOSER_RE.search(prose_no_code[-240:]) is not None if prose_no_code else False
+    )
+
+    score = 0.85
+    score -= min(0.55, 0.14 * float(slop_count))
+    if has_sycophantic_opener:
+        score -= 0.15
+    if has_servile_closer:
+        score -= 0.12
+    score -= min(0.24, 0.08 * float(emoji_heading_count))
+    if list_lines >= 3 and list_line_ratio > 0.60:
+        score -= min(0.20, 0.40 * (list_line_ratio - 0.60))
+
+    if sentence_count >= 3:
+        if 0.22 <= sentence_len_cv <= 1.25:
+            # Only grant full burstiness credit when prose is not inflated by slop/emoji headings.
+            rhythm_scale = max(0.0, 1.0 - 0.5 * float(slop_count + emoji_heading_count))
+            score += rhythm_scale * 0.15 * min(1.0, (sentence_len_cv - 0.15) / 0.35)
+        elif sentence_count >= 4 and sentence_len_cv < 0.15:
+            score -= 0.08
+    elif (
+        sentence_count in (1, 2)
+        and slop_count == 0
+        and not has_sycophantic_opener
+        and not has_servile_closer
+        and emoji_heading_count == 0
+        and list_line_ratio <= 0.50
+    ):
+        score += 0.08
+
+    human_presence_score = max(0.0, min(1.0, float(score)))
+    return {
+        "slop_hits": slop_hits,
+        "slop_count": slop_count,
+        "emoji_heading_count": emoji_heading_count,
+        "list_line_ratio": list_line_ratio,
+        "sentence_count": sentence_count,
+        "sentence_len_cv": sentence_len_cv,
+        "has_sycophantic_opener": has_sycophantic_opener,
+        "has_servile_closer": has_servile_closer,
+        "human_presence_score": human_presence_score,
+    }
 
 
 def detect_pathologies(
@@ -326,20 +590,14 @@ def detect_pathologies(
         tags.append(TAG_PREMATURE_EXIT)
 
     # Anti-slop rubric inspects STRICTLY final-answer prose (never inside <think>).
-    slop_hits: list[str] = []
+    slop_hits = _match_slop_patterns(final_answer, scfg)
     slop_penalty = 0.0
-    if final_answer.strip():
-        patterns = scfg.slop_patterns if scfg.slop_patterns is not None else DEFAULT_SLOP_PATTERNS
-        for pat in patterns:
-            m = re.search(pat, final_answer, flags=re.IGNORECASE)
-            if m is not None:
-                slop_hits.append(m.group(0).strip())
-        if slop_hits:
-            tags.append(TAG_AI_SLOP)
-            cap = scfg.effective_max_slop_penalty
-            if cap > 0.0:
-                per_hit = max(0.0, float(scfg.slop_penalty_per_hit))
-                slop_penalty = min(cap, float(len(slop_hits)) * per_hit)
+    if slop_hits:
+        tags.append(TAG_AI_SLOP)
+        cap = scfg.effective_max_slop_penalty
+        if cap > 0.0:
+            per_hit = max(0.0, float(scfg.slop_penalty_per_hit))
+            slop_penalty = min(cap, float(len(slop_hits)) * per_hit)
 
     return SIRSIPathology(
         tags=tags,

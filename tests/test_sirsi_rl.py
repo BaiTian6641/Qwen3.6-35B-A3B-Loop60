@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import time
 from typing import Any
 
 import pytest
@@ -14,6 +15,7 @@ from qloop.eval.generate import GenOut
 from qloop.model.experts import param_group_of
 from qloop.train.rl import GRPOTrainer, TeacherClient, _Seq, group_advantages
 from qloop.train.sirsi import (
+    DEFAULT_SLOP_PATTERNS,
     TAG_AI_SLOP,
     TAG_LOOP_DEGENERATION,
     TAG_PREMATURE_EXIT,
@@ -23,6 +25,7 @@ from qloop.train.sirsi import (
     build_curriculum_sculpt_messages,
     build_hint_messages,
     detect_pathologies,
+    human_presence_metrics,
     map_char_span_to_token_mask,
     parse_and_decontaminate_sculpted_tasks,
     unlikelihood_span_loss,
@@ -132,6 +135,184 @@ def test_detect_pathologies_unclosed_think_premature_exit_and_antislop_invariant
     # All-pass tie-breaker: vibrant direct response beats boilerplate-heavy response
     adv_tie = group_advantages([r_correct_crisp, r_correct_sloppy])
     assert adv_tie is not None and adv_tie[0] > 0.0 > adv_tie[1]
+
+
+def test_detect_loop_onset_windowed_avoids_math_casework_and_mcq_false_positives():
+    # 1. Distant math casework spread across >500 tokens must NOT trigger with default loop_window_tokens=256,
+    #    whereas legacy loop_window_tokens=0 reproduces the old global false positive.
+    filler_a = " ".join(f"alpha_{i}" for i in range(180))
+    filler_b = " ".join(f"beta_{i}" for i in range(180))
+    filler_c = " ".join(f"gamma_{i}" for i in range(180))
+    repeated_clause = "The remaining boundary value satisfies the exact parity constraint on the interval."
+    distant_casework = (
+        f"Case 1: {repeated_clause} {filler_a}\n"
+        f"Case 2: {repeated_clause} {filler_b}\n"
+        f"Case 3: {repeated_clause} {filler_c}\n"
+        "Combining all three cases yields \\boxed{277}."
+    )
+    res_win = detect_pathologies(distant_casework, reward=1.0)
+    assert TAG_LOOP_DEGENERATION not in res_win.tags
+    assert res_win.loop_onset_char is None
+
+    res_legacy = detect_pathologies(distant_casework, reward=1.0, cfg={"loop_window_tokens": 0})
+    assert TAG_LOOP_DEGENERATION in res_legacy.tags
+
+    # 2. 10-way SuperGPQA-style MCQ option elimination with spaced LaTeX formulas must NOT false-positive.
+    mcq_lines = [
+        "Let us check each of the ten candidate signal expressions carefully:",
+        "A) $\\operatorname{sin} \\pi t \\left[ u ( t ) - u ( t - 1 ) \\right]$ fails at t = 1.5 because pulse ends.",
+        "B) $\\operatorname{sin} \\pi t \\left[ u ( t ) - u ( t - 2 ) \\right]$ matches the full period on [0, 2].",
+        "C) $\\operatorname{sin} \\pi t \\left[ u ( t - 2 ) - u ( t ) \\right]$ has inverted sign on the interval.",
+        "D) $\\operatorname{sin} \\pi t \\left[ u ( t ) + u ( t - 2 ) \\right]$ stays nonzero for all t > 2.",
+        "E) $\\operatorname{sin} \\pi t \\left[ u ( t ) - u ( t + 2 ) \\right]$ activates on negative time [-2, 0].",
+        "F) $\\operatorname{sin} \\pi t \\left[ u ( t + 1 ) - u ( t - 1 ) \\right]$ is shifted left by one unit.",
+        "G) $\\operatorname{cos} \\pi t \\left[ u ( t ) - u ( t - 2 ) \\right]$ starts at 1 instead of 0.",
+        "H) $\\operatorname{sin} 2 \\pi t \\left[ u ( t ) - u ( t - 2 ) \\right]$ doubles the frequency.",
+        "I) $\\operatorname{sin} \\pi t \\left[ u ( t - 1 ) - u ( t - 3 ) \\right]$ is delayed by one second.",
+        "J) $\\operatorname{sin} \\pi t \\left[ u ( t ) - u ( t - 4 ) \\right]$ spans two full periods.",
+        "Therefore the unique valid choice is B.",
+    ]
+    mcq_text = "\n".join(mcq_lines)
+    assert TAG_LOOP_DEGENERATION not in detect_pathologies(mcq_text, reward=1.0).tags
+
+    # 3. Markdown table separator line must NOT trigger char-level loop detection.
+    table_text = (
+        "| Species | Initial (M) | Change (M) | Equilibrium (M) |\n"
+        "|-----------|-------------|------------|-----------------|\n"
+        "| H2 | 1.00 | -x | 1.00 - x |\n"
+        "Solving gives x = 0.25."
+    )
+    assert TAG_LOOP_DEGENERATION not in detect_pathologies(table_text, reward=1.0).tags
+
+    # 4. Genuine degenerate loops ARE 100% caught under default window=256:
+    alg_loop = "The relationship is: a^2 + b^2 + c^2 = " + "5d^2 - 5d^2 + 5d^2 = " * 8
+    res_alg = detect_pathologies(alg_loop, reward=0.0)
+    assert TAG_LOOP_DEGENERATION in res_alg.tags
+    assert res_alg.loop_onset_char is not None
+
+    parity_loop = (
+        "Checking parity recursion: "
+        + "If a_1 is odd and a_2 is even then S_2 equals a_1 minus a_2 and we test a_3 next. " * 4
+    )
+    res_parity = detect_pathologies(parity_loop, reward=0.0)
+    assert TAG_LOOP_DEGENERATION in res_parity.tags
+    assert res_parity.loop_onset_char is not None
+
+    # 4b. Verbatim 3x periodic loops of length 9, 10, and 11 words (both tail and mid-text) MUST be caught,
+    #     while uniform-gap bullet enumerations with differing items MUST NOT false-positive.
+    for period_phrase in (
+        "Let us check the quadratic sign constraint right now. ",              # 9 words
+        "Let us check the quadratic sign constraint very carefully now. ",     # 10 words
+        "Let us recheck the quadratic sign constraint on this interval now. ", # 11 words
+    ):
+        prefix = "Initial setup: "
+        # Short-prefixed tail loop
+        tail_loop = prefix + period_phrase * 3
+        r_tail = detect_pathologies(tail_loop, reward=0.0)
+        assert TAG_LOOP_DEGENERATION in r_tail.tags
+        assert r_tail.loop_onset_char == len(prefix) + len(period_phrase)
+        # Mid-text loop followed by unique recovery prose
+        mid_loop = prefix + period_phrase * 3 + " ".join(f"tail_{k}" for k in range(40))
+        r_mid = detect_pathologies(mid_loop, reward=0.0)
+        assert TAG_LOOP_DEGENERATION in r_mid.tags
+        assert r_mid.loop_onset_char == len(prefix) + len(period_phrase)
+
+    # Uniform gap=10 bullet enumeration with differing case indices must NOT false-positive
+    die_enum = (
+        "- **17**: Not possible, since max die value is 6.\n"
+        "- **18**: Not possible, since max die value is 6.\n"
+        "- **19**: Not possible, since max die value is 6.\n"
+        "- **20**: Requires digit 0, so impossible."
+    )
+    assert TAG_LOOP_DEGENERATION not in detect_pathologies(die_enum, reward=1.0).tags
+
+    # 5. Config validation for loop_window_tokens.
+    assert SIRSIConfig().loop_window_tokens == 256
+    assert SIRSIConfig.from_dict({"loop_window_tokens": 128}).loop_window_tokens == 128
+    with pytest.raises(AssertionError, match="loop_window_tokens"):
+        SIRSIConfig.from_dict({"loop_window_tokens": -1})
+
+
+def test_detect_pathologies_bilingual_en_zh_antislop_and_legacy_parity():
+    # All 21 original EN slop patterns remain preserved at the front of DEFAULT_SLOP_PATTERNS.
+    assert len(DEFAULT_SLOP_PATTERNS) > 21
+    assert DEFAULT_SLOP_PATTERNS[0].startswith(r"\bcertainly!")
+    assert DEFAULT_SLOP_PATTERNS[20].startswith(r"\bi\s+hope\s+this\s+helps!")
+
+    # Modern EN tells
+    en_modern = (
+        "<think>compute directly</think>\n"
+        "That's an insightful question! Here's a comprehensive breakdown.\n"
+        "### 🎯 Core Idea\n"
+        "Let's break this down step by step: it's not just faster, it's cleaner.\n"
+        "Hope that helps! Let me know if you need anything else."
+    )
+    p_en = detect_pathologies(en_modern, reward=1.0, cfg={"max_slop_penalty": 0.05})
+    assert TAG_AI_SLOP in p_en.tags
+    assert len(p_en.slop_hits) >= 5
+    assert 0.0 < p_en.slop_penalty <= 0.05
+
+    # Modern ZH tells (客服腔 / 公文腔 / 翻译腔)
+    zh_modern = (
+        "<think>直接计算结果即可</think>\n"
+        "这是一个非常好的问题！很高兴为您解答。\n"
+        "让我们一步步来深入探讨：值得注意的是，这不仅仅是速度提升，更是全方位赋能与打造生态闭环。\n"
+        "需要指出的是，总而言之，方案可行。希望以上信息能帮到您，如果您还有任何问题，请随时告诉我！"
+    )
+    p_zh = detect_pathologies(zh_modern, reward=1.0, cfg={"max_slop_penalty": 0.05})
+    assert TAG_AI_SLOP in p_zh.tags
+    assert len(p_zh.slop_hits) >= 7
+    assert 0.0 < p_zh.slop_penalty <= 0.05
+
+    # ZH slop strictly inside <think> MUST NOT be penalized when final answer is clean.
+    zh_think_only = (
+        "<think>这是一个非常好的问题，值得注意的是总而言之，需要指出的是全方位赋能。</think>\n"
+        "直接用滑动窗口把 n-gram 匹配限制在 256 个 token 内即可，不会误杀正常分情况讨论。"
+    )
+    p_zh_clean = detect_pathologies(zh_think_only, reward=1.0)
+    assert TAG_AI_SLOP not in p_zh_clean.tags
+    assert p_zh_clean.slop_hits == []
+    assert p_zh_clean.slop_penalty == 0.0
+
+    # Metrics helper consistency check
+    m_clean = human_presence_metrics(zh_think_only)
+    m_slop = human_presence_metrics(zh_modern)
+    assert m_clean["slop_count"] == 0 and m_slop["slop_count"] >= 7
+    assert m_clean["human_presence_score"] > m_slop["human_presence_score"] + 0.5
+
+
+def test_antislop_and_human_presence_linear_on_newline_spam_and_crossline_safe():
+    # Regression (#938): newline-spam rollout must stay O(N) (no quadratic regex backtracking)
+    # and cross-line "###\n✅ ..." must NOT false-positive as an emoji heading.
+    newline_spam = "start" + ("\n" * 20000) + "end"
+    t0 = time.perf_counter()
+    p_spam = detect_pathologies(newline_spam, reward=0.0)
+    m_spam = human_presence_metrics(newline_spam)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.5, f"regex backtracking detected: elapsed={elapsed:.3f}s"
+    assert TAG_AI_SLOP not in p_spam.tags
+    assert m_spam["emoji_heading_count"] == 0
+
+    crossline = "###\n✅ all tests pass cleanly without issues."
+    p_cross = detect_pathologies(crossline, reward=1.0)
+    m_cross = human_presence_metrics(crossline)
+    assert TAG_AI_SLOP not in p_cross.tags
+    assert m_cross["emoji_heading_count"] == 0
+
+    bold_emoji_heading = "**💡 Core Takeaway**\nKeep the window local."
+    assert human_presence_metrics(bold_emoji_heading)["emoji_heading_count"] == 1
+
+    # Code-fence closer/opener isolation: strings inside fenced code blocks never leak into opener/closer flags.
+    trailing_code = (
+        "Use a sliding window of 256 tokens so distant cases stay clean.\n\n"
+        "```python\n"
+        'MSG = "Hope this helps! Feel free to ask if you have any more questions."\n'
+        "```"
+    )
+    m_code = human_presence_metrics(trailing_code)
+    assert m_code["has_servile_closer"] is False
+    assert m_code["slop_count"] == 0
+    assert m_code["human_presence_score"] >= 0.90
 
 
 # ============================================================================ unlikelihood loss & span mask

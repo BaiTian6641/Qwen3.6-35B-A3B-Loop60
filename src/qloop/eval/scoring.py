@@ -17,7 +17,7 @@ import math
 import random
 import re
 import string
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any, Callable
@@ -650,6 +650,577 @@ def score_mrcr(text: str, gold: Any, random_string_to_prepend: str = "") -> floa
     return float(difflib.SequenceMatcher(None, pred_body, gold_body).ratio())
 
 
+# ============================================================================ HFE (Google DeepMind, Nov 2026)
+
+_HFE_BOOL_CANON_TRUE = frozenset({"yes", "true", "是"})
+_HFE_BOOL_CANON_FALSE = frozenset({"no", "false", "否"})
+_HFE_BOOL_TRUE = frozenset({"yes", "y", "true", "t", "correct", "right", "是", "对", "正确"})
+_HFE_BOOL_FALSE = frozenset({"no", "n", "false", "f", "incorrect", "wrong", "否", "错", "错误", "不是", "不对"})
+_HFE_BOOL_TYPES = frozenset({"bool", "boolean", "yes_no", "yesno", "binary"})
+_HFE_NUMERIC_TYPES = frozenset({"int", "integer", "number", "numeric", "math", "float", "decimal"})
+_HFE_MCQ_TYPES = frozenset({"mcq", "multiple_choice", "multiplechoice", "choice"})
+
+
+def _hfe_is_mcq(item: Mapping[str, Any] | None) -> bool:
+    if not item:
+        return False
+    choices = item.get("choices")
+    if isinstance(choices, (list, tuple)) and len(choices) > 0:
+        return True
+    at = str(item.get("answer_type") or item.get("grader") or "").strip().lower()
+    return at in _HFE_MCQ_TYPES or at.startswith("multiple")
+
+
+def normalize_bool(val: Any, *, allow_01: bool = False, strict: bool = False) -> bool | None:
+    """Normalize yes/no, true/false, and Chinese 是/否 boolean answers.
+
+    With `strict=True`, only canonical boolean literals (`bool` or exact `yes`/`no`/`true`/`false`/`是`/`否`,
+    plus `1`/`0` when `allow_01=True`) match — never single letters (`y`/`n`/`t`/`f`), `right`/`wrong`, or
+    multi-word prefixes.
+    """
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return None
+    raw = clean_answer(val).strip().lower().strip("`'\"()[]").rstrip(".!。！").strip()
+    if not raw:
+        return None
+    if allow_01:
+        if raw in ("1", "1.0"):
+            return True
+        if raw in ("0", "0.0"):
+            return False
+    if raw in _HFE_BOOL_CANON_TRUE:
+        return True
+    if raw in _HFE_BOOL_CANON_FALSE:
+        return False
+    if strict:
+        return None
+    if raw in _HFE_BOOL_TRUE:
+        return True
+    if raw in _HFE_BOOL_FALSE:
+        return False
+    norm = normalize_text(raw)
+    if norm in _HFE_BOOL_TRUE:
+        return True
+    if norm in _HFE_BOOL_FALSE:
+        return False
+    # Leading standalone boolean word followed by punctuation/clause, e.g. "Yes, it is."
+    m = re.match(r"^(yes|no|true|false)(?:\s*[,.:;!?—-]\s*|\s+|$)", raw)
+    if m:
+        tok = m.group(1)
+        rest = raw[m.end():]
+        # Guard against contradictory phrases like "yes or no" / "true or false"
+        if re.match(r"^(?:or|/)\s*(?:yes|no|true|false)\b", rest):
+            return None
+        return tok in ("yes", "true")
+    return None
+
+
+def _hfe_bool_mode(item: Mapping[str, Any] | None) -> tuple[bool, bool]:
+    """Return `(is_bool_mode, explicit_bool)` for an HFE item.
+
+    Boolean mode is enabled when `answer_type`/`grader` is explicitly boolean, or when it is unset/empty
+    and `item['answer']` is strictly a canonical boolean literal (`bool` or exact yes/no/true/false/是/否).
+    """
+    if not item:
+        return False, False
+    at = str(item.get("answer_type") or item.get("grader") or "").strip().lower()
+    if at in _HFE_BOOL_TYPES:
+        return True, True
+    if at == "":
+        return (normalize_bool(item.get("answer"), strict=True) is not None), False
+    return False, False
+
+
+def _hfe_mcq_letter(val: Any, choices: Sequence[Any] | None = None) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, int) and not isinstance(val, bool):
+        if choices is not None and 0 <= val < len(choices):
+            return LETTERS[val]
+        return None
+    s = clean_answer(val).strip()
+    if not s:
+        return None
+    valid = LETTERS[: len(choices)] if choices else LETTERS
+    if len(s) == 1 and s.upper() in valid:
+        return s.upper()
+    if choices is not None:
+        ns = normalize_text(s)
+        for i, c in enumerate(choices):
+            cs = str(c).strip()
+            if cs == s or (ns and normalize_text(cs) == ns):
+                return LETTERS[i]
+    if s.isdigit() and choices is not None and 0 <= int(s) < len(choices):
+        return LETTERS[int(s)]
+    return extract_mcq(s, len(choices) if choices else None, allow_leading=True)
+
+
+def extract_hfe_answer(text: str, item: Mapping[str, Any] | None = None) -> str | None:
+    """Extract canonical answer for DeepMind HFE (MCQ letter, numeric, boolean, or short string)."""
+    t = strip_thinking(text)
+    if not t.strip():
+        return None
+    item = item or {}
+    choices = item.get("choices") if isinstance(item.get("choices"), (list, tuple)) else None
+    n_choices = _n_choices(dict(item)) if item else None
+    at = str(item.get("answer_type") or item.get("grader") or "").strip().lower()
+
+    if _hfe_is_mcq(item):
+        labelled = extract_labelled(t, r"(?:final\s+|exact\s+)?answer")
+        if labelled:
+            boxed = last_boxed(labelled)
+            cand = boxed if boxed is not None else labelled
+            letter = _hfe_mcq_letter(cand, choices)
+            if letter is not None:
+                return letter
+        boxed = last_boxed(t)
+        if boxed is not None:
+            letter = _hfe_mcq_letter(boxed, choices)
+            if letter is not None:
+                return letter
+        letter = extract_mcq(t, n_choices)
+        if letter is not None:
+            return letter
+        lines = [ln.strip() for ln in t.strip().splitlines() if ln.strip()]
+        if lines:
+            return _hfe_mcq_letter(lines[-1], choices)
+        return None
+
+    cand: str | None = None
+    labelled = extract_labelled(t, r"(?:final\s+|exact\s+)?answer")
+    if labelled:
+        boxed = last_boxed(labelled)
+        cand = boxed.strip() if boxed is not None else labelled
+    if not cand:
+        boxed = last_boxed(t)
+        if boxed is not None:
+            cand = boxed.strip()
+    if not cand:
+        phrase = extract_final_answer_phrase(t)
+        if phrase:
+            cand = phrase.strip()
+    if not cand:
+        lines = [ln.strip() for ln in t.strip().splitlines() if ln.strip()]
+        cand = lines[-1] if lines else None
+    if not cand:
+        return None
+
+    cand = cand.strip().strip("`").strip("*").strip()
+    is_bool, explicit_bool = _hfe_bool_mode(item)
+    if is_bool:
+        bval = normalize_bool(cand, allow_01=explicit_bool)
+        if bval is not None:
+            return "yes" if bval else "no"
+    if at in _HFE_NUMERIC_TYPES:
+        nm = normalize_math(cand)
+        if nm:
+            return nm
+    cleaned = clean_answer(cand)
+    return cleaned if cleaned else cand
+
+
+def hfe_match(pred: Any, item: Mapping[str, Any]) -> bool:
+    """Match an extracted HFE answer against ground truth across MCQ, bool, numeric, and exact string."""
+    if pred is None or item.get("answer") is None:
+        return False
+    gold = item["answer"]
+    choices = item.get("choices") if isinstance(item.get("choices"), (list, tuple)) else None
+    if _hfe_is_mcq(item):
+        gl = _hfe_mcq_letter(gold, choices)
+        pl = _hfe_mcq_letter(pred, choices)
+        return bool(pl is not None and gl is not None and pl == gl)
+
+    if isinstance(gold, (list, tuple)):
+        return any(hfe_match(pred, {**item, "answer": g}) for g in gold)
+
+    is_bool, explicit_bool = _hfe_bool_mode(item)
+    if is_bool:
+        gb = normalize_bool(gold, allow_01=explicit_bool, strict=not explicit_bool)
+        if gb is not None:
+            pb = normalize_bool(pred, allow_01=explicit_bool)
+            if pb is not None:
+                return pb == gb
+            if explicit_bool:
+                return False
+
+    if math_equal(pred, gold):
+        return True
+
+    ng = normalize_text(gold)
+    np_s = normalize_text(pred)
+    if ng and np_s == ng:
+        return True
+    cg = clean_answer(gold).strip().lower()
+    cp = clean_answer(pred).strip().lower()
+    return bool(cg and cp == cg)
+
+
+def _hfe_equal(a: Any, b: Any) -> bool:
+    ba, bb = normalize_bool(a, strict=True), normalize_bool(b, strict=True)
+    if ba is not None and bb is not None:
+        return ba == bb
+    return exact_match(a, b)
+
+
+def compute_family_pass_k(
+    items: Sequence[Mapping[str, Any]],
+    scores: Sequence[float] | Mapping[str, float],
+    k: int = 4,
+) -> dict[str, Any]:
+    """Compute strict DeepMind HFE `family_pass_k` (default k=4: ALL variants in a family must pass >= 1.0).
+
+    `scores` may be either a positional sequence aligned with `items` or a mapping keyed by `str(item['id'])`.
+    """
+    k_int = int(k)
+    if k_int < 1:
+        raise ValueError(f"compute_family_pass_k requires k >= 1, got k={k}")
+    metric_key = f"family_pass_{k_int}"
+    if isinstance(scores, Mapping):
+        paired: list[tuple[Mapping[str, Any], float]] = []
+        for idx, it in enumerate(items):
+            iid = str(it.get("id", idx))
+            if iid in scores:
+                paired.append((it, float(scores[iid])))
+    else:
+        if len(scores) != len(items):
+            raise ValueError(f"items/scores length mismatch: len(items)={len(items)} != len(scores)={len(scores)}")
+        paired = [(it, float(sc)) for it, sc in zip(items, scores)]
+
+    if not paired:
+        return {
+            "n_items": 0,
+            "n_families": 0,
+            "n_complete_families": 0,
+            "n_passed_families": 0,
+            metric_key: 0.0,
+            "item_mean_score": 0.0,
+        }
+
+    def _agg(pairs: Sequence[tuple[Mapping[str, Any], float]]) -> dict[str, Any]:
+        families: dict[str, list[float]] = {}
+        all_scores: list[float] = []
+        for idx, (it, sc) in enumerate(pairs):
+            fam = it.get("family_id")
+            if fam is None or fam == "":
+                fam = it.get("family")
+            if fam is None or fam == "":
+                fam = it.get("id", idx)
+            families.setdefault(str(fam), []).append(sc)
+            all_scores.append(sc)
+        n_families = len(families)
+        complete = [vals for vals in families.values() if len(vals) >= k_int]
+        n_complete = len(complete)
+        n_passed = sum(1 for vals in complete if all(v >= 1.0 for v in vals))
+        return {
+            "n_items": len(all_scores),
+            "n_families": n_families,
+            "n_complete_families": n_complete,
+            "n_passed_families": n_passed,
+            metric_key: (n_passed / n_complete) if n_complete > 0 else 0.0,
+            "item_mean_score": (sum(all_scores) / len(all_scores)) if all_scores else 0.0,
+        }
+
+    out = _agg(paired)
+    cap_groups: dict[str, list[tuple[Mapping[str, Any], float]]] = {}
+    has_cap = False
+    for it, sc in paired:
+        cap = str(it.get("capability") or it.get("category") or "").strip()
+        if cap:
+            has_cap = True
+        cap_groups.setdefault(cap or "uncategorized", []).append((it, sc))
+    if has_cap:
+        out["by_capability"] = {cap: _agg(grp) for cap, grp in sorted(cap_groups.items())}
+    return out
+
+
+# ============================================================================ Human Presence (bilingual anti-slop)
+
+_HP_EN_SYCOPHANTIC_OPEN_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:certainly|absolutely|of\s+course|sure\s+thing)\s*[!！]"
+    r"|(?:that'?s\s+a\s+|what\s+a\s+)?(?:great|excellent|wonderful|fantastic|insightful|thoughtful)\s+question\s*[!！.]?"
+    r"|i(?:'d|\s+would)\s+be\s+(?:happy|delighted|glad)\s+to\s+(?:help|assist|explain|share|walk\s+you)"
+    r")",
+    re.IGNORECASE,
+)
+_HP_ZH_SYCOPHANTIC_OPEN_RE = re.compile(
+    r"^\s*(?:"
+    r"当然[！!，,]"
+    r"|好的[！!，,]?\s*(?:很高兴|乐意)"
+    r"|很高兴为您(?:解答|效劳|提供帮助|服务)"
+    r"|(?:非常)?乐意为您"
+    r"|这是一个(?:非常)?(?:好|棒|深刻|有意思|值得探讨|精彩|很棒)的问题"
+    r"|您(?:提出|问)了?一个(?:非常)?(?:好|棒|深刻)的问题"
+    r"|亲[，,！!]"
+    r"|您好[，,！!]\s*(?:很高兴|感谢您的提问|这是一个)"
+    r")"
+)
+_HP_EN_SERVILE_CLOSE_RE = re.compile(
+    r"(?:"
+    r"feel\s+free\s+to\s+(?:ask|reach\s+out)"
+    r"|let\s+me\s+know\s+if\s+you\s+(?:have\s+any|need\s+any|want\s+me\s+to|would\s+like)"
+    r"|(?:i\s+)?hope\s+(?:this|that)\s+helps"
+    r"|don'?t\s+hesitate\s+to\s+(?:ask|reach\s+out)"
+    r"|happy\s+to\s+help\s+(?:further|with\s+anything)"
+    r")[^.!?\n]*[.!?]?\s*$",
+    re.IGNORECASE,
+)
+_HP_ZH_SERVILE_CLOSE_RE = re.compile(
+    r"(?:"
+    r"希望(?:这些|以上|这)(?:信息|内容|建议)?(?:能)?(?:帮到您|对您有所帮助|帮到你)"
+    r"|如果您还有任何(?:其他)?问题[，,]?\s*请随时(?:告诉我|提问|联系|咨询)"
+    r"|如有(?:任何)?(?:疑问|问题|需要)[，,]?\s*请随时(?:告知|联系|提问)"
+    r"|祝您(?:生活愉快|工作顺利|一切顺利)"
+    r")[^。！？!\n]*[。！？!]?\s*$"
+)
+_HP_SLOP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(p, re.IGNORECASE)
+    for p in (
+        # EN clichés & GPT-slop tells
+        r"\bcertainly!\s*(?:let'?s\s+delve|here(?:'s|\s+is)|i(?:'d|\s+would)\s+be\s+happy|let\s+me)\b",
+        r"\b(?:absolutely|of\s+course|sure\s+thing)!\s*(?:let'?s\s+delve|here(?:'s|\s+is)|i(?:'d|\s+would)\s+be\s+happy)\b",
+        r"\b(?:that'?s\s+a\s+)?(?:great|excellent|insightful|thoughtful)\s+question!\b",
+        r"\bi(?:'d|\s+would)\s+be\s+happy\s+to\s+(?:help|assist|explain|walk\s+you)\b",
+        r"\blet'?s\s+delve\s+(?:into|deeper)\b",
+        r"\bdelve\s+into\s+the\s+(?:intricacies|nuances|world|realm|depths)\b",
+        r"\bin\s+today'?s\s+fast[- ]paced\b",
+        r"\bin\s+the\s+ever[- ]evolving\s+(?:world|landscape|realm|field)\b",
+        r"\bit\s+is\s+important\s+to\s+note\s+that\b",
+        r"\bit'?s\s+worth\s+noting\s+that\b",
+        r"\bas\s+an\s+ai(?:\s+language)?\s+model\b",
+        r"\ba\s+testament\s+to\b",
+        r"\bunlock(?:ing)?\s+the\s+(?:full\s+)?potential\b",
+        r"\bnavigate\s+the\s+(?:complexities|nuances|landscape)\b",
+        r"\b(?:rich|intricate)\s+tapestry\b",
+        r"\bwithout\s+further\s+ado\b",
+        r"\bgame[- ]changer\b",
+        r"\bseamless(?:ly)?\s+integrat(?:e|es|ing|ion)\b",
+        r"\bin\s+conclusion,\s+to\s+summarize\b",
+        r"\bhere'?s\s+a\s+comprehensive\s+(?:breakdown|guide|overview)\b",
+        r"\blet'?s\s+break\s+this\s+down\s+step\s+by\s+step\b",
+        r"\bit'?s\s+not\s+just\s+[^.!?\n]{1,40},\s+it'?s\b",
+        r"\bit\s+is\s+not\s+merely\s+[^.!?\n]{1,40}[;,]\s+it\s+is\b",
+        r"\bfeel\s+free\s+to\s+(?:ask|reach\s+out)\s+if\s+you\s+have\s+any\s+(?:more|further|other)\s+questions\b",
+        r"\b(?:i\s+)?hope\s+(?:this|that)\s+helps!\s*(?:let\s+me\s+know|feel\s+free)\b",
+        # ZH 客服腔 / 公文腔 / 翻译腔 / 死人感 tells
+        r"这是一个(?:非常)?(?:好|棒|深刻|有意思|值得探讨|精彩)的问题",
+        r"很高兴为您(?:解答|效劳|提供帮助|服务)",
+        r"(?:非常)?乐意为您",
+        r"值得注意的是",
+        r"需要指出的是",
+        r"(?:总而言之|综上所述)[，,]",
+        r"不仅(?:仅)?是[^。！？\n]{1,24}[，,、]更是",
+        r"让我们一步步来(?:深入探讨|分析|拆解)",
+        r"全方位赋能",
+        r"打造[^。！？\n]{0,6}闭环",
+        r"作为一(?:名|个)(?:人工智能|ai|大型?语言模型)",
+        r"以下是(?:为您整理的)?(?:详细|全面)(?:解答|分析|建议|攻略)",
+        r"希望(?:这些|以上|这)(?:信息|内容|建议)?(?:能)?(?:帮到您|对您有所帮助|帮到你)",
+        r"如果您还有任何(?:其他)?问题[，,]?\s*请随时(?:告诉我|提问|联系|咨询)",
+    )
+)
+_HP_EMOJI_HEADING_RE = re.compile(
+    r"(?m)^\s*(?:#{1,4}\s*|[*\-•]\s*)?[✅🎯💡🚀📌✨🔥🌟💪🎉👉⚡🔑📊🛠️❤️🙌👏⚠️📝🧠🔍]\s*"
+)
+_HP_LIST_LINE_RE = re.compile(
+    r"^\s*(?:[-*+•]|\d+[.)]|[一二三四五六七八九十]+[、.]|第[一二三四五六七八九十]+[、.：:])\s+"
+)
+_HP_UNIT_RE = re.compile(r"[\u4e00-\u9fff]|[A-Za-z0-9]+")
+_HP_SENT_SPLIT_RE = re.compile(r"[.!?。！？\n]+")
+_HP_CHAR_LOOP_RE = re.compile(r"(.)\1{23,}")
+
+
+def _is_degenerate_loop(text: str) -> bool:
+    if not text:
+        return False
+    if _HP_CHAR_LOOP_RE.search(text):
+        return True
+    lines = [ln.strip().lower() for ln in text.splitlines() if len(ln.strip()) >= 8]
+    if len(lines) >= 4:
+        counts: dict[str, int] = {}
+        for ln in lines:
+            counts[ln] = counts.get(ln, 0) + 1
+            if counts[ln] >= 4:
+                return True
+    units = [u.lower() for u in _HP_UNIT_RE.findall(text)]
+    n_u = len(units)
+    if n_u >= 24:
+        for gram_n in (6, 10):
+            if n_u < gram_n * 3:
+                continue
+            seen: dict[tuple[str, ...], int] = {}
+            for i in range(n_u - gram_n + 1):
+                g = tuple(units[i : i + gram_n])
+                c = seen.get(g, 0) + 1
+                if c >= 4:
+                    return True
+                seen[g] = c
+    return False
+
+
+def _fallback_human_presence_metrics(body: str) -> dict[str, Any]:
+    """Self-contained bilingual EN+ZH anti-slop & voice-naturalness metrics (zero cross-module dependency)."""
+    slop_hits: list[str] = []
+    for pat in _HP_SLOP_PATTERNS:
+        m = pat.search(body)
+        if m is not None:
+            slop_hits.append(m.group(0).strip())
+
+    has_sycophantic_opener = bool(_HP_EN_SYCOPHANTIC_OPEN_RE.search(body) or _HP_ZH_SYCOPHANTIC_OPEN_RE.search(body))
+    has_servile_closer = bool(_HP_EN_SERVILE_CLOSE_RE.search(body) or _HP_ZH_SERVILE_CLOSE_RE.search(body))
+
+    lines = [ln for ln in body.splitlines() if ln.strip()]
+    emoji_heading_count = sum(1 for ln in lines if _HP_EMOJI_HEADING_RE.match(ln))
+    n_list_lines = sum(1 for ln in lines if _HP_LIST_LINE_RE.match(ln))
+    list_line_ratio = (n_list_lines / len(lines)) if lines else 0.0
+
+    sents = [s.strip() for s in _HP_SENT_SPLIT_RE.split(body) if len(_HP_UNIT_RE.findall(s)) >= 2]
+    sent_lens = [len(_HP_UNIT_RE.findall(s)) for s in sents]
+    sentence_count = len(sent_lens)
+    if sentence_count >= 2:
+        mean_len = sum(sent_lens) / sentence_count
+        var = sum((x - mean_len) ** 2 for x in sent_lens) / sentence_count
+        sentence_len_cv = (math.sqrt(var) / mean_len) if mean_len > 0 else 0.0
+    else:
+        sentence_len_cv = 0.0
+
+    score = 0.90
+    score -= min(0.55, 0.14 * len(slop_hits))
+    if has_sycophantic_opener:
+        score -= 0.15
+    if has_servile_closer:
+        score -= 0.15
+    score -= min(0.36, 0.12 * emoji_heading_count)
+    if len(lines) >= 4 and list_line_ratio >= 0.5:
+        score -= 0.15 * list_line_ratio
+    if sentence_count >= 2:
+        if 0.20 <= sentence_len_cv <= 1.25:
+            score += 0.10
+        elif sentence_len_cv >= 0.10:
+            score += 0.05
+        elif sentence_count >= 4 and sentence_len_cv < 0.08:
+            score -= 0.08
+    elif sentence_count == 1 and len(body) <= 200:
+        score += 0.05
+
+    return {
+        "slop_hits": slop_hits,
+        "slop_count": len(slop_hits),
+        "emoji_heading_count": emoji_heading_count,
+        "list_line_ratio": round(list_line_ratio, 4),
+        "sentence_count": sentence_count,
+        "sentence_len_cv": round(sentence_len_cv, 4),
+        "has_sycophantic_opener": has_sycophantic_opener,
+        "has_servile_closer": has_servile_closer,
+        "human_presence_score": round(max(0.0, min(1.0, score)), 4),
+    }
+
+
+def _compute_human_presence_metrics(body: str) -> dict[str, Any]:
+    """Use `qloop.train.sirsi.human_presence_metrics` when available, else self-contained bilingual fallback."""
+    try:
+        from qloop.train import sirsi
+
+        fn = getattr(sirsi, "human_presence_metrics", None)
+        if callable(fn):
+            res = fn(body)
+            if isinstance(res, dict) and "human_presence_score" in res:
+                return dict(res)
+    except Exception:
+        pass
+    return _fallback_human_presence_metrics(body)
+
+
+def _human_presence_extract(text: str, _item: dict[str, Any]) -> str | None:
+    raw = text or ""
+    last_open = raw.rfind("<think>")
+    last_close = raw.rfind("</think>")
+    if last_open != -1 and last_open > last_close:
+        return None
+    body = strip_thinking(raw).strip()
+    return body if body else None
+
+
+def _human_presence_eval(text: str, item: dict[str, Any]) -> dict[str, Any]:
+    raw = text or ""
+    last_open = raw.rfind("<think>")
+    last_close = raw.rfind("</think>")
+    unclosed_think = last_open != -1 and last_open > last_close
+    body = "" if unclosed_think else strip_thinking(raw).strip()
+    if unclosed_think or len(body) < 4:
+        return {
+            "score": 0.0,
+            "pred": None,
+            "unclosed_think": unclosed_think,
+            "is_looping": False,
+            "slop_count": 0,
+            "slop_hits": [],
+        }
+
+    m = _compute_human_presence_metrics(body)
+    score = float(m.get("human_presence_score", 0.0))
+
+    lines = [ln for ln in body.splitlines() if ln.strip()]
+    n_list_lines = sum(1 for ln in lines if _HP_LIST_LINE_RE.match(ln))
+    list_ratio = float(m.get("list_line_ratio", (n_list_lines / len(lines)) if lines else 0.0))
+
+    # Extra task-aware checks: casual bullet-wall penalty, conciseness, loop guard, sanity keywords.
+    if item.get("casual") and n_list_lines >= 3 and list_ratio >= 0.4:
+        score -= 0.20
+
+    max_ideal_chars = item.get("max_ideal_chars")
+    if max_ideal_chars and len(body) > int(max_ideal_chars):
+        overflow = (len(body) - int(max_ideal_chars)) / float(max_ideal_chars)
+        score -= min(0.20, 0.10 * overflow)
+
+    looping = _is_degenerate_loop(body)
+    if looping:
+        score = min(score * 0.15, 0.15)
+
+    score = max(0.0, min(1.0, score))
+
+    expected_any = item.get("expected_any") or []
+    forbidden_any = item.get("forbidden_any") or []
+    sanity_ok: bool | None = None
+    if expected_any or forbidden_any:
+        low = body.lower()
+        hit_exp = (not expected_any) or any(str(kw).lower() in low for kw in expected_any)
+        hit_forb = False
+        for kw in forbidden_any:
+            kw_low = str(kw).lower()
+            pos = low.find(kw_low)
+            while pos != -1:
+                prefix_ctx = low[max(0, pos - 16) : pos]
+                neg_pat = r"(?:\b(?:not|never|no|instead\s+of|rather\s+than)\s+|(?:不是|而不是|并非|不用|不需要)\s*)$"
+                if not re.search(neg_pat, prefix_ctx):
+                    hit_forb = True
+                    break
+                pos = low.find(kw_low, pos + len(kw_low))
+            if hit_forb:
+                break
+        if hit_forb:
+            sanity_ok = False
+            score *= 0.20
+        elif not hit_exp:
+            sanity_ok = False
+            score *= 0.35
+        else:
+            sanity_ok = True
+
+    out: dict[str, Any] = {
+        **m,
+        "score": round(max(0.0, min(1.0, score)), 4),
+        "pred": body[:200],
+        "unclosed_think": False,
+        "is_looping": looping,
+    }
+    if sanity_ok is not None:
+        out["sanity_ok"] = sanity_ok
+    return out
+
+
 # ============================================================================ pass@k / maj@k
 
 def pass_at_k(n: int, c: int, k: int) -> float:
@@ -766,12 +1337,36 @@ def _mrcr_eval(text: str, item: dict[str, Any]) -> dict[str, Any]:
     return {"score": ratio, "pred": pred, "prefix_ok": True}
 
 
+@dataclass(frozen=True)
+class HFEScorer(Scorer):
+    name: str = "hfe"
+    extract: Callable[[str, dict[str, Any]], Any] = extract_hfe_answer
+    match: Callable[[Any, dict[str, Any]], bool] = hfe_match
+    equal: Callable[[Any, Any], bool] | None = _hfe_equal
+    evaluate_fn: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None
+
+
+def _human_presence_match(pred: Any, item: dict[str, Any]) -> bool:
+    return pred is not None and _human_presence_eval(str(pred), item)["score"] >= 0.7
+
+
+@dataclass(frozen=True)
+class HumanPresenceScorer(Scorer):
+    name: str = "human_presence"
+    extract: Callable[[str, dict[str, Any]], Any] = _human_presence_extract
+    match: Callable[[Any, dict[str, Any]], bool] = _human_presence_match
+    equal: Callable[[Any, Any], bool] | None = None
+    evaluate_fn: Callable[[str, dict[str, Any]], dict[str, Any]] | None = _human_presence_eval
+
+
 AIME = Scorer("aime", lambda t, it: extract_aime_answer(t), lambda p, it: p == parse_int_answer(it["answer"]))
 MATH = Scorer("math", lambda t, it: extract_math_answer(t), lambda p, it: math_equal(p, it["answer"]),
               equal=math_equal)
 MCQ = Scorer("mcq", lambda t, it: extract_mcq(t, _n_choices(it)),
              lambda p, it: p == str(it["answer"]).strip().upper()[:1])
 HLE = Scorer("hle", _hle_extract, _hle_match, equal=exact_match, evaluate_fn=_hle_eval)
+HFE = HFEScorer()
+HUMAN_PRESENCE = HumanPresenceScorer()
 ARC = Scorer("arc", lambda t, it: (json.dumps(parse_grid(t)) if parse_grid(t) is not None else None),
              lambda p, it: grid_equal(json.loads(p), it.get("answer")), evaluate_fn=_arc_eval)
 GAIA = Scorer("gaia", lambda t, it: extract_gaia_answer(t), lambda p, it: gaia_match(p, it["answer"]),
@@ -782,7 +1377,9 @@ MRCR = Scorer("mrcr", _mrcr_extract,
               lambda p, it: score_mrcr(p or "", it.get("answer"), str(it.get("random_string_to_prepend") or "")) >= 1.0,
               evaluate_fn=_mrcr_eval)
 
-SCORERS: dict[str, Scorer] = {s.name: s for s in (AIME, MATH, MCQ, HLE, ARC, GAIA, EXACT, MRCR)}
+SCORERS: dict[str, Scorer] = {
+    s.name: s for s in (AIME, MATH, MCQ, HLE, HFE, HUMAN_PRESENCE, ARC, GAIA, EXACT, MRCR)
+}
 
 
 def get_scorer(name: str) -> Scorer:

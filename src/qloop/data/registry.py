@@ -5,14 +5,16 @@
 re-checked at runtime by `verify_specs()` (`qloop doctor --datasets`).
 
 hf_id prefixes:
-  * `builtin:<name>`   offline synthetic source (tests / smoke runs), see `mixture.py`
+  * `builtin:<name>`   offline synthetic or curated built-in source (tests / smoke runs / offline evals)
   * `github:<org>/<repo>` non-HF source (ARC-AGI-2), fetched as a zip archive and cached
+  * `kaggle:<owner>/<slug>` Kaggle Benchmarks export loaded from a local file via `QLOOP_HFE_PATH` / `data_files`
   * otherwise a Hugging Face dataset repo id
 `split` may chain several splits with '+', e.g. "level_1+level_2".
 """
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -62,6 +64,8 @@ class DatasetSpec:
             return "builtin"
         if self.hf_id.startswith("github:"):
             return "github"
+        if self.hf_id.startswith("kaggle:"):
+            return "kaggle"
         return "hf"
 
     @property
@@ -277,6 +281,25 @@ _SPECS: list[DatasetSpec] = [
         format="eval_text", license="see repo", stages=["eval"], contamination_group="kernelbench",
         text_fields=["code"], verified=True,
     ),
+    DatasetSpec(
+        "hfe_text", "kaggle:deepmind/humanitys-first-exam", split="test", role="eval", format="eval_text",
+        gated=False, license="see kaggle", stages=["eval"], contamination_group="hfe",
+        text_fields=["prompt", "question"], verified=False,
+        notes="Google DeepMind Humanity's First Exam (Nov 24, 2026; 228 text-only prompts across 57 4-variant "
+              "families out of 544 total). Export locally from Kaggle Benchmarks and set QLOOP_HFE_PATH.",
+    ),
+    DatasetSpec(
+        "livecodebench", "livecodebench/code_generation_lite", config="release_v6", split="test", role="eval",
+        format="eval_text", gated=False, license="mit", stages=["eval"], contamination_group="livecodebench",
+        text_fields=["question_content"], verified=True,
+        notes="LiveCodeBench code_generation_lite (release_v6, test split); competitive programming decontamination.",
+    ),
+    DatasetSpec(
+        "human_presence_eval", "builtin:human_presence_eval", split="test", role="eval", format="eval_text",
+        gated=False, license="apache-2.0", stages=["eval"], contamination_group="human_presence",
+        text_fields=["question"], verified=True,
+        notes="Built-in 24-prompt bilingual CN+EN anti-slop & conversational voice benchmark (offline).",
+    ),
     # ------------------------------------------------------------------ offline synthetic
     DatasetSpec(
         "toy_cot", "builtin:toy_cot", role="sft", format="prompt_response", license="synthetic",
@@ -328,6 +351,37 @@ def _verify_github(spec: DatasetSpec, timeout: float) -> dict[str, Any]:
             "detail": f"github default_branch={info.get('default_branch')}"}
 
 
+def _verify_kaggle(spec: DatasetSpec, timeout: float) -> dict[str, Any]:
+    _ = timeout
+    slug = spec.hf_id.split(":", 1)[1]
+    local_path = spec.data_files
+    if not local_path and ("hfe" in spec.name or "humanitys-first-exam" in slug):
+        local_path = os.environ.get("QLOOP_HFE_PATH")
+    if isinstance(local_path, str) and local_path:
+        if os.path.exists(local_path):
+            return {
+                "exists": True,
+                "gated": spec.gated,
+                "private": False,
+                "access": True,
+                "detail": f"kaggle local export at {local_path}",
+            }
+        return {
+            "exists": False,
+            "gated": spec.gated,
+            "private": False,
+            "access": False,
+            "detail": f"kaggle local export missing at {local_path}",
+        }
+    return {
+        "exists": True,
+        "gated": spec.gated,
+        "private": False,
+        "access": None,
+        "detail": f"kaggle benchmark ({slug}): export locally and set QLOOP_HFE_PATH",
+    }
+
+
 def _verify_hf(spec: DatasetSpec, token: str | None) -> dict[str, Any]:
     from huggingface_hub import HfApi
 
@@ -364,6 +418,8 @@ def verify_specs(specs: list[DatasetSpec] | None = None, token: str | None = Non
                 row.update(exists=True, access=True, detail="builtin synthetic source")
             elif s.kind == "github":
                 row.update(_verify_github(s, timeout))
+            elif s.kind == "kaggle":
+                row.update(_verify_kaggle(s, timeout))
             else:
                 row.update(_verify_hf(s, token))
             row["ok"] = bool(row["exists"]) and row["access"] is not False

@@ -25,7 +25,7 @@ from typing import Any
 from qloop.debug import require, stage
 
 from .registry import BenchmarkSpec, get_spec, load_items, missing_requirements
-from .scoring import get_scorer, majority_vote, pass_at_k
+from .scoring import compute_family_pass_k, get_scorer, majority_vote, pass_at_k
 
 log = logging.getLogger("qloop")
 
@@ -676,10 +676,26 @@ def run_benchmark(spec: BenchmarkSpec | str, generator: Any, limit: int | None =
             records = [done[str(it["id"])] for it in items if str(it["id"]) in done]
             summ = summarize_records(records, spec.scorer)
             summ["item_scores"] = {str(r["id"]): float(r["mean_score"]) for r in records}
+            if spec.kind == "hfe" or any(
+                it.get("family_id") is not None and it.get("family_id") != "" for it in items
+            ):
+                family_k = int(spec.extra.get("family_k", 4))
+                matched_items = [it for it in items if str(it["id"]) in done]
+                fam = compute_family_pass_k(matched_items, summ["item_scores"], k=family_k)
+                summ[f"family_pass_{family_k}"] = fam[f"family_pass_{family_k}"]
+                if family_k != 4:
+                    summ["family_pass_4"] = compute_family_pass_k(matched_items, summ["item_scores"], k=4)[
+                        "family_pass_4"
+                    ]
+                summ["n_families"] = fam["n_families"]
+                summ["n_complete_families"] = fam["n_complete_families"]
+                summ["n_passed_families"] = fam["n_passed_families"]
+                if "by_capability" in fam:
+                    summ["by_capability"] = fam["by_capability"]
             summ["wall_s_this_run"] = round(dt, 2)
             per_depth[label] = summ
             log.info("%s depth=%s: mean=%.4f %s", spec.name, label, summ.get("mean_score", float("nan")),
-                     {k: round(v, 4) for k, v in summ.items() if k.startswith(("pass@", "maj@"))})
+                     {k: round(v, 4) for k, v in summ.items() if k.startswith(("pass@", "maj@", "family_pass_"))})
         summary: dict[str, Any] = {
             "benchmark": spec.name,
             "kind": spec.kind,

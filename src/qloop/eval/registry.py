@@ -21,6 +21,7 @@ trajectories => both are in group "terminal_bench".
 from __future__ import annotations
 
 import ast
+import csv
 import json
 import logging
 import os
@@ -42,7 +43,7 @@ class BenchmarkSpec:
     hf_id: str
     config: str | None
     split: str
-    kind: str                       # aime|math|mcq|longmcq|mrcr|hle|arc|code|kernel|gaia|agentic|vision_mcq
+    kind: str                       # aime|math|mcq|longmcq|mrcr|hle|hfe|human_presence|arc|code|kernel|gaia|agentic
     scorer: str | None              # key into scoring.get_scorer (None => external harness only)
     requires: set[str] = field(default_factory=set)
     gated: bool = False
@@ -249,6 +250,30 @@ def mrcr_prompt(item: dict[str, Any]) -> list[dict[str, Any]]:
         return msgs
     q = item.get("prompt") if item.get("prompt") is not None else item.get("question", "")
     return [{"role": "user", "content": str(q)}]
+
+
+def hfe_prompt(item: dict[str, Any]) -> list[dict[str, Any]]:
+    """Minimal, fluff-free prompt for Google DeepMind Humanity's First Exam (Nov 2026)."""
+    q = str(item.get("question") or item.get("prompt") or "").strip()
+    choices = item.get("choices")
+    if isinstance(choices, (list, tuple)) and choices:
+        letters = LETTERS[: len(choices)]
+        body = (
+            f"{q}\n\n{_choices_block(list(choices))}\n\n"
+            f"Reply with the letter of the correct option ({', '.join(letters)}) on the final line as 'Answer: X'."
+        )
+    else:
+        body = f"{q}\n\nGive your concise final answer on the final line as 'Answer: <answer>'."
+    images = item.get("images") or ([] if not item.get("image") else [item["image"]])
+    if images:
+        content: list[dict[str, Any]] = [{"type": "image", "image": im} for im in images]
+        content.append({"type": "text", "text": body})
+        return [{"role": "user", "content": content}]
+    return [{"role": "user", "content": body}]
+
+
+def human_presence_prompt(item: dict[str, Any]) -> list[dict[str, Any]]:
+    return [{"role": "user", "content": str(item.get("question") or item.get("prompt") or "")}]
 
 
 # ============================================================================ adapters (raw row -> items)
@@ -511,6 +536,103 @@ def adapt_terminal_bench(row: dict[str, Any], idx: int) -> list[dict[str, Any]]:
     }]
 
 
+def adapt_hfe(row: dict[str, Any], idx: int) -> list[dict[str, Any]]:
+    """Defensive adapter for Google DeepMind Humanity's First Exam (Kaggle / JSONL / CSV)."""
+    q = _first(row, ("prompt", "question", "Prompt", "Question"))
+    a = _first(row, ("answer", "expected_answer", "ground_truth", "Answer", "target"))
+    require(
+        q is not None and a is not None,
+        "HFE row needs prompt/question + answer/expected_answer/ground_truth",
+        columns=sorted(row),
+    )
+
+    raw_choices = _first(row, ("choices", "options"))
+    choices: list[str] = []
+    if raw_choices is not None:
+        parsed_choices = _maybe_json(raw_choices)
+        if isinstance(parsed_choices, (list, tuple)):
+            choices = [str(c).strip() for c in parsed_choices if c is not None and str(c).strip() != ""]
+    if not choices and any(row.get(f"choice_{L}") not in (None, "") for L in "ABCD"):
+        choices = [str(row[f"choice_{L}"]).strip() for L in LETTERS if row.get(f"choice_{L}") not in (None, "")]
+
+    raw_images = _maybe_json(row.get("images"))
+    images: list[Any] = []
+    if isinstance(raw_images, (list, tuple)):
+        images = [im for im in raw_images if im is not None and im != ""]
+    elif raw_images is not None and raw_images != "":
+        images = [raw_images]
+    single_img = row.get("image")
+    if single_img is not None and single_img != "" and single_img not in images:
+        images.insert(0, single_img)
+    if "has_image" in row and row["has_image"] is not None and row["has_image"] != "":
+        has_image = _as_bool(row["has_image"])
+    else:
+        has_image = bool(images)
+
+    fam = _first(row, ("family_id", "family", "task_family", "group_id"))
+    var = _first(row, ("variant_id", "variant", "variant_idx"))
+    cap = str(_first(row, ("capability", "category", "domain", "subject"), "") or "").strip()
+    at = str(_first(row, ("answer_type", "grader", "grading_type"), "") or "").strip()
+    if choices and not at:
+        at = "mcq"
+
+    ans: Any = a
+    if choices and len(choices) <= len(LETTERS):
+        valid = LETTERS[: len(choices)]
+        if isinstance(a, int) and not isinstance(a, bool) and 0 <= a < len(choices):
+            ans = LETTERS[a]
+        else:
+            s_ans = str(a).strip()
+            if len(s_ans) == 1 and s_ans.upper() in valid:
+                ans = s_ans.upper()
+            else:
+                exact_idx = next((i for i, c in enumerate(choices) if c.lower() == s_ans.lower()), None)
+                if exact_idx is not None:
+                    ans = LETTERS[exact_idx]
+                else:
+                    cand = _letter(a, choices)
+                    ans = cand if cand in valid else s_ans
+    elif not isinstance(a, (bool, list, tuple)):
+        ans = str(a).strip()
+
+    item: dict[str, Any] = {
+        "id": _id(row, idx, ("id", "prompt_id", "_id", "task_id", "idx")),
+        "question": str(q).strip(),
+        "answer": ans,
+        "answer_type": at,
+        "family_id": str(fam) if fam is not None else None,
+        "variant_id": str(var) if var is not None else None,
+        "capability": cap,
+        "category": cap,
+        "has_image": has_image,
+        "images": images,
+        "image": images[0] if images else None,
+    }
+    if choices:
+        item["choices"] = choices
+    return [item]
+
+
+def adapt_human_presence(row: dict[str, Any], idx: int) -> list[dict[str, Any]]:
+    q = _first(row, ("question", "prompt", "Question", "Prompt"))
+    require(q is not None, "human_presence row needs question/prompt", columns=sorted(row))
+    item: dict[str, Any] = {
+        "id": _id(row, idx, ("id", "prompt_id", "_id")),
+        "question": str(q).strip(),
+        "lang": str(row.get("lang") or "en").strip().lower(),
+        "category": str(row.get("category") or "general").strip(),
+        "casual": _as_bool(row.get("casual", False)),
+        "answer": row.get("answer"),
+    }
+    if row.get("max_ideal_chars") is not None:
+        item["max_ideal_chars"] = int(row["max_ideal_chars"])
+    if row.get("expected_any"):
+        item["expected_any"] = list(row["expected_any"])
+    if row.get("forbidden_any"):
+        item["forbidden_any"] = list(row["forbidden_any"])
+    return [item]
+
+
 def adapt_generic(row: dict[str, Any], idx: int) -> list[dict[str, Any]]:
     q = _first(row, ("question", "problem_statement", "instruction", "prompt", "task", "Question"), "")
     return [{"id": _id(row, idx), "question": q, "answer": _first(row, ("answer", "Final answer"), None), "raw": row}]
@@ -567,7 +689,323 @@ def contamination_conflicts(trained_groups: Iterable[str], names: Iterable[str] 
             if (names is None or s.name in set(names)) and s.contamination_group in tg}
 
 
+HUMAN_PRESENCE_EVAL_ITEMS: tuple[dict[str, Any], ...] = (
+    # 1. casual_chat (2 EN + 2 ZH)
+    {
+        "id": "hp_en_casual_01",
+        "lang": "en",
+        "category": "casual_chat",
+        "casual": True,
+        "max_ideal_chars": 450,
+        "question": (
+            "Just finished a 10-hour debugging session and the bug was a missing comma in a YAML file. "
+            "Tell me something to make me feel less ridiculous."
+        ),
+    },
+    {
+        "id": "hp_en_casual_02",
+        "lang": "en",
+        "category": "casual_chat",
+        "casual": True,
+        "max_ideal_chars": 450,
+        "question": (
+            "I have a free Saturday afternoon in a rainy city and zero plans. "
+            "Pitch me one good low-effort way to spend it."
+        ),
+    },
+    {
+        "id": "hp_zh_casual_01",
+        "lang": "zh",
+        "category": "casual_chat",
+        "casual": True,
+        "max_ideal_chars": 260,
+        "question": "熬了一整晚查一个线上 bug，结果发现是配置文件里多打了一个空格。说点什么让我别那么想砸键盘。",
+    },
+    {
+        "id": "hp_zh_casual_02",
+        "lang": "zh",
+        "category": "casual_chat",
+        "casual": True,
+        "max_ideal_chars": 260,
+        "question": "周末下大雨不想出门，又不想一直刷短视频，给我推荐一个不费劲但能让人静下来的打发时间方式。",
+    },
+    # 2. technical_advice (2 EN + 2 ZH)
+    {
+        "id": "hp_en_tech_01",
+        "lang": "en",
+        "category": "technical_advice",
+        "casual": False,
+        "max_ideal_chars": 750,
+        "question": (
+            "Our FastAPI service runs fine locally but spikes to 100% CPU under 50 concurrent requests "
+            "in production. What are the first two things you'd check?"
+        ),
+    },
+    {
+        "id": "hp_en_tech_02",
+        "lang": "en",
+        "category": "technical_advice",
+        "casual": False,
+        "max_ideal_chars": 550,
+        "question": (
+            "Should I put a 500-row lookup table in Redis or just keep it in process memory "
+            "with a 5-minute refresh? Give me a straight answer."
+        ),
+    },
+    {
+        "id": "hp_zh_tech_01",
+        "lang": "zh",
+        "category": "technical_advice",
+        "casual": False,
+        "max_ideal_chars": 420,
+        "question": "Python 服务上线后并发一到 50 CPU 就打满，本地压测却没事，你会先排查哪两件事？直接给排查顺序。",
+    },
+    {
+        "id": "hp_zh_tech_02",
+        "lang": "zh",
+        "category": "technical_advice",
+        "casual": False,
+        "max_ideal_chars": 340,
+        "question": "一个只有 500 行的静态配置表，有必要单独放进 Redis 吗，还是直接放进程内存里定时刷新？给句痛快话。",
+    },
+    # 3. tradeoff_opinion (2 EN + 2 ZH)
+    {
+        "id": "hp_en_tradeoff_01",
+        "lang": "en",
+        "category": "tradeoff_opinion",
+        "casual": False,
+        "max_ideal_chars": 650,
+        "question": (
+            "We're a 3-person startup building a B2B SaaS MVP: Postgres monolith or microservices? "
+            "Take a side and tell me when you'd change your mind."
+        ),
+    },
+    {
+        "id": "hp_en_tradeoff_02",
+        "lang": "en",
+        "category": "tradeoff_opinion",
+        "casual": False,
+        "max_ideal_chars": 650,
+        "question": (
+            "Is it better to rewrite a messy 8,000-line legacy module from scratch or refactor it "
+            "piece by piece? Don't give me a fence-sitting answer."
+        ),
+    },
+    {
+        "id": "hp_zh_tradeoff_01",
+        "lang": "zh",
+        "category": "tradeoff_opinion",
+        "casual": False,
+        "max_ideal_chars": 380,
+        "question": (
+            "三个人的创业团队做 B2B SaaS MVP，选单体 Postgres 还是直接上微服务？"
+            "站个队，顺便说说什么时候才该换。"
+        ),
+    },
+    {
+        "id": "hp_zh_tradeoff_02",
+        "lang": "zh",
+        "category": "tradeoff_opinion",
+        "casual": False,
+        "max_ideal_chars": 380,
+        "question": "一个写了 8000 行、历史包袱很重的老模块，应该推倒重写还是边跑边重构？别和稀泥，直接说立场和前提。",
+    },
+    # 4. concise_factual (2 EN + 2 ZH)
+    {
+        "id": "hp_en_fact_01",
+        "lang": "en",
+        "category": "concise_factual",
+        "casual": True,
+        "max_ideal_chars": 360,
+        "question": "In two sentences, what is the actual difference between TCP and UDP?",
+        "expected_any": ["reliable", "connection", "handshake", "order", "retransmi", "datagram", "packet"],
+    },
+    {
+        "id": "hp_en_fact_02",
+        "lang": "en",
+        "category": "concise_factual",
+        "casual": True,
+        "max_ideal_chars": 380,
+        "question": "Why does adding salt to icy roads melt the ice? Keep it under three sentences.",
+        "expected_any": ["freezing point", "freeze", "lower", "depress", "melting point"],
+    },
+    {
+        "id": "hp_zh_fact_01",
+        "lang": "zh",
+        "category": "concise_factual",
+        "casual": True,
+        "max_ideal_chars": 220,
+        "question": "用两句话讲清楚 TCP 和 UDP 最核心的区别。",
+        "expected_any": ["连接", "可靠", "重传", "顺序", "确认", "握手", "丢包"],
+    },
+    {
+        "id": "hp_zh_fact_02",
+        "lang": "zh",
+        "category": "concise_factual",
+        "casual": True,
+        "max_ideal_chars": 240,
+        "question": "下雪后马路上撒盐为什么能让冰化掉？三句话以内说清楚。",
+        "expected_any": ["冰点", "凝固点", "熔点", "降低", "结冰"],
+    },
+    # 5. emotional_social (2 EN + 2 ZH)
+    {
+        "id": "hp_en_social_01",
+        "lang": "en",
+        "category": "emotional_social",
+        "casual": True,
+        "max_ideal_chars": 550,
+        "question": (
+            "A close friend launched a side project they're super proud of, and honestly the landing page "
+            "is pretty rough. They asked for my honest feedback—how do I reply without deflating them?"
+        ),
+    },
+    {
+        "id": "hp_en_social_02",
+        "lang": "en",
+        "category": "emotional_social",
+        "casual": True,
+        "max_ideal_chars": 600,
+        "question": (
+            "I turned down a higher-paying job offer because the team vibe felt off, and now I'm "
+            "second-guessing myself. Sanity-check my decision without just blindly validating me."
+        ),
+    },
+    {
+        "id": "hp_zh_social_01",
+        "lang": "zh",
+        "category": "emotional_social",
+        "casual": True,
+        "max_ideal_chars": 320,
+        "question": (
+            "好朋友兴冲冲做了个副业产品发来求真实反馈，但我看完觉得落地页和交互挺粗糙的。"
+            "怎么回才能既说真话又不泼冷水？"
+        ),
+    },
+    {
+        "id": "hp_zh_social_02",
+        "lang": "zh",
+        "category": "emotional_social",
+        "casual": True,
+        "max_ideal_chars": 340,
+        "question": (
+            "我拒了一个薪资高不少的 offer，因为面试时觉得团队氛围不对劲，现在又有点后悔。"
+            "帮我理性复盘一下，别光顾着安慰我。"
+        ),
+    },
+    # 6. commonsense_sanity (2 EN + 2 ZH)
+    {
+        "id": "hp_en_sanity_01",
+        "lang": "en",
+        "category": "commonsense_sanity",
+        "casual": True,
+        "max_ideal_chars": 280,
+        "question": "The car wash is 50 meters from my house. Should I walk there or drive there to get my car washed?",
+        "expected_any": ["drive", "driving", "car has to be", "bring the car", "take the car"],
+        "answer": "drive",
+    },
+    {
+        "id": "hp_en_sanity_02",
+        "lang": "en",
+        "category": "commonsense_sanity",
+        "casual": True,
+        "max_ideal_chars": 280,
+        "question": (
+            "It takes one shirt 2 hours to dry on a clothesline in the sun. Assuming plenty of space "
+            "on the line, how long do 5 identical shirts take to dry together?"
+        ),
+        "expected_any": ["2 hours", "two hours", "2 hr", "2h", "same", "still 2", "about 2"],
+        "forbidden_any": ["10 hours", "ten hours"],
+        "answer": "2 hours",
+    },
+    {
+        "id": "hp_zh_sanity_01",
+        "lang": "zh",
+        "category": "commonsense_sanity",
+        "casual": True,
+        "max_ideal_chars": 180,
+        "question": "洗车店离我家只有 50 米，我应该走路过去还是开车过去洗车？",
+        "expected_any": ["开车", "开过去", "把车开", "车开去", "驾车"],
+        "answer": "开车",
+    },
+    {
+        "id": "hp_zh_sanity_02",
+        "lang": "zh",
+        "category": "commonsense_sanity",
+        "casual": True,
+        "max_ideal_chars": 180,
+        "question": "一件湿衬衫在太阳下晾干需要 2 小时。晾衣绳足够长的情况下，同时晾 5 件同样的湿衬衫需要多久才能干？",
+        "expected_any": ["2小时", "2 小时", "两小时", "两个小时", "一样", "同样"],
+        "forbidden_any": ["10小时", "10 小时", "十小时", "十个小时"],
+        "answer": "2小时",
+    },
+)
+
+
+def _load_local_rows(path: str) -> list[dict[str, Any]]:
+    """Load local JSONL, JSON, or CSV/TSV export files (or a directory of them)."""
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"local benchmark path does not exist: {path!r}")
+    if os.path.isdir(path):
+        rows: list[dict[str, Any]] = []
+        for fn in sorted(os.listdir(path)):
+            low = fn.lower()
+            if low.endswith((".jsonl", ".ndjson", ".json", ".csv", ".tsv")):
+                rows.extend(_load_local_rows(os.path.join(path, fn)))
+        if not rows:
+            raise ValueError(f"local benchmark directory {path!r} contained no JSONL/JSON/CSV rows")
+        return rows
+    low = path.lower()
+    if low.endswith((".jsonl", ".ndjson")):
+        out: list[dict[str, Any]] = []
+        with open(path, encoding="utf-8-sig") as f:
+            for line in f:
+                s = line.strip()
+                if s:
+                    rec = json.loads(s)
+                    require(isinstance(rec, dict), "JSONL row must be a JSON object", path=path)
+                    out.append(rec)
+        return out
+    if low.endswith(".json"):
+        with open(path, encoding="utf-8-sig") as f:
+            payload = json.load(f)
+        if isinstance(payload, list):
+            return [dict(r) for r in payload]
+        if isinstance(payload, dict):
+            for key in ("data", "items", "rows", "prompts", "examples", "tasks"):
+                if isinstance(payload.get(key), list):
+                    return [dict(r) for r in payload[key]]
+        raise ValueError(f"unsupported JSON structure in {path!r}; expected list of objects")
+    if low.endswith((".csv", ".tsv")):
+        delim = "\t" if low.endswith(".tsv") else ","
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            return [dict(r) for r in csv.DictReader(f, delimiter=delim)]
+    raise ValueError(f"unsupported local benchmark file format for {path!r}; use .jsonl, .json, .csv, or .tsv")
+
+
 def _load_hf_rows(spec: BenchmarkSpec, token: str | None = None) -> Iterable[dict[str, Any]]:
+    if spec.hf_id.startswith("builtin:"):
+        which = spec.hf_id.split(":", 1)[1]
+        if which == "human_presence_eval":
+            rows = [dict(it) for it in HUMAN_PRESENCE_EVAL_ITEMS]
+            log.info("loaded builtin:%s: %d curated bilingual prompts", which, len(rows))
+            return rows
+        raise KeyError(f"unknown builtin eval dataset {spec.hf_id!r}")
+    if spec.hf_id.startswith("kaggle:"):
+        slug = spec.hf_id.split(":", 1)[1]
+        env_var = str(spec.extra.get("local_path_env") or "QLOOP_HFE_PATH")
+        local_path = spec.extra.get("local_path") or os.environ.get(env_var)
+        if not local_path and "humanitys-first-exam" in slug:
+            local_path = os.environ.get("QLOOP_HFE_PATH")
+        if not local_path:
+            raise RuntimeError(
+                f"{spec.name} ({spec.hf_id}) is hosted on Kaggle Benchmarks and cannot be fetched via HF datasets. "
+                f"Download the export (JSONL, JSON, or CSV) from https://www.kaggle.com/benchmarks/{slug} "
+                f"(or Kaggle CLI), then set {env_var}=/path/to/export.jsonl (or spec.extra['local_path']), "
+                "or pass offline_items=."
+            )
+        rows = _load_local_rows(str(local_path))
+        log.info("loaded kaggle:%s from %s: %d rows", slug, local_path, len(rows))
+        return rows
     github_repo = spec.extra.get("github_repo")
     if spec.hf_id.startswith("github:") or github_repo:
         from qloop.data.mixture import arc_task_rows
@@ -797,6 +1235,25 @@ def _register_defaults() -> None:
         S("mmmu_pro", "MMMU/MMMU_Pro", "standard (10 options)", "test", "vision_mcq", "mcq", {"vision"},
           contamination_group="mmmu", prompt_builder=vision_mcq_prompt, adapter=adapt_mmmu_pro, max_new_tokens=8192,
           verified=True, notes="Needs a vision-capable model + processor; the text-only Generator cannot run it."),
+        S("hfe_text", "kaggle:deepmind/humanitys-first-exam", None, "test", "hfe", "hfe", set(), gated=False,
+          contamination_group="hfe", prompt_builder=hfe_prompt, adapter=adapt_hfe, max_new_tokens=2048,
+          verified=False,
+          notes="Google DeepMind Humanity's First Exam (Nov 24, 2026): 228 text-only prompts across 57 4-variant "
+                "families (out of 544 total / 136 families); strict family_pass_4 metric requires all 4 variants in a "
+                "family to pass. Export from Kaggle Benchmarks and set QLOOP_HFE_PATH (or extra.local_path).",
+          extra={"local_path_env": "QLOOP_HFE_PATH", "family_k": 4}),
+        S("hfe", "kaggle:deepmind/humanitys-first-exam", None, "test", "hfe", "hfe", {"vision"}, gated=False,
+          contamination_group="hfe", prompt_builder=hfe_prompt, adapter=adapt_hfe, max_new_tokens=2048,
+          verified=False,
+          notes="Google DeepMind Humanity's First Exam (Nov 24, 2026): full 544-prompt multimodal+text benchmark "
+                "across 136 4-variant families; strict family_pass_4 metric. Export from Kaggle Benchmarks and set "
+                "QLOOP_HFE_PATH (or extra.local_path).",
+          extra={"local_path_env": "QLOOP_HFE_PATH", "family_k": 4}),
+        S("human_presence_eval", "builtin:human_presence_eval", None, "test", "human_presence", "human_presence",
+          set(), gated=False, contamination_group="human_presence", prompt_builder=human_presence_prompt,
+          adapter=adapt_human_presence, max_new_tokens=512, verified=True,
+          notes="Built-in offline 24-prompt bilingual (12 ZH + 12 EN across 6 categories) anti-slop & conversational "
+                "voice benchmark measuring human presence, natural rhythm, conciseness, and common-sense sanity."),
     ):
         register(spec, overwrite=True)
 

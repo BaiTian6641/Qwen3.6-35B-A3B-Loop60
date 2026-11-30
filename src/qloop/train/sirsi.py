@@ -87,7 +87,7 @@ DEFAULT_SLOP_PATTERNS: tuple[str, ...] = (
     r"\bit(?:'s|\s+is)\s+not\s+(?:just|merely|only)\s+[^.!?\n]{1,48}[,;—–-]\s*it(?:'s|\s+is)\b",
     r"\bhere(?:'s|\s+is)\s+a\s+(?:comprehensive|detailed|complete|thorough)\s+(?:breakdown|overview|guide|analysis)\b",
     r"\blet'?s\s+break\s+(?:this|it)\s+down\s+step[- ]by[- ]step\b",
-    r"(?m)^\s*#{1,4}\s*[✅🎯💡🚀📌✨🔥🌟⚡🔑📋🎉]",
+    r"(?m)^[ \t]*#{1,4}[ \t]*[✅🎯💡🚀📌✨🔥🌟⚡🔑📋🎉]",
     r"\bhope\s+that\s+helps[!.]?\s*(?:let\s+me\s+know|feel\s+free|please\s+let\s+me\s+know|if\s+you)\b",
     r"(?<!i\s)\bhope\s+this\s+helps[!.]?\s*(?:let\s+me\s+know|feel\s+free|if\s+you)\b",
     r"\b(?:please\s+)?(?:do\s+not|don'?t)\s+hesitate\s+to\s+(?:ask|reach\s+out|let\s+me\s+know)\b",
@@ -115,10 +115,13 @@ _ANY_FENCE_BLOCK_RE = re.compile(r"```[\s\S]*?```")
 _DIVIDER_CHARS = frozenset("-=_*#|+:")
 
 _EMOJI_HEADING_RE = re.compile(
-    r"(?m)^\s*(?:"
-    r"#{1,6}\s*[✅🎯💡🚀📌✨🔥🌟⚡🔑📋🎉🔹🔸👉]"
-    r"|(?:[-*•]\s*)?(?:\*\*|__)?[✅🎯💡🚀📌✨🔥🌟⚡🔑📋🎉]\s*(?:\*\*|__)[^*\n]{2,60}(?:\*\*|__)"
-    r"|[✅🎯💡🚀📌✨🔥🌟⚡🔑📋🎉]\s*[^\n]{2,40}[：:]\s*$"
+    r"(?m)^[ \t]*(?:"
+    r"#{1,6}[ \t]*[✅🎯💡🚀📌✨🔥🌟⚡🔑📋🎉🔹🔸👉]"
+    r"|(?:[-*•][ \t]+)?(?:"
+    r"(?:\*\*|__)[ \t]*[✅🎯💡🚀📌✨🔥🌟⚡🔑📋🎉][ \t]*[^*\n]{2,60}(?:\*\*|__)"
+    r"|[✅🎯💡🚀📌✨🔥🌟⚡🔑📋🎉][ \t]*(?:\*\*|__)[^*\n]{2,60}(?:\*\*|__)"
+    r")"
+    r"|[✅🎯💡🚀📌✨🔥🌟⚡🔑📋🎉][ \t]*[^\n]{2,40}[：:][ \t]*$"
     r")"
 )
 _LIST_LINE_RE = re.compile(
@@ -350,11 +353,27 @@ def _detect_loop_onset(text: str, cfg: SIRSIConfig) -> int | None:
                 if len(pos_list) == min_rep:
                     cand_idx = pos_list[1]
             elif n <= 8:
-                # Short n-grams (n <= 8): require contiguous or tightly-clustered bursts so distant
-                # math casework and 10-way MCQ option elimination do not false-positive.
+                # Short n-grams (n <= 8): require contiguous/tightly-clustered bursts OR verbatim
+                # periodic repeats with uniform period in (n, max_period] (closing the 9-11-word
+                # 3x loop gap between n=8 and n=12) so distant math casework and 10-way MCQ option
+                # elimination do not false-positive.
                 tail = pos_list[-min_rep:]
                 gaps = [tail[k + 1] - tail[k] for k in range(len(tail) - 1)]
-                if all(g <= n for g in gaps) or (tail[-1] - tail[0] <= 4 * n and any(g <= n for g in gaps)):
+                max_period = max(11, min((sz for sz in cfg.loop_ngram_sizes if sz > n), default=12) - 1)
+                is_tight = all(g <= n for g in gaps) or (
+                    tail[-1] - tail[0] <= 4 * n and any(g <= n for g in gaps)
+                )
+                is_verbatim_periodic = (
+                    bool(gaps)
+                    and n < gaps[0] <= max_period
+                    and all(g == gaps[0] for g in gaps)
+                    and tail[-1] + gaps[0] <= n_tok
+                    and all(
+                        words[t : t + gaps[0]] == words[tail[0] : tail[0] + gaps[0]]
+                        for t in tail[1:]
+                    )
+                )
+                if is_tight or is_verbatim_periodic:
                     cand_idx = tail[1]
             else:
                 # Longer clause n-grams (n > 8): within loop_window_tokens, require tight spacing on
@@ -500,8 +519,12 @@ def human_presence_metrics(
     else:
         sentence_len_cv = 0.0
 
-    has_sycophantic_opener = _SYCOPHANTIC_OPENER_RE.search(prose[:180]) is not None
-    has_servile_closer = _SERVILE_CLOSER_RE.search(prose[-240:]) is not None
+    has_sycophantic_opener = (
+        _SYCOPHANTIC_OPENER_RE.search(prose_no_code[:180]) is not None if prose_no_code else False
+    )
+    has_servile_closer = (
+        _SERVILE_CLOSER_RE.search(prose_no_code[-240:]) is not None if prose_no_code else False
+    )
 
     score = 0.85
     score -= min(0.55, 0.14 * float(slop_count))

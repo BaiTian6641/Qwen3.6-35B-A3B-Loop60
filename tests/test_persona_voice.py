@@ -250,6 +250,22 @@ def test_human_presence_metrics_code_fence_safety_and_burstiness_rhythm():
     assert mc["slop_count"] == 0
     assert mc["human_presence_score"] >= 0.90
 
+    # Leading/trailing fenced code blocks containing slop openers/closers must NOT leak into prose flags
+    fenced_opener_closer = (
+        "```python\n"
+        'PROMPT = "Certainly! Great question!"\n'
+        "```\n\n"
+        "Use `apply_persona(msgs, 'raw')` for official benchmarks.\n\n"
+        "```python\n"
+        'CLOSER = "Hope this helps! Feel free to ask."\n'
+        "```"
+    )
+    mf = human_presence_metrics(fenced_opener_closer)
+    assert mf["has_sycophantic_opener"] is False
+    assert mf["has_servile_closer"] is False
+    assert mf["slop_count"] == 0
+    assert mf["human_presence_score"] >= 0.90
+
     # Natural varied rhythm outscores robotically uniform cadence + bullet-wall formatting
     varied = (
         "Cut the learning rate in half. "

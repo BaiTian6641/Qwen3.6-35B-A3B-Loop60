@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import time
 from typing import Any
 
 import pytest
@@ -197,6 +198,34 @@ def test_detect_loop_onset_windowed_avoids_math_casework_and_mcq_false_positives
     assert TAG_LOOP_DEGENERATION in res_parity.tags
     assert res_parity.loop_onset_char is not None
 
+    # 4b. Verbatim 3x periodic loops of length 9, 10, and 11 words (both tail and mid-text) MUST be caught,
+    #     while uniform-gap bullet enumerations with differing items MUST NOT false-positive.
+    for period_phrase in (
+        "Let us check the quadratic sign constraint right now. ",              # 9 words
+        "Let us check the quadratic sign constraint very carefully now. ",     # 10 words
+        "Let us recheck the quadratic sign constraint on this interval now. ", # 11 words
+    ):
+        prefix = "Initial setup: "
+        # Short-prefixed tail loop
+        tail_loop = prefix + period_phrase * 3
+        r_tail = detect_pathologies(tail_loop, reward=0.0)
+        assert TAG_LOOP_DEGENERATION in r_tail.tags
+        assert r_tail.loop_onset_char == len(prefix) + len(period_phrase)
+        # Mid-text loop followed by unique recovery prose
+        mid_loop = prefix + period_phrase * 3 + " ".join(f"tail_{k}" for k in range(40))
+        r_mid = detect_pathologies(mid_loop, reward=0.0)
+        assert TAG_LOOP_DEGENERATION in r_mid.tags
+        assert r_mid.loop_onset_char == len(prefix) + len(period_phrase)
+
+    # Uniform gap=10 bullet enumeration with differing case indices must NOT false-positive
+    die_enum = (
+        "- **17**: Not possible, since max die value is 6.\n"
+        "- **18**: Not possible, since max die value is 6.\n"
+        "- **19**: Not possible, since max die value is 6.\n"
+        "- **20**: Requires digit 0, so impossible."
+    )
+    assert TAG_LOOP_DEGENERATION not in detect_pathologies(die_enum, reward=1.0).tags
+
     # 5. Config validation for loop_window_tokens.
     assert SIRSIConfig().loop_window_tokens == 256
     assert SIRSIConfig.from_dict({"loop_window_tokens": 128}).loop_window_tokens == 128
@@ -250,6 +279,40 @@ def test_detect_pathologies_bilingual_en_zh_antislop_and_legacy_parity():
     m_slop = human_presence_metrics(zh_modern)
     assert m_clean["slop_count"] == 0 and m_slop["slop_count"] >= 7
     assert m_clean["human_presence_score"] > m_slop["human_presence_score"] + 0.5
+
+
+def test_antislop_and_human_presence_linear_on_newline_spam_and_crossline_safe():
+    # Regression (#938): newline-spam rollout must stay O(N) (no quadratic regex backtracking)
+    # and cross-line "###\n✅ ..." must NOT false-positive as an emoji heading.
+    newline_spam = "start" + ("\n" * 20000) + "end"
+    t0 = time.perf_counter()
+    p_spam = detect_pathologies(newline_spam, reward=0.0)
+    m_spam = human_presence_metrics(newline_spam)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.5, f"regex backtracking detected: elapsed={elapsed:.3f}s"
+    assert TAG_AI_SLOP not in p_spam.tags
+    assert m_spam["emoji_heading_count"] == 0
+
+    crossline = "###\n✅ all tests pass cleanly without issues."
+    p_cross = detect_pathologies(crossline, reward=1.0)
+    m_cross = human_presence_metrics(crossline)
+    assert TAG_AI_SLOP not in p_cross.tags
+    assert m_cross["emoji_heading_count"] == 0
+
+    bold_emoji_heading = "**💡 Core Takeaway**\nKeep the window local."
+    assert human_presence_metrics(bold_emoji_heading)["emoji_heading_count"] == 1
+
+    # Code-fence closer/opener isolation: strings inside fenced code blocks never leak into opener/closer flags.
+    trailing_code = (
+        "Use a sliding window of 256 tokens so distant cases stay clean.\n\n"
+        "```python\n"
+        'MSG = "Hope this helps! Feel free to ask if you have any more questions."\n'
+        "```"
+    )
+    m_code = human_presence_metrics(trailing_code)
+    assert m_code["has_servile_closer"] is False
+    assert m_code["slop_count"] == 0
+    assert m_code["human_presence_score"] >= 0.90
 
 
 # ============================================================================ unlikelihood loss & span mask

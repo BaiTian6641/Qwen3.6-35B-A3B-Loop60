@@ -768,14 +768,33 @@ def test_s5_fuse_a_engram_guard_g4_stage_config() -> None:
     assert cfg.run.name == "s5_fuse_a_engram_guard_g4"
     assert cfg.model.name == "unsloth/Qwen3.6-35B-A3B-NVFP4"
 
-    # Builds on `runs/s2_v4_opt_ab_loop_unlock` (64L d=2)
-    assert cfg.train.init_from == "runs/s2_v4_opt_ab_loop_unlock"
+    # Builds on winning Stage U1 `v2@300` (`runs/s2_v4_opt_ab_loop_unlock_v2`, 64L d=2)
+    assert cfg.train.init_from == "runs/s2_v4_opt_ab_loop_unlock_v2"
+    assert cfg.train.steps == 300
+    assert cfg.train.micro_batch == 2
+    assert cfg.train.grad_accum == 4
+    assert cfg.train.prefetch_batches == 16
+    assert cfg.train.log_every == 5
+    assert cfg.train.ckpt_every == 50
+    assert cfg.train.eval_every == 50
     assert cfg.loop.enabled is True
     assert cfg.loop.prelude_end == 12
     assert cfg.loop.core_end == 36
     assert cfg.loop.num_passes == 2
     assert cfg.loop.target_virtual_layers == 64
+    assert list(cfg.loop.bridge_init) == pytest.approx([0.05, 0.80, 0.15])
+    assert cfg.loop.bridge_anchor_max_start == pytest.approx(0.40)
+    assert cfg.loop.bridge_anchor_max_end == pytest.approx(0.40)
+    assert cfg.loop.bridge_anchor_aux_weight == pytest.approx(0.05)
+    assert cfg.loop.gate_floor_start == pytest.approx(0.02)
+    assert cfg.loop.gate_floor_end == pytest.approx(0.02)
+    assert cfg.loop.gate_init == pytest.approx(-2.0)
+    assert cfg.loop.capture_pass_hiddens is False
+    assert cfg.loop.checkpoint_every == 2
+    assert cfg.loop.checkpoint_coda is False
     assert cfg.gdn2.enabled is True
+    assert cfg.gdn2.checkpoint_segments is False
+    assert cfg.gdn2.fla_segment_len == 0
     assert cfg.lsa.enabled is True
     assert cfg.experts.enabled is False
 
@@ -822,11 +841,49 @@ def test_s5_fuse_a_engram_guard_g4_stage_config() -> None:
     assert mcfg.engram.use_aux_free_balance is True
     assert mcfg.engram.scope_threshold == pytest.approx(0.55)
 
-    # Data sources clean-room check
-    src_names = [s["name"] for s in cfg.data.sources]
-    assert not any("opus46" in n.lower() for n in src_names)
+    # Data sources clean-room check (8K packing + human-voice/reasoning mix + full Nov-2026 decontamination)
+    from qloop.data.mixture import resolve_source_spec
+    from qloop.data.registry import eval_specs_for_group
+
+    assert cfg.data.seq_len == 8192
+    src_weights = {s["name"]: float(s["weight"]) for s in cfg.data.sources}
+    assert src_weights == {
+        "aya_human_zh_en": pytest.approx(0.30),
+        "nemotron_chat": pytest.approx(0.20),
+        "nemotron_post": pytest.approx(0.20),
+        "openthoughts3": pytest.approx(0.15),
+        "finepdfs_mix": pytest.approx(0.15),
+    }
+    assert not any("opus46" in n.lower() for n in src_weights)
+    for src in cfg.data.sources:
+        spec = resolve_source_spec(dict(src))
+        assert spec.role in ("sft", "pretrain")
     assert sum(float(s["weight"]) for s in cfg.data.sources) == pytest.approx(1.0)
     assert math.isclose(sum(float(s["weight"]) for s in cfg.data.sources), 1.0, abs_tol=1e-9)
+
+    expected_decontam_groups = [
+        "aime_2026",
+        "hmmt_2026",
+        "apex_math",
+        "gpqa",
+        "hle",
+        "livecodebench",
+        "terminal_bench",
+        "hfe",
+        "human_presence",
+        "mmlu_pro",
+        "frames",
+        "mrcr",
+        "browsecomp",
+        "arc_agi_2",
+        "kernelbench",
+    ]
+    assert cfg.data.decontaminate.enabled is True
+    assert cfg.data.decontaminate.ngram == 13
+    assert cfg.data.decontaminate.on_missing == "warn"
+    assert list(cfg.data.decontaminate.groups) == expected_decontam_groups
+    for g in expected_decontam_groups:
+        assert eval_specs_for_group(g), f"missing eval specs for decontamination group {g!r}"
     assert list(cfg.eval_quick.depths) == [1, 2]
 
     # Direct `EngramMountConfig.from_dict(cfg["engram"])` ignores pipeline-only `wise_*` metadata

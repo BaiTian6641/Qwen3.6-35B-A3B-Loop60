@@ -357,9 +357,30 @@ def _hf_rows(spec: DatasetSpec, seed: int, epoch: int, skip: int, streaming: boo
         yield from ds
 
 
-def raw_rows(spec: DatasetSpec, seed: int, epoch: int, skip: int = 0, src_cfg: dict[str, Any] | None = None,
-             streaming: bool = True) -> Iterator[dict[str, Any]]:
-    """Raw rows of one epoch starting at raw position `skip` (deterministic for (seed, epoch))."""
+def _normalize_language_filter(spec: DatasetSpec) -> set[str] | None:
+    """Return lowercased stripped language names when `spec.language_filter` is non-empty, else None."""
+    if not spec.language_filter:
+        return None
+    allowed = {str(lang).strip().lower() for lang in spec.language_filter if str(lang).strip()}
+    return allowed or None
+
+
+def _row_matches_language(row: Any, spec: DatasetSpec, allowed: set[str] | None = None) -> bool:
+    """Return True if no language filter is active or `row[spec.language_field]` matches (case-insensitive)."""
+    eff_allowed = _normalize_language_filter(spec) if allowed is None else allowed
+    if not eff_allowed:
+        return True
+    if not isinstance(row, dict):
+        return False
+    val = row.get(spec.language_field)
+    if val is None:
+        return False
+    return str(val).strip().lower() in eff_allowed
+
+
+def _iter_raw_rows(spec: DatasetSpec, seed: int, epoch: int, skip: int = 0, src_cfg: dict[str, Any] | None = None,
+                   streaming: bool = True) -> Iterator[dict[str, Any]]:
+    """Unfiltered raw rows of one epoch starting at raw position `skip` (deterministic for (seed, epoch))."""
     cfg = src_cfg or {}
     if spec.kind == "builtin":
         n = int(cfg.get("toy_rows", 512))
@@ -379,6 +400,27 @@ def raw_rows(spec: DatasetSpec, seed: int, epoch: int, skip: int = 0, src_cfg: d
         return
     yield from _hf_rows(spec, seed, epoch, skip, streaming, int(cfg.get("shuffle_buffer", 10_000)),
                         cfg.get("token") or os.environ.get("HF_TOKEN"))
+
+
+def raw_rows(spec: DatasetSpec, seed: int, epoch: int, skip: int = 0, src_cfg: dict[str, Any] | None = None,
+             streaming: bool = True) -> Iterator[dict[str, Any]]:
+    """Raw rows of one epoch starting at raw position `skip` (deterministic for (seed, epoch)).
+
+    When `spec.language_filter` is non-empty, only rows matching `spec.language_field` (case-insensitive,
+    whitespace-stripped) are yielded, and `skip` advances over the filtered stream so cursor resume stays exact.
+    """
+    allowed = _normalize_language_filter(spec)
+    if allowed is None:
+        yield from _iter_raw_rows(spec, seed, epoch, skip, src_cfg, streaming)
+        return
+    rows = (
+        row
+        for row in _iter_raw_rows(spec, seed, epoch, 0, src_cfg, streaming)
+        if _row_matches_language(row, spec, allowed)
+    )
+    if skip > 0:
+        rows = itertools.islice(rows, skip, None)
+    yield from rows
 
 
 SPLIT_ROLES = ("all", "train", "eval")
@@ -469,12 +511,18 @@ def make_source_factory(spec: DatasetSpec, seed: int, drops: DropCounter, src_cf
         in_eval = doc_holdout_bucket(_raw_row_holdout_key(row, spec.name, idx), eff_mod) < eff_eval_buckets
         return in_eval if eff_role == "eval" else (not in_eval)
 
+    lang_allow = _normalize_language_filter(spec)
+
     def factory(epoch: int, resume_from: tuple[int, int] | None = None) -> Iterator[Example]:
         start = 0 if resume_from is None else int(resume_from[0])
         rows = raw_rows(spec, seed, epoch, skip=start, src_cfg=cfg, streaming=streaming)
         for idx, row in enumerate(rows, start=start):
             if max_rows is not None and idx >= max_rows:
                 return
+            if lang_allow is not None and not _row_matches_language(row, spec, lang_allow):
+                if _raw_drop_in_split(row, idx):
+                    drops.drop(spec.name, "language_filtered", idx, "")
+                continue
             try:
                 exs = normalize_row(row, spec, idx)
             except RowFormatError as e:

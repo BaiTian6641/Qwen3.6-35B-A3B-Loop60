@@ -340,3 +340,130 @@ def test_rl_task_normalizers():
     assert ot["prompt"] == "Do the task." and "task/instruction.md" in ot["meta"]["files"]
     with pytest.raises(RowFormatError, match="kernelbench_train"):
         normalize_rl_task({"code": "x"}, get_spec("kernelbench_train"), 3)
+
+
+# ----------------------------------------------------------------------------- human-dialogue & language_filter
+
+def test_aya_human_zh_en_and_nemotron_chat_specs_and_adapters():
+    aya = get_spec("aya_human_zh_en")
+    assert aya.hf_id == "CohereForAI/aya_dataset"
+    assert aya.split == "train"
+    assert aya.role == "sft"
+    assert aya.format == "prompt_response"
+    assert aya.license == "apache-2.0"
+    assert aya.stages == ["sft", "voice", "engram"]
+    assert aya.require_reasoning is False
+    assert aya.fields == {"prompt": "inputs", "response": "targets"}
+    assert aya.language_filter == ["Simplified Chinese", "English"]
+    assert aya.language_field == "language"
+    assert aya.verified is True
+
+    (ex_zh,) = normalize_row(
+        {
+            "inputs": "用一句话解释瑞利散射。",
+            "targets": "短波长的蓝光更容易被大气分子向各个方向散射，因此天空呈蓝色。",
+            "language": "Simplified Chinese",
+        },
+        aya,
+        0,
+    )
+    assert ex_zh.kind == "chat"
+    assert [m["role"] for m in ex_zh.messages] == ["user", "assistant"]
+    assert ex_zh.messages[0]["content"] == "用一句话解释瑞利散射。"
+    assert "瑞利散射" not in ex_zh.messages[1]["content"] and "蓝色" in ex_zh.messages[1]["content"]
+    assert ex_zh.messages[1]["reasoning"] is None
+    assert validate_example(ex_zh, aya) is None
+
+    (ex_en,) = normalize_row(
+        {"inputs": "How do I brew pour-over coffee?", "targets": "Use medium-fine grounds and pour in slow circles."},
+        aya,
+        1,
+    )
+    assert ex_en.messages[0]["content"] == "How do I brew pour-over coffee?"
+    assert ex_en.messages[1]["content"] == "Use medium-fine grounds and pour in slow circles."
+    assert validate_example(ex_en, aya) is None
+
+    nem_chat = get_spec("nemotron_chat")
+    assert nem_chat.hf_id == "nvidia/Llama-Nemotron-Post-Training-Dataset"
+    assert nem_chat.config == "SFT"
+    assert nem_chat.split == "chat"
+    assert nem_chat.role == "sft"
+    assert nem_chat.format == "nemotron"
+    assert nem_chat.license == "cc-by-4.0"
+    assert nem_chat.stages == ["sft", "voice", "engram"]
+    assert nem_chat.require_reasoning is False
+    assert nem_chat.drop_system_prompts == ["detailed thinking on", "detailed thinking off"]
+    assert nem_chat.verified is True
+
+    # Unlike nemotron_post, nemotron_chat accepts reasoning="off" conversational rows and strips control system prompts
+    (ex_chat_off,) = normalize_row(
+        {
+            "input": [{"role": "user", "content": "Give me a quick weekend dinner idea."}],
+            "output": "Pan-seared salmon with roasted asparagus and lemon.",
+            "reasoning": "off",
+            "system_prompt": "detailed thinking off",
+        },
+        nem_chat,
+        0,
+    )
+    assert [m["role"] for m in ex_chat_off.messages] == ["user", "assistant"]
+    assert ex_chat_off.messages[1]["content"] == "Pan-seared salmon with roasted asparagus and lemon."
+    assert ex_chat_off.messages[1]["reasoning"] is None
+    assert validate_example(ex_chat_off, nem_chat) is None
+
+    (ex_chat_on,) = normalize_row(
+        {
+            "input": [{"role": "user", "content": "Compare tea and coffee."}],
+            "output": "<think>\nKeep it concise.\n</think>\n\nTea has L-theanine; coffee has more caffeine.",
+            "reasoning": "on",
+            "system_prompt": "detailed thinking on",
+        },
+        nem_chat,
+        1,
+    )
+    assert [m["role"] for m in ex_chat_on.messages] == ["user", "assistant"]
+    assert ex_chat_on.messages[1]["reasoning"] == "Keep it concise."
+    assert ex_chat_on.messages[1]["content"] == "Tea has L-theanine; coffee has more caffeine."
+    assert validate_example(ex_chat_on, nem_chat) is None
+
+
+def test_language_filter_in_raw_rows_and_source_factory(monkeypatch):
+    import qloop.data.mixture as mix_mod
+
+    aya = get_spec("aya_human_zh_en")
+    sample_rows = [
+        {"inputs": "bn prompt", "targets": "bn target", "language": "Bengali"},
+        {"inputs": "你好", "targets": "你好！有什么可以帮你？", "language": "Simplified Chinese"},
+        {"inputs": "missing lang", "targets": "dropped"},
+        {"inputs": "What is new?", "targets": "Not much, just testing.", "language": "  english "},
+        {"inputs": "bn2", "targets": "bn2 ans", "language": "bengali"},
+        {"inputs": "再见", "targets": "保重！", "language": "SIMPLIFIED CHINESE"},
+    ]
+
+    # 1) Direct `raw_rows` filtering + exact `skip` cursor semantics over the filtered stream
+    monkeypatch.setattr(mix_mod, "_hf_rows", lambda *_a, **_kw: iter(sample_rows))
+    kept_all = list(mix_mod.raw_rows(aya, seed=0, epoch=0, skip=0, src_cfg={"shuffle_buffer": 0}, streaming=False))
+    assert [r["inputs"] for r in kept_all] == ["你好", "What is new?", "再见"]
+    assert all(str(r["language"]).strip().lower() in {"simplified chinese", "english"} for r in kept_all)
+
+    kept_skip1 = list(mix_mod.raw_rows(aya, seed=0, epoch=0, skip=1, src_cfg={"shuffle_buffer": 0}, streaming=False))
+    assert [r["inputs"] for r in kept_skip1] == ["What is new?", "再见"]
+
+    # 2) `make_source_factory` with real `raw_rows` + exact resume_from cursor
+    drops = DropCounter()
+    fac = mix_mod.make_source_factory(aya, seed=0, drops=drops, src_cfg={"shuffle_buffer": 0}, streaming=False)
+    exs = list(fac(0))
+    assert [e.messages[0]["content"] for e in exs] == ["你好", "What is new?", "再见"]
+    assert [e.row_index for e in exs] == [0, 1, 2]
+    resumed = list(fac(0, resume_from=(1, 0)))
+    assert [e.messages[0]["content"] for e in resumed] == ["再见"]
+    assert [e.row_index for e in resumed] == [2]
+
+    # 3) `make_source_factory` also guards when `raw_rows` is monkeypatched with unfiltered rows
+    monkeypatch.setattr(mix_mod, "raw_rows", lambda *_a, **_kw: iter(sample_rows))
+    drops_guard = DropCounter()
+    fac_guard = mix_mod.make_source_factory(aya, seed=0, drops=drops_guard, streaming=False)
+    exs_guard = list(fac_guard(0))
+    assert [e.messages[0]["content"] for e in exs_guard] == ["你好", "What is new?", "再见"]
+    assert drops_guard.summary()["aya_human_zh_en"]["kept"] == 3
+    assert drops_guard.summary()["aya_human_zh_en"]["language_filtered"] == 3

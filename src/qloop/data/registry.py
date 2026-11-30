@@ -49,6 +49,8 @@ class DatasetSpec:
     fields: dict[str, str] = field(default_factory=dict)   # column overrides, e.g. {"prompt": "query"}
     text_fields: list[str] = field(default_factory=list)   # eval: columns holding benchmark text
     drop_system_prompts: list[str] = field(default_factory=list)  # exact system prompts to strip
+    language_filter: list[str] = field(default_factory=list)  # keep only matching languages (case-insensitive)
+    language_field: str = "language"     # column checked by `language_filter`
     data_files: Any = None               # passed to load_dataset (local / non-standard layouts)
     min_chars: int = 1                   # pretrain: drop shorter docs
     revision: str | None = None          # optional HF git tag/commit (only forwarded when not None)
@@ -150,6 +152,21 @@ _SPECS: list[DatasetSpec] = [
         drop_system_prompts=_THINK_SYS, verified=True,
         notes="input(messages)+output(<think> inline)+reasoning on/off; also splits chat/safety and config RL. "
               "Llama-Nemotron 'detailed thinking on/off' system prompts are stripped.",
+    ),
+    DatasetSpec(
+        "aya_human_zh_en", "CohereForAI/aya_dataset", split="train", role="sft", format="prompt_response",
+        license="apache-2.0", stages=["sft", "voice", "engram"], require_reasoning=False,
+        fields={"prompt": "inputs", "response": "targets"},
+        language_filter=["Simplified Chinese", "English"], language_field="language", verified=True,
+        notes="100% human-written EN+ZH conversational pairs (3,038 Simplified Chinese + 3,944 English = 6,982 pairs, "
+              "zero synthetic GPT slop); filtered via language_filter on the `language` column.",
+    ),
+    DatasetSpec(
+        "nemotron_chat", "nvidia/Llama-Nemotron-Post-Training-Dataset", config="SFT", split="chat",
+        role="sft", format="nemotron", license="cc-by-4.0", stages=["sft", "voice", "engram"],
+        require_reasoning=False, drop_system_prompts=_THINK_SYS, verified=True,
+        notes="General conversational chat split of Llama-Nemotron-Post-Training-Dataset (SFT/chat); "
+              "accepts both reasoning on/off turns with 'detailed thinking on/off' control system prompts stripped.",
     ),
     DatasetSpec(
         "arc_agi2_train", "github:arcprize/ARC-AGI-2", split="training", role="sft", format="arc_agi",

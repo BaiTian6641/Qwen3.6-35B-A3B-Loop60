@@ -574,9 +574,16 @@ class GRPOTrainer:
         chat_template_kwargs: dict[str, Any] | None = (
             {"enable_thinking": bool(eth)} if eth is not None else None
         )
-        self.gen = Generator(self.stack.model, self.stack.tokenizer, loop_controller=self.stack.loop,
-                             max_context=self.rl.get("max_context"),
-                             chat_template_kwargs=chat_template_kwargs)
+        self.gen = Generator(
+            self.stack.model,
+            self.stack.tokenizer,
+            loop_controller=self.stack.loop,
+            unpadded_batched_decode=bool(self.rl.get("unpadded_batched_decode", True)),
+            use_cuda_graphs=self.rl.get("use_cuda_graphs", None),
+            static_cache_max_len=self.rl.get("static_cache_max_len", None),
+            max_context=self.rl.get("max_context"),
+            chat_template_kwargs=chat_template_kwargs,
+        )
         self.sampler = TaskSampler(load_rl_tasks(self.rl, self.seed), self.seed)
         self.teacher = TeacherClient(self.rl["teacher"]) if (self.rl.get("teacher") or {}).get("base_url") else None
         self.sirsi = SIRSIConfig.from_dict(self.rl.get("sirsi"))
@@ -817,6 +824,7 @@ class GRPOTrainer:
             gen_extra["return_logprobs"] = True
             if self.temperature > 0.0:
                 gen_extra["logprob_temperature"] = self.temperature
+        self.stack.model.eval()
         with stage("rl:rollout"):
             outs = self.gen.generate([t.prompt for t in tasks], max_new_tokens=int(rl.get("max_new_tokens", 1024)),
                                      temperature=self.temperature, top_p=float(rl.get("top_p", 1.0)), n=g,
@@ -1368,6 +1376,7 @@ class GRPOTrainer:
             b = {"name": entry} if isinstance(entry, str) else dict(entry)
             b_name = str(b["name"])
             b_weight = float(b.get("weight", 1.0))
+            self.stack.model.eval()
             summ = run_benchmark(b_name, self.gen, limit=b.get("limit"), depths=[depth],
                                  n_samples=int(b.get("n_samples", 1)), max_new_tokens=b.get("max_new_tokens"),
                                  out_dir=gate_dir, offline_items=b.get("offline_items"), seed=int(b.get("seed", 0)))
@@ -1523,6 +1532,8 @@ class GRPOTrainer:
                     expert_delta_scale=sc,
                     prior_stack_meta=smeta,
                 )
+                if hasattr(self.gen, "clear_cuda_graphs"):
+                    self.gen.clear_cuda_graphs()
                 if isinstance(restored, Mapping):
                     require(
                         int(restored.get("trainable", 0)) > 0,

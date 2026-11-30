@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -17,7 +19,9 @@ import torch.nn.functional as F
 from torch import nn
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from qloop.eval.generate import Generator
+from qloop.config import load_config
+from qloop.debug import setup_run
+from qloop.eval.generate import Generator, GenOut
 from qloop.eval.testing import ByteTokenizer
 from qloop.infer.engine import (
     CUDAGraphDecodeRunner,
@@ -36,8 +40,11 @@ from qloop.infer.engine import (
 )
 from qloop.model import lsa as lsa_mod
 from qloop.model import quant_autograd as qa
+from qloop.model.gdn2 import GDN2Config
 from qloop.model.loop import LoopController, LoopSpec, SharedKVView, apply_loop
 from qloop.model.toy import ToyConfig, ToyForCausalLM, ToyHybridCache, build_toy
+from qloop.train.optim import FusedStepOptimizer
+from qloop.train.rl import GRPOTrainer
 
 _FP8_DTYPE = getattr(torch, "float8_e4m3fn", torch.int8)
 
@@ -1540,6 +1547,7 @@ def test_resolve_triton_nvfp4_gs_zero_h2d_and_capture_slot_traceback(
     monkeypatch.setattr(torch.cuda, "Stream", _boom_stream)
 
     runner = CUDAGraphDecodeRunner(_FakeTextModel(), None, step_fn=lambda *a: None)  # type: ignore[arg-type]
+    monkeypatch.setattr(logging.getLogger("qloop"), "propagate", True)
     with caplog.at_level(logging.WARNING, logger="qloop"):
         slot = runner._capture_slot(
             (1, 1, 64, "native"),
@@ -1704,3 +1712,368 @@ def test_cuda_graph_capture_w2_triton_moe_nvfp4_and_fp8() -> None:
             assert torch.allclose(alt_out, base_out, atol=5e-3, rtol=5e-3), (
                 f"{alt_name} vs nvfp4_cuda_tensor step={step_i}: max_abs={(alt_out - base_out).abs().max().item():.6f}"
             )
+
+
+# ============================================================================ 6. Stage U2 RL CUDAGraph wiring & updates
+
+
+def _rl_cudagraph_toy_cfg(
+    *,
+    unpadded_batched_decode: bool | None = None,
+    use_cuda_graphs: bool | None = None,
+    static_cache_max_len: int | None = None,
+    include_gate: bool = False,
+) -> dict[str, Any]:
+    rl_cfg: dict[str, Any] = {
+        "enable_thinking": False,
+        "tasks": [
+            {
+                "source": "inline",
+                "name": "m",
+                "verifier": "scorer:math",
+                "items": [{"id": "q0", "prompt": "Compute 3+4.", "answer": "7"}],
+            }
+        ],
+        "group_size": 2,
+        "prompts_per_step": 1,
+        "max_new_tokens": 6,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "micro_batch_seqs": 2,
+        "kl_coef": 0.02,
+        "kl_ref_mode": "d1_frozen",
+        "rollout_depth": 2,
+        "overlong": {"enabled": False},
+        "sirsi": {"enabled": False},
+        "gate": (
+            {
+                "mode": "aggregate",
+                "depth": 2,
+                "rollback": True,
+                "benchmarks": [{"name": "aime_2026", "limit": 2, "max_new_tokens": 4}],
+            }
+            if include_gate
+            else {}
+        ),
+    }
+    if unpadded_batched_decode is not None:
+        rl_cfg["unpadded_batched_decode"] = unpadded_batched_decode
+    if use_cuda_graphs is not None:
+        rl_cfg["use_cuda_graphs"] = use_cuda_graphs
+    if static_cache_max_len is not None:
+        rl_cfg["static_cache_max_len"] = static_cache_max_len
+    return {
+        "seed": 11,
+        "stage": "u2_rl_cg_unit",
+        "model": {"name": "toy", "dtype": "float32", "device_map": "cpu", "toy": {"seed": 11}},
+        "loop": {
+            "enabled": True,
+            "prelude_end": 4,
+            "core_end": 12,
+            "num_passes": 2,
+            "target_virtual_layers": 24,
+            "kv_share": True,
+            "gate_init": -2.0,
+            "gate_mode": "softplus_floor",
+            "gate_floor_start": 0.02,
+            "gate_floor_end": 0.02,
+            "checkpoint": False,
+            "train_pass_probs": [0.0, 1.0],
+        },
+        "train": {
+            "steps": 2,
+            "ckpt_every": 10,
+            "train_loop_adapters": True,
+            "trainable": [],
+            "allowed_groups": ["loop_adapters"],
+            "optim": {"lr": 2.0e-5, "fused": False, "impl": "builtin", "warmup_steps": 1},
+        },
+        "rl": rl_cfg,
+    }
+
+
+def test_grpo_trainer_cudagraph_wiring_eval_mode_rollback_and_u2_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Default wiring: unpadded_batched_decode=True, use_cuda_graphs follows QLOOP_W3_CUDA_GRAPHS when None
+    monkeypatch.delenv("QLOOP_W3_CUDA_GRAPHS", raising=False)
+    rd_default = str(tmp_path / "rl_default")
+    setup_run(rd_default, level=1)
+    tr_default = GRPOTrainer(_rl_cudagraph_toy_cfg(), rd_default)
+    try:
+        assert tr_default.gen.unpadded_batched_decode is True
+        assert tr_default.gen.use_cuda_graphs is False
+        assert tr_default.gen.static_cache_max_len is None
+    finally:
+        tr_default.pool.shutdown(wait=False)
+
+    monkeypatch.setenv("QLOOP_W3_CUDA_GRAPHS", "1")
+    rd_env = str(tmp_path / "rl_env")
+    setup_run(rd_env, level=1)
+    tr_env = GRPOTrainer(_rl_cudagraph_toy_cfg(), rd_env)
+    try:
+        assert tr_env.gen.unpadded_batched_decode is True
+        assert tr_env.gen.use_cuda_graphs is True
+    finally:
+        tr_env.pool.shutdown(wait=False)
+
+    monkeypatch.setenv("QLOOP_W3_CUDA_GRAPHS", "0")
+    rd_true = str(tmp_path / "rl_explicit_true")
+    setup_run(rd_true, level=1)
+    tr_true = GRPOTrainer(_rl_cudagraph_toy_cfg(use_cuda_graphs=True, static_cache_max_len=512), rd_true)
+    try:
+        assert tr_true.gen.unpadded_batched_decode is True
+        assert tr_true.gen.use_cuda_graphs is True
+        assert tr_true.gen.static_cache_max_len == 512
+    finally:
+        tr_true.pool.shutdown(wait=False)
+    monkeypatch.setenv("QLOOP_W3_CUDA_GRAPHS", "1")
+
+    # 2. Explicit overrides wire cleanly into self.gen
+    rd_explicit = str(tmp_path / "rl_explicit")
+    setup_run(rd_explicit, level=1)
+    tr_exp = GRPOTrainer(
+        _rl_cudagraph_toy_cfg(
+            unpadded_batched_decode=False,
+            use_cuda_graphs=False,
+            static_cache_max_len=256,
+            include_gate=True,
+        ),
+        rd_explicit,
+    )
+    try:
+        assert tr_exp.gen.unpadded_batched_decode is False
+        assert tr_exp.gen.use_cuda_graphs is False
+        assert tr_exp.gen.static_cache_max_len == 256
+
+        # 3. rollout() explicitly calls model.eval() BEFORE self.gen.generate(...)
+        rollout_training_states: list[bool] = []
+        fake_outs = [
+            [
+                GenOut("\\boxed{7}", [20, 21], logprobs=[-0.5, -0.5]),
+                GenOut("\\boxed{9}", [30, 31], logprobs=[-0.5, -0.5]),
+            ]
+        ]
+
+        def _spy_generate(prompts: Any, **_kw: Any) -> list[list[GenOut]]:
+            rollout_training_states.append(bool(tr_exp.stack.model.training))
+            return fake_outs
+
+        monkeypatch.setattr(tr_exp.gen, "encode_prompt", lambda _p, **_kw: [10, 11])
+        monkeypatch.setattr(tr_exp.gen, "generate", _spy_generate)
+
+        tr_exp.stack.model.train()
+        assert tr_exp.stack.model.training is True
+        tr_exp.rollout()
+        assert rollout_training_states == [False], "rollout() must call model.eval() before self.gen.generate()"
+        assert tr_exp.stack.model.training is False
+
+        # 4. gate() calls model.eval() BEFORE run_benchmark(...) AND clears CUDA graphs on rollback
+        import qloop.eval.runners as runners_mod
+
+        gate_training_states: list[bool] = []
+        gate_scores = iter([1.0, 0.0])
+
+        def _fake_run_benchmark(name: str, _gen: Any, **_kw: Any) -> dict[str, Any]:
+            gate_training_states.append(bool(tr_exp.stack.model.training))
+            return {
+                "benchmark": name,
+                "depths": {"2": {"mean_score": next(gate_scores), "mean_completion_tokens": 16.0}},
+            }
+
+        clear_calls = {"n": 0}
+        orig_clear = tr_exp.gen.clear_cuda_graphs
+
+        def _spy_clear() -> None:
+            clear_calls["n"] += 1
+            orig_clear()
+
+        monkeypatch.setattr(runners_mod, "run_benchmark", _fake_run_benchmark)
+        monkeypatch.setattr(tr_exp.gen, "clear_cuda_graphs", _spy_clear)
+
+        tr_exp.stack.model.train()
+        g0 = tr_exp.gate()
+        assert g0["gate/decision"] == "promoted"
+        assert clear_calls["n"] == 0
+
+        tr_exp.step = 1
+        tr_exp.stack.model.train()
+        g1 = tr_exp.gate()
+        assert str(g1["gate/decision"]).startswith("rolled back")
+        assert gate_training_states == [False, False], "gate() must call model.eval() before run_benchmark()"
+        assert clear_calls["n"] == 1, "gate rollback must invoke self.gen.clear_cuda_graphs() after restore_checkpoint"
+    finally:
+        tr_exp.pool.shutdown(wait=False)
+
+    # 5. Shipped Stage U2 config (`configs/stages/s4_fuse_a_d2_rl.yaml`) loads cleanly with aligned U1 v2 + W3.3 fields
+    cfg_path = Path(__file__).resolve().parents[1] / "configs" / "stages" / "s4_fuse_a_d2_rl.yaml"
+    raw = cfg_path.read_text(encoding="utf-8")
+    assert "opus46" not in raw.lower(), "forbidden opus46 reference in s4_fuse_a_d2_rl.yaml"
+    assert not re.search(r"\bHBM\b", raw, flags=re.IGNORECASE), "forbidden HBM reference in s4_fuse_a_d2_rl.yaml"
+
+    cfg = load_config(str(cfg_path))
+    assert cfg.stage == "s4_fuse_a_d2_rl"
+    assert cfg.stage_type == "rl"
+    assert list(cfg.loop.bridge_init) == [0.05, 0.80, 0.15]
+    assert float(cfg.loop.bridge_anchor_max_start) == pytest.approx(0.40)
+    assert float(cfg.loop.bridge_anchor_max_end) == pytest.approx(0.40)
+    assert float(cfg.loop.bridge_anchor_aux_weight) == pytest.approx(0.05)
+    assert float(cfg.loop.gate_init) == pytest.approx(-2.0)
+    assert int(cfg.loop.checkpoint_every) == 2
+    assert cfg.loop.checkpoint_coda is False
+    assert cfg.gdn2.checkpoint_segments is False
+    assert int(cfg.gdn2.fla_segment_len) == 0
+    qwen_types = ["full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(40)]
+    assert LoopSpec.from_dict(cfg.loop.to_dict()).validate(qwen_types) == []
+    GDN2Config.from_dict(cfg.gdn2.to_dict()).validate()
+
+    assert cfg.train.init_from == "runs/s2_v4_opt_ab_loop_unlock_v2"
+    assert int(cfg.train.steps) == 30
+    assert int(cfg.train.ckpt_every) == 5
+    assert float(cfg.train.optim.lr) == pytest.approx(2.0e-5)
+    assert int(cfg.train.optim.warmup_steps) == 5
+    assert cfg.train.sha256_frozen_experts is True
+    assert list(cfg.train.allowed_groups) == ["loop_adapters"]
+
+    assert cfg.rl.kl_ref_mode == "d1_frozen"
+    assert int(cfg.rl.rollout_depth) == 2
+    assert float(cfg.rl.kl_coef) == pytest.approx(0.02)
+    assert cfg.rl.is_mode == "gspo"
+    assert cfg.rl.adv_norm == "mean"
+    assert int(cfg.rl.group_size) == 8
+    assert int(cfg.rl.prompts_per_step) == 4
+    assert cfg.rl.unpadded_batched_decode is True
+    assert cfg.rl.use_cuda_graphs is True
+    assert int(cfg.rl.gate.every) == 15
+    assert cfg.rl.sirsi.enabled is True
+    by_task = {t["name"]: t for t in cfg.rl.tasks}
+    assert set(by_task) == {"dapo_math", "supergpqa"}
+    assert float(by_task["dapo_math"]["weight"]) == pytest.approx(0.60)
+    assert float(by_task["supergpqa"]["weight"]) == pytest.approx(0.40)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for real torch.cuda.CUDAGraph capture/replay")
+def test_cuda_graph_reflects_inplace_optimizer_step_weight_updates() -> None:
+    """Captured `Graph_d2` sees in-place `FusedStepOptimizer.step()` `loop_adapters` updates with ZERO recapture."""
+    device = torch.device("cuda")
+    model, ctl = _build_perturbed_loop_toy(seed=67, num_passes=2, head_dim=32, dtype=torch.float32, device=device)
+    tok = ByteTokenizer()
+
+    for p in model.parameters():
+        p.requires_grad_(False)
+    named_loop: list[tuple[str, nn.Parameter]] = []
+    for n, p in ctl.adapters.named_parameters():
+        p.requires_grad_(True)
+        named_loop.append((f"loop_adapters.{n}", p))
+    assert named_loop, "expected trainable loop_adapters parameters"
+
+    ptrs_before = {n: p.data_ptr() for n, p in named_loop}
+    vals_before = {n: p.detach().clone() for n, p in named_loop}
+
+    gen_cg = Generator(
+        model,
+        tok,
+        device,
+        ctl,
+        batch_size=1,
+        unpadded_batched_decode=True,
+        use_cuda_graphs=True,
+        static_cache_max_len=128,
+        eos_token_ids=(),
+    )
+    gen_eager = Generator(
+        model,
+        tok,
+        device,
+        ctl,
+        batch_size=1,
+        unpadded_batched_decode=True,
+        use_cuda_graphs=False,
+        eos_token_ids=(),
+    )
+
+    prompt = "stage u2 cudagraph inplace weight check"
+    n_samples = 4
+    max_new = 8
+
+    # 1. Capture Graph_d2 on Generator (B=4, d=2) and verify pre-step parity
+    model.eval()
+    cg_before = gen_cg.generate(
+        [prompt], max_new_tokens=max_new, temperature=0.0, n=n_samples, seed=123, depth=2, return_logprobs=True
+    )[0]
+    eager_before = gen_eager.generate(
+        [prompt], max_new_tokens=max_new, temperature=0.0, n=n_samples, seed=123, depth=2, return_logprobs=True
+    )[0]
+    assert gen_cg._last_cuda_graph_used is True
+    runner = gen_cg._cuda_graph_runner
+    assert runner is not None and runner.capture_count == 1
+    slot = next(iter(runner._slots.values()))
+    logits_before = slot.static_logits.detach().clone()
+    for i in range(n_samples):
+        assert cg_before[i].token_ids == eager_before[i].token_ids
+        assert cg_before[i].logprobs == pytest.approx(eager_before[i].logprobs, abs=5e-3)
+
+    # 2. Run a real FusedStepOptimizer.step() on loop_adapters (matching s4_fuse_a_d2_rl non-fused AdamW path)
+    opt = FusedStepOptimizer.from_config(
+        named_loop,
+        {
+            "lr": 0.25,
+            "fused": False,
+            "impl": "auto",
+            "warmup_steps": 0,
+            "total_steps": 10,
+            "max_grad_norm": 5.0,
+        },
+    )
+    model.train()
+    ctl.set_active_passes(2)
+    p_ids = gen_eager.encode_prompt(prompt)
+    train_ids = torch.tensor([p_ids + cg_before[0].token_ids], dtype=torch.long, device=device)
+    out_tr = model(input_ids=train_ids, use_cache=False)
+    loss = F.cross_entropy(
+        out_tr.logits[:, :-1].float().reshape(-1, out_tr.logits.shape[-1]),
+        train_ids[:, 1:].reshape(-1),
+    )
+    loss.backward()
+    opt_stats = opt.step()
+    opt.zero_grad(set_to_none=True)
+    ctl.aux_loss()
+    model.eval()
+
+    assert opt_stats["optim/stepped_params"] == float(len(named_loop))
+    for n, p in named_loop:
+        assert p.data_ptr() == ptrs_before[n], f"FusedStepOptimizer must update {n} IN-PLACE"
+    moved = [n for n, p in named_loop if not torch.equal(p, vals_before[n])]
+    assert len(moved) == len(named_loop), f"expected all loop_adapters params to move, moved={len(moved)}"
+
+    # 3. Replay existing Graph_d2 with ZERO recapture and verify exact parity against fresh eager NEW weights
+    cg_after = gen_cg.generate(
+        [prompt], max_new_tokens=max_new, temperature=0.0, n=n_samples, seed=123, depth=2, return_logprobs=True
+    )[0]
+    eager_after = gen_eager.generate(
+        [prompt], max_new_tokens=max_new, temperature=0.0, n=n_samples, seed=123, depth=2, return_logprobs=True
+    )[0]
+    assert gen_cg._last_cuda_graph_used is True
+    assert runner.capture_count == 1, "in-place optimizer step must require ZERO CUDA Graph recapture"
+    logits_after_cg = slot.static_logits.detach().clone()
+
+    for i in range(n_samples):
+        assert cg_after[i].token_ids == eager_after[i].token_ids
+        assert cg_after[i].logprobs == pytest.approx(eager_after[i].logprobs, abs=5e-3)
+
+    # Confirm captured graph genuinely reflected NEW weights (not stale pre-step weights)
+    assert cg_after[0].token_ids != cg_before[0].token_ids
+    assert float((logits_after_cg - logits_before).abs().max().item()) > 1e-2
+
+    # Direct full-vocab last-step logits parity vs fresh eager forward with NEW weights
+    full_seq = p_ids + eager_after[0].token_ids[:-1]
+    with torch.no_grad():
+        ctl.set_active_passes(2)
+        eager_logits_last = model(
+            input_ids=torch.tensor([full_seq], dtype=torch.long, device=device), use_cache=False
+        ).logits[0, -1].float()
+    assert torch.allclose(logits_after_cg[0].float(), eager_logits_last, atol=1e-2, rtol=1e-2), (
+        f"post-step CUDAGraph vs fresh eager logits max_abs="
+        f"{(logits_after_cg[0].float() - eager_logits_last).abs().max().item():.6f}"
+    )

@@ -2,7 +2,7 @@
 # Architecture: [0,12) x1 + [12,36) x2 + [36,40) x1 = 64 virtual layers (`loop.enabled: true`, `num_passes: 2`,
 # `gate_mode: softplus_floor`, `gate_floor_start/end: 0.02`, `kv_share: true`) + pruned `GDN-2-1M` (`qed_enabled: false`,
 # `neg_eigval_max_boost: 0.0`) + `D-LSA 1.0x` (`num_query_passes: 1`, `mode: sparse`) + 1M YaRN.
-# Initializes from Stage U1 (`runs/s2_v4_opt_ab_loop_unlock`) with 100% of `d=1` weights frozen (`trainable: []`,
+# Initializes from Stage U1 (`runs/s2_v4_opt_ab_loop_unlock_v2`) with 100% of `d=1` weights frozen (`trainable: []`,
 # `allowed_groups: [loop_adapters]`, `sha256_frozen_experts: true`) so `d=1` stays bit-exact unchanged:
 #   * `kl_ref_mode: d1_frozen`: zero-VRAM KL reference computed via `@torch.no_grad()` forward at `active_passes=1`
 #     (0 bytes extra parameter clones on 96 GB GDDR7 ECC).
@@ -27,21 +27,21 @@ loop:
   num_passes: 2
   target_virtual_layers: 64
   kv_share: true
-  bridge_init: [0.05, 0.25, 0.70]
+  bridge_init: [0.05, 0.80, 0.15]
   bridge_rank: 256
   bridge_mode: subspace
   bridge_up_std: 0.01
   bridge_drop_raw_h_prev: true
   bridge_rms_preserve: true
-  bridge_anchor_max_start: 0.20
-  bridge_anchor_max_end: 0.20
+  bridge_anchor_max_start: 0.40
+  bridge_anchor_max_end: 0.40
   bridge_anchor_anneal_frac: 0.60
-  bridge_anchor_aux_weight: 0.10
+  bridge_anchor_aux_weight: 0.05
   gate_mode: softplus_floor
   gate_floor_start: 0.02
   gate_floor_end: 0.02
   gate_floor_anneal_frac: 0.50
-  gate_init: -3.0
+  gate_init: -2.0
   capture_pass_hiddens: false
   attn_adapter_rank: 64
   step_embedding: true
@@ -52,12 +52,16 @@ loop:
   mor: false
   write_mask: true
   checkpoint: true
+  checkpoint_every: 2
+  checkpoint_coda: false
   train_pass_probs: [0.0, 1.0]
 
 gdn2:
   enabled: true
   rank: 64
   chunk_size: 64
+  checkpoint_segments: false
+  fla_segment_len: 0
   decay_log_min: -3.0
   decay_log_max: 0.5
   qed_enabled: false
@@ -90,8 +94,8 @@ experts:
   enabled: false
 
 train:
-  init_from: runs/s2_v4_opt_ab_loop_unlock
-  steps: 20
+  init_from: runs/s2_v4_opt_ab_loop_unlock_v2
+  steps: 30
   ckpt_every: 5
   sha256_frozen_experts: true
   train_loop_adapters: true
@@ -105,9 +109,9 @@ train:
     loop_aux: 1.0
     lsa_kl: 0.0
   optim:
-    lr: 5.0e-6
+    lr: 2.0e-5
     weight_decay: 0.01
-    warmup_steps: 10
+    warmup_steps: 5
     fused: false
     max_grad_norm: 0.5
     max_grad_norm_per_param: 0.5
@@ -125,8 +129,10 @@ rl:
     - {source: hf, name: dapo_math, hf_id: BytedTsinghua-SIA/DAPO-Math-17k, split: train,
        prompt_field: prompt, answer_field: reward_model.ground_truth, verifier: "scorer:math", weight: 0.60}
     - {source: registry, name: supergpqa, verifier: "scorer:mcq", weight: 0.40}
-  group_size: 4
+  group_size: 8
   prompts_per_step: 4
+  unpadded_batched_decode: true
+  use_cuda_graphs: true
   max_new_tokens: 2048
   temperature: 1.0
   top_p: 1.0
@@ -173,7 +179,7 @@ rl:
     lambda_hurt: 2.0
     max_hurt_frac: 0.05
     max_bench_drop: 0.025
-    every: 10
+    every: 15
     depth: 2
     min_delta: 0.0
     max_len_growth: 1.5

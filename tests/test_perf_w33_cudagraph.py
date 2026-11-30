@@ -2077,3 +2077,164 @@ def test_cuda_graph_reflects_inplace_optimizer_step_weight_updates() -> None:
         f"post-step CUDAGraph vs fresh eager logits max_abs="
         f"{(logits_after_cg[0].float() - eager_logits_last).abs().max().item():.6f}"
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_graph_survives_kl_init_weights_ref_swap_and_step() -> None:
+    """Captured `Graph_d2` survives `kl_ref_mode='init_weights'` ref swap/restore + in-place step (ZERO recapture)."""
+    device = torch.device("cuda")
+    model, ctl = _build_perturbed_loop_toy(seed=67, num_passes=2, head_dim=32, dtype=torch.float32, device=device)
+    tok = ByteTokenizer()
+
+    for p in model.parameters():
+        p.requires_grad_(False)
+    named_loop: list[tuple[str, nn.Parameter]] = []
+    for n, p in ctl.adapters.named_parameters():
+        p.requires_grad_(True)
+        named_loop.append((f"loop_adapters.{n}", p))
+    assert named_loop, "expected trainable loop_adapters parameters"
+
+    ptrs_before = {n: p.data_ptr() for n, p in named_loop}
+    vals_before = {n: p.detach().clone() for n, p in named_loop}
+    ref_clones = {n: p.detach().clone() for n, p in named_loop}
+    ref_ptrs = {n: t.data_ptr() for n, t in ref_clones.items()}
+    for n, ptr_before in ptrs_before.items():
+        assert ref_ptrs[n] != ptr_before, f"ref clone for {n} must own separate CUDA storage"
+
+    gen_cg = Generator(
+        model,
+        tok,
+        device,
+        ctl,
+        batch_size=1,
+        unpadded_batched_decode=True,
+        use_cuda_graphs=True,
+        static_cache_max_len=128,
+        eos_token_ids=(),
+    )
+    gen_eager = Generator(
+        model,
+        tok,
+        device,
+        ctl,
+        batch_size=1,
+        unpadded_batched_decode=True,
+        use_cuda_graphs=False,
+        eos_token_ids=(),
+    )
+
+    prompt = "stage u2 v2 cudagraph kl init_weights ref swap check"
+    n_samples = 4
+    max_new = 8
+
+    # 1. Capture Graph_d2 on Generator (B=4, d=2) and verify pre-step parity
+    model.eval()
+    cg_before = gen_cg.generate(
+        [prompt], max_new_tokens=max_new, temperature=0.0, n=n_samples, seed=123, depth=2, return_logprobs=True
+    )[0]
+    eager_before = gen_eager.generate(
+        [prompt], max_new_tokens=max_new, temperature=0.0, n=n_samples, seed=123, depth=2, return_logprobs=True
+    )[0]
+    assert gen_cg._last_cuda_graph_used is True
+    runner = gen_cg._cuda_graph_runner
+    assert runner is not None and runner.capture_count == 1
+    slot = next(iter(runner._slots.values()))
+    logits_before = slot.static_logits.detach().clone()
+    for i in range(n_samples):
+        assert cg_before[i].token_ids == eager_before[i].token_ids
+        assert cg_before[i].logprobs == pytest.approx(eager_before[i].logprobs, abs=5e-3)
+
+    # 2. Run exact GRPOTrainer._ref_logprobs init_weights p.data swap/restore + in-place FusedStepOptimizer.step()
+    opt = FusedStepOptimizer.from_config(
+        named_loop,
+        {
+            "lr": 0.25,
+            "fused": False,
+            "impl": "auto",
+            "warmup_steps": 0,
+            "total_steps": 10,
+            "max_grad_norm": 5.0,
+        },
+    )
+    p_ids = gen_eager.encode_prompt(prompt)
+    train_ids = torch.tensor([p_ids + cg_before[0].token_ids], dtype=torch.long, device=device)
+
+    kl_vals: list[float] = []
+    for _step_idx in range(2):
+        model.train()
+        ctl.set_active_passes(2)
+        out_tr = model(input_ids=train_ids, use_cache=False)
+        ce = F.cross_entropy(
+            out_tr.logits[:, :-1].float().reshape(-1, out_tr.logits.shape[-1]),
+            train_ids[:, 1:].reshape(-1),
+        )
+        # Exact `_ref_logprobs` init_weights swap/restore pattern
+        with torch.no_grad():
+            saved: dict[str, torch.Tensor] = {}
+            for n, p in named_loop:
+                saved[n] = p.data
+                p.data = ref_clones[n]
+            try:
+                for n, p in named_loop:
+                    assert p.data_ptr() == ref_ptrs[n]
+                ref_logits = model(input_ids=train_ids, use_cache=False).logits.detach()
+                ctl.aux_loss()
+            finally:
+                for n, p in named_loop:
+                    p.data = saved[n]
+        for n, p in named_loop:
+            assert p.data_ptr() == ptrs_before[n], f"ref swap/restore must preserve data_ptr for {n}"
+
+        kl = F.kl_div(
+            F.log_softmax(out_tr.logits[:, :-1].float(), dim=-1),
+            F.softmax(ref_logits[:, :-1].float(), dim=-1),
+            reduction="batchmean",
+        )
+        kl_vals.append(float(kl.detach().item()))
+        loss = ce + 0.01 * kl
+        loss.backward()
+        opt_stats = opt.step()
+        opt.zero_grad(set_to_none=True)
+        ctl.aux_loss()
+        assert opt_stats["optim/stepped_params"] == float(len(named_loop))
+        for n, p in named_loop:
+            assert p.data_ptr() == ptrs_before[n], f"FusedStepOptimizer must update {n} IN-PLACE"
+            assert ref_clones[n].data_ptr() == ref_ptrs[n]
+            assert torch.equal(ref_clones[n], vals_before[n]), f"ref clone {n} must stay immutable"
+
+    model.eval()
+    assert kl_vals[0] == pytest.approx(0.0, abs=1e-5)
+    assert math.isfinite(kl_vals[1]) and kl_vals[1] > 0.0, f"expected positive KL on step 2, got {kl_vals}"
+    moved = [n for n, p in named_loop if not torch.equal(p, ref_clones[n])]
+    assert len(moved) == len(named_loop), f"expected all loop_adapters params to move, moved={len(moved)}"
+
+    # 3. Replay existing Graph_d2 with ZERO recapture and verify exact parity against fresh eager NEW weights
+    cg_after = gen_cg.generate(
+        [prompt], max_new_tokens=max_new, temperature=0.0, n=n_samples, seed=123, depth=2, return_logprobs=True
+    )[0]
+    eager_after = gen_eager.generate(
+        [prompt], max_new_tokens=max_new, temperature=0.0, n=n_samples, seed=123, depth=2, return_logprobs=True
+    )[0]
+    assert gen_cg._last_cuda_graph_used is True
+    assert runner.capture_count == 1, "kl init_weights ref swap/restore + step must require ZERO CUDA Graph recapture"
+    logits_after_cg = slot.static_logits.detach().clone()
+
+    for i in range(n_samples):
+        assert cg_after[i].token_ids == eager_after[i].token_ids
+        assert cg_after[i].logprobs == pytest.approx(eager_after[i].logprobs, abs=5e-3)
+
+    # Confirm captured graph genuinely reflected NEW weights (not stale pre-step or ref_clone weights)
+    assert cg_after[0].token_ids != cg_before[0].token_ids
+    assert float((logits_after_cg - logits_before).abs().max().item()) > 1e-2
+
+    # Direct full-vocab last-step logits parity vs fresh eager forward with NEW weights
+    full_seq = p_ids + eager_after[0].token_ids[:-1]
+    with torch.no_grad():
+        ctl.set_active_passes(2)
+        eager_logits_last = model(
+            input_ids=torch.tensor([full_seq], dtype=torch.long, device=device), use_cache=False
+        ).logits[0, -1].float()
+    assert torch.allclose(logits_after_cg[0].float(), eager_logits_last, atol=1e-2, rtol=1e-2), (
+        f"post-step CUDAGraph vs fresh eager logits max_abs="
+        f"{(logits_after_cg[0].float() - eager_logits_last).abs().max().item():.6f}"
+    )

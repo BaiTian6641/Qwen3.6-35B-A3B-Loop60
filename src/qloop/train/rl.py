@@ -1209,6 +1209,11 @@ class GRPOTrainer:
             stats["temperature"] = self.temperature
             return stats
         self.stack.model.train()
+        n_aux_chunks = max(
+            1,
+            sum(1 for c in chunks if not (c[0].kind == "slap_neg" and self._slap_target_params is not None)),
+        )
+        aux_scale = 1.0 / float(n_aux_chunks)
         clip_n = tok_n = is_ratio_sum = is_ratio_count = is_ratio_max = 0.0
         for _ep in range(epochs):
             self.opt.zero_grad(set_to_none=True)
@@ -1316,10 +1321,10 @@ class GRPOTrainer:
                         stats["loss/kl"] += float(kl.detach())
                         del rlp, d, kl
                 for a_name, a_loss in aux_now.items():
-                    stats[f"loss/{a_name}"] = stats.get(f"loss/{a_name}", 0.0) + float(a_loss.detach())
+                    stats[f"loss/{a_name}"] = stats.get(f"loss/{a_name}", 0.0) + float(a_loss.detach()) * aux_scale
                     w = float(aux_w.get(a_name, 1.0))
                     if w > 0.0:
-                        loss = loss + w * a_loss
+                        loss = loss + (w * aux_scale) * a_loss
                 loss.backward()
                 del ids, mask, adv, m, lp, loss, aux_now
             stats.update({f"optim/{k}": v for k, v in self.opt.step().items()})

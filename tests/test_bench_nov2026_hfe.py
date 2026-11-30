@@ -231,6 +231,56 @@ def test_hfe_scorer_mcq_numeric_boolean_exact_and_thinking():
     assert scorer.score("Answer: Big Ben", str_item) == 0.0
 
 
+def test_hfe_scorer_regression_numeric_mcq_strict_bool_and_boxed_choice():
+    scorer = S.get_scorer("hfe")
+
+    # 1. Numeric-choice MCQ: choice-text match must precede string digit-index fallback
+    num_mcq = {"choices": ["1", "2", "3", "4"], "answer": "B", "answer_type": "mcq"}
+    assert scorer.extract("Answer: 2", num_mcq) == "B"
+    assert scorer.score("Answer: 2", num_mcq) == 1.0
+    assert scorer.extract("Answer: 1", num_mcq) == "A"
+    assert scorer.score("Answer: 1", num_mcq) == 0.0
+    # Raw integer 0-based gold index still works
+    assert scorer.score("Answer: 2", {"choices": ["1", "2", "3", "4"], "answer": 1, "answer_type": "mcq"}) == 1.0
+    # Non-matching digit falls back cleanly to 0-based index
+    assert S._hfe_mcq_letter("0", ["10", "20", "30", "40"]) == "A"
+
+    # 2. Strict boolean inference: never false-positive on non-boolean answers (typed exact OR untyped)
+    for answer_type in ("exact", ""):
+        assert scorer.score("Answer: F", {"answer": "N", "answer_type": answer_type}) == 0.0
+        assert scorer.score("Answer: Y", {"answer": "T", "answer_type": answer_type}) == 0.0
+        assert scorer.score("Answer: yes", {"answer": "right", "answer_type": answer_type}) == 0.0
+        no_country = {"answer": "No Country for Old Men", "answer_type": answer_type}
+        assert scorer.score("Answer: No Way Home", no_country) == 0.0
+        assert scorer.score("Answer: false", no_country) == 0.0
+        assert scorer.score("Answer: yes", {"answer": "True Grit", "answer_type": answer_type}) == 0.0
+    # Exact match still succeeds for those answers
+    nc_exact = {"answer": "No Country for Old Men", "answer_type": "exact"}
+    assert scorer.score("Answer: No Country for Old Men", nc_exact) == 1.0
+    # Untyped canonical boolean gold still infers boolean mode cleanly
+    assert scorer.score("Answer: True", {"answer": "yes"}) == 1.0
+    assert scorer.score("Answer: Yes, definitely.", {"answer": "yes"}) == 1.0
+    assert scorer.score("Answer: False", {"answer": "否"}) == 1.0
+    # _hfe_equal (used for maj@k) is strict: canonical bools cluster, non-booleans never collapse
+    assert scorer.equal is not None
+    assert scorer.equal("yes", "true") is True
+    assert scorer.equal("no", "否") is True
+    assert scorer.equal("N", "F") is False
+    assert scorer.equal("T", "Y") is False
+    assert scorer.equal("right", "yes") is False
+    assert scorer.equal("No Country for Old Men", "No Way Home") is False
+    assert scorer.equal("True Grit", "yes") is False
+
+    # 3. Boxed MCQ choice text checked before extract_mcq (no first-letter hijack)
+    fruit_mcq = {"choices": ["Banana", "Apple", "Cherry", "Date"], "answer": "B", "answer_type": "mcq"}
+    assert scorer.extract(r"Therefore \boxed{Apple}", fruit_mcq) == "B"
+    assert scorer.score(r"Therefore \boxed{Apple}", fruit_mcq) == 1.0
+    assert scorer.score(r"Therefore \boxed{\text{Apple}}", fruit_mcq) == 1.0
+    assert scorer.score(r"Therefore \boxed{Apple}", {**fruit_mcq, "answer": "A"}) == 0.0
+    # Intermediate boxed non-choice math still falls back cleanly to extract_mcq
+    assert scorer.score(r"First compute \boxed{2+2=4}, so the answer is (B).", fruit_mcq) == 1.0
+
+
 def test_compute_family_pass_k_and_run_benchmark_strict_family_pass_4(tmp_path):
     # Two 4-variant families:
     # - fam_pass: 4/4 correct -> family_pass = 1.0

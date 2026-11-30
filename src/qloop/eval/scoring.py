@@ -652,6 +652,8 @@ def score_mrcr(text: str, gold: Any, random_string_to_prepend: str = "") -> floa
 
 # ============================================================================ HFE (Google DeepMind, Nov 2026)
 
+_HFE_BOOL_CANON_TRUE = frozenset({"yes", "true", "是"})
+_HFE_BOOL_CANON_FALSE = frozenset({"no", "false", "否"})
 _HFE_BOOL_TRUE = frozenset({"yes", "y", "true", "t", "correct", "right", "是", "对", "正确"})
 _HFE_BOOL_FALSE = frozenset({"no", "n", "false", "f", "incorrect", "wrong", "否", "错", "错误", "不是", "不对"})
 _HFE_BOOL_TYPES = frozenset({"bool", "boolean", "yes_no", "yesno", "binary"})
@@ -669,13 +671,18 @@ def _hfe_is_mcq(item: Mapping[str, Any] | None) -> bool:
     return at in _HFE_MCQ_TYPES or at.startswith("multiple")
 
 
-def normalize_bool(val: Any, *, allow_01: bool = False) -> bool | None:
-    """Normalize yes/no, true/false, and Chinese 是/否 boolean answers."""
+def normalize_bool(val: Any, *, allow_01: bool = False, strict: bool = False) -> bool | None:
+    """Normalize yes/no, true/false, and Chinese 是/否 boolean answers.
+
+    With `strict=True`, only canonical boolean literals (`bool` or exact `yes`/`no`/`true`/`false`/`是`/`否`,
+    plus `1`/`0` when `allow_01=True`) match — never single letters (`y`/`n`/`t`/`f`), `right`/`wrong`, or
+    multi-word prefixes.
+    """
     if isinstance(val, bool):
         return val
     if val is None:
         return None
-    raw = clean_answer(val).strip().lower().strip("`'\"()[]")
+    raw = clean_answer(val).strip().lower().strip("`'\"()[]").rstrip(".!。！").strip()
     if not raw:
         return None
     if allow_01:
@@ -683,6 +690,12 @@ def normalize_bool(val: Any, *, allow_01: bool = False) -> bool | None:
             return True
         if raw in ("0", "0.0"):
             return False
+    if raw in _HFE_BOOL_CANON_TRUE:
+        return True
+    if raw in _HFE_BOOL_CANON_FALSE:
+        return False
+    if strict:
+        return None
     if raw in _HFE_BOOL_TRUE:
         return True
     if raw in _HFE_BOOL_FALSE:
@@ -704,8 +717,28 @@ def normalize_bool(val: Any, *, allow_01: bool = False) -> bool | None:
     return None
 
 
+def _hfe_bool_mode(item: Mapping[str, Any] | None) -> tuple[bool, bool]:
+    """Return `(is_bool_mode, explicit_bool)` for an HFE item.
+
+    Boolean mode is enabled when `answer_type`/`grader` is explicitly boolean, or when it is unset/empty
+    and `item['answer']` is strictly a canonical boolean literal (`bool` or exact yes/no/true/false/是/否).
+    """
+    if not item:
+        return False, False
+    at = str(item.get("answer_type") or item.get("grader") or "").strip().lower()
+    if at in _HFE_BOOL_TYPES:
+        return True, True
+    if at == "":
+        return (normalize_bool(item.get("answer"), strict=True) is not None), False
+    return False, False
+
+
 def _hfe_mcq_letter(val: Any, choices: Sequence[Any] | None = None) -> str | None:
     if val is None:
+        return None
+    if isinstance(val, int) and not isinstance(val, bool):
+        if choices is not None and 0 <= val < len(choices):
+            return LETTERS[val]
         return None
     s = clean_answer(val).strip()
     if not s:
@@ -713,14 +746,14 @@ def _hfe_mcq_letter(val: Any, choices: Sequence[Any] | None = None) -> str | Non
     valid = LETTERS[: len(choices)] if choices else LETTERS
     if len(s) == 1 and s.upper() in valid:
         return s.upper()
-    if s.isdigit() and choices is not None and 0 <= int(s) < len(choices):
-        return LETTERS[int(s)]
     if choices is not None:
         ns = normalize_text(s)
         for i, c in enumerate(choices):
             cs = str(c).strip()
             if cs == s or (ns and normalize_text(cs) == ns):
                 return LETTERS[i]
+    if s.isdigit() and choices is not None and 0 <= int(s) < len(choices):
+        return LETTERS[int(s)]
     return extract_mcq(s, len(choices) if choices else None, allow_leading=True)
 
 
@@ -742,14 +775,14 @@ def extract_hfe_answer(text: str, item: Mapping[str, Any] | None = None) -> str 
             letter = _hfe_mcq_letter(cand, choices)
             if letter is not None:
                 return letter
-        letter = extract_mcq(t, n_choices)
-        if letter is not None:
-            return letter
         boxed = last_boxed(t)
         if boxed is not None:
             letter = _hfe_mcq_letter(boxed, choices)
             if letter is not None:
                 return letter
+        letter = extract_mcq(t, n_choices)
+        if letter is not None:
+            return letter
         lines = [ln.strip() for ln in t.strip().splitlines() if ln.strip()]
         if lines:
             return _hfe_mcq_letter(lines[-1], choices)
@@ -775,9 +808,8 @@ def extract_hfe_answer(text: str, item: Mapping[str, Any] | None = None) -> str 
         return None
 
     cand = cand.strip().strip("`").strip("*").strip()
-    explicit_bool = at in _HFE_BOOL_TYPES
-    gold_is_bool = normalize_bool(item.get("answer"), allow_01=explicit_bool) is not None
-    if explicit_bool or gold_is_bool:
+    is_bool, explicit_bool = _hfe_bool_mode(item)
+    if is_bool:
         bval = normalize_bool(cand, allow_01=explicit_bool)
         if bval is not None:
             return "yes" if bval else "no"
@@ -803,15 +835,15 @@ def hfe_match(pred: Any, item: Mapping[str, Any]) -> bool:
     if isinstance(gold, (list, tuple)):
         return any(hfe_match(pred, {**item, "answer": g}) for g in gold)
 
-    at = str(item.get("answer_type") or item.get("grader") or "").strip().lower()
-    explicit_bool = at in _HFE_BOOL_TYPES
-    gb = normalize_bool(gold, allow_01=explicit_bool)
-    if gb is not None:
-        pb = normalize_bool(pred, allow_01=explicit_bool)
-        if pb is not None:
-            return pb == gb
-        if explicit_bool:
-            return False
+    is_bool, explicit_bool = _hfe_bool_mode(item)
+    if is_bool:
+        gb = normalize_bool(gold, allow_01=explicit_bool, strict=not explicit_bool)
+        if gb is not None:
+            pb = normalize_bool(pred, allow_01=explicit_bool)
+            if pb is not None:
+                return pb == gb
+            if explicit_bool:
+                return False
 
     if math_equal(pred, gold):
         return True
@@ -826,7 +858,7 @@ def hfe_match(pred: Any, item: Mapping[str, Any]) -> bool:
 
 
 def _hfe_equal(a: Any, b: Any) -> bool:
-    ba, bb = normalize_bool(a), normalize_bool(b)
+    ba, bb = normalize_bool(a, strict=True), normalize_bool(b, strict=True)
     if ba is not None and bb is not None:
         return ba == bb
     return exact_match(a, b)

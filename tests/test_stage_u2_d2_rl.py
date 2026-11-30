@@ -532,17 +532,24 @@ def test_s4_fuse_a_d2_rl_config_fields_and_hygiene() -> None:
     assert cfg.stage_type == "rl"
     assert cfg.run.name == "s4_fuse_a_d2_rl"
 
-    # Architecture matches Stage U1 64L (d=2) + pruned GDN-2 + sparse 1.0x D-LSA
+    # Architecture matches Stage U1 v2@300 64L (d=2) + pruned GDN-2 + sparse 1.0x D-LSA
     assert cfg.loop.enabled is True
     assert int(cfg.loop.prelude_end) == 12
     assert int(cfg.loop.core_end) == 36
     assert int(cfg.loop.num_passes) == 2
     assert int(cfg.loop.target_virtual_layers) == 64
     assert cfg.loop.kv_share is True
+    assert list(cfg.loop.bridge_init) == [0.05, 0.80, 0.15]
+    assert float(cfg.loop.bridge_anchor_max_start) == pytest.approx(0.40)
+    assert float(cfg.loop.bridge_anchor_max_end) == pytest.approx(0.40)
+    assert float(cfg.loop.bridge_anchor_aux_weight) == pytest.approx(0.05)
     assert cfg.loop.gate_mode == "softplus_floor"
     assert float(cfg.loop.gate_floor_start) == pytest.approx(0.02)
     assert float(cfg.loop.gate_floor_end) == pytest.approx(0.02)
+    assert float(cfg.loop.gate_init) == pytest.approx(-2.0)
     assert cfg.loop.checkpoint is True
+    assert int(cfg.loop.checkpoint_every) == 2
+    assert cfg.loop.checkpoint_coda is False
     loop_spec = LoopSpec.from_dict(cfg.loop.to_dict())
     assert loop_spec.validate(QWEN_TYPES) == []
     assert len(build_schedule(loop_spec, QWEN_TYPES)) == 64
@@ -551,6 +558,8 @@ def test_s4_fuse_a_d2_rl_config_fields_and_hygiene() -> None:
     HSSDConfig.from_dict(cfg.hssd.to_dict()).validate()
     LSAConfig.from_dict(cfg.lsa.to_dict()).validate()
     assert cfg.gdn2.enabled is True
+    assert cfg.gdn2.checkpoint_segments is False
+    assert int(cfg.gdn2.fla_segment_len) == 0
     assert cfg.gdn2.qed_enabled is False
     assert float(cfg.gdn2.neg_eigval_max_boost) == pytest.approx(0.0)
     assert cfg.hssd.enabled is False
@@ -559,8 +568,10 @@ def test_s4_fuse_a_d2_rl_config_fields_and_hygiene() -> None:
     assert int(cfg.lsa.num_query_passes) == 1
     assert cfg.experts.enabled is False
 
-    # Trainability: frozen d=1 + loop_adapters-only + gate no-decay exemption + 5e-6 LR
-    assert cfg.train.init_from == "runs/s2_v4_opt_ab_loop_unlock"
+    # Trainability: frozen d=1 + loop_adapters-only + gate no-decay exemption + 2e-5 LR
+    assert cfg.train.init_from == "runs/s2_v4_opt_ab_loop_unlock_v2"
+    assert int(cfg.train.steps) == 30
+    assert int(cfg.train.ckpt_every) == 5
     assert cfg.train.sha256_frozen_experts is True
     assert cfg.train.train_loop_adapters is True
     assert cfg.train.train_gdn2 is False
@@ -568,11 +579,12 @@ def test_s4_fuse_a_d2_rl_config_fields_and_hygiene() -> None:
     assert cfg.train.train_hssd is False
     assert list(cfg.train.trainable) == []
     assert list(cfg.train.allowed_groups) == ["loop_adapters"]
-    assert float(cfg.train.optim.lr) == pytest.approx(5.0e-6)
+    assert float(cfg.train.optim.lr) == pytest.approx(2.0e-5)
+    assert int(cfg.train.optim.warmup_steps) == 5
     assert float(cfg.train.optim.max_grad_norm) == pytest.approx(0.5)
     assert any(r"loop_adapters\.gates$" in str(p) for p in cfg.train.optim.no_decay_patterns)
 
-    # Confirm optimizer param groups exempt loop_adapters.gates from weight decay and keep exact 5e-6 LR
+    # Confirm optimizer param groups exempt loop_adapters.gates from weight decay and keep exact 2e-5 LR
     dummy_params = [
         ("loop_adapters.gates", torch.nn.Parameter(torch.zeros(1, 32))),
         ("loop_adapters.bridge.ups.0.weight", torch.nn.Parameter(torch.zeros(32, 16))),
@@ -580,11 +592,11 @@ def test_s4_fuse_a_d2_rl_config_fields_and_hygiene() -> None:
     groups = build_param_groups(dummy_params, cfg.train.optim)
     by_name = {nm: g for g in groups for nm in g["names"]}
     assert by_name["loop_adapters.gates"]["weight_decay"] == pytest.approx(0.0)
-    assert by_name["loop_adapters.gates"]["lr"] == pytest.approx(5.0e-6)
-    assert by_name["loop_adapters.bridge.ups.0.weight"]["lr"] == pytest.approx(5.0e-6)
+    assert by_name["loop_adapters.gates"]["lr"] == pytest.approx(2.0e-5)
+    assert by_name["loop_adapters.bridge.ups.0.weight"]["lr"] == pytest.approx(2.0e-5)
     assert by_name["loop_adapters.bridge.ups.0.weight"]["weight_decay"] == pytest.approx(0.01)
 
-    # RL settings
+    # RL settings (Wave 3.3 CUDAGraph batched rollouts)
     assert cfg.rl.enable_thinking is False
     assert cfg.rl.adv_norm == "mean"
     assert cfg.rl.is_mode == "gspo"
@@ -593,8 +605,10 @@ def test_s4_fuse_a_d2_rl_config_fields_and_hygiene() -> None:
     assert float(cfg.rl.kl_coef) == pytest.approx(0.02)
     assert cfg.rl.kl_ref_mode == "d1_frozen"
     assert int(cfg.rl.rollout_depth) == 2
-    assert int(cfg.rl.group_size) == 4
+    assert int(cfg.rl.group_size) == 8
     assert int(cfg.rl.prompts_per_step) == 4
+    assert cfg.rl.unpadded_batched_decode is True
+    assert cfg.rl.use_cuda_graphs is True
     assert int(cfg.rl.max_new_tokens) == 2048
 
     # Mixed Math + Science verifiable tasks (60% DAPO-Math-17k + 40% SuperGPQA)
@@ -615,6 +629,7 @@ def test_s4_fuse_a_d2_rl_config_fields_and_hygiene() -> None:
 
     # GUARD G1-G3 soft_hurt gate at depth 2
     assert cfg.rl.gate.mode == "soft_hurt"
+    assert int(cfg.rl.gate.every) == 15
     assert int(cfg.rl.gate.depth) == 2
     assert cfg.rl.gate.eval_at_step_0 is True
     assert float(cfg.rl.gate.lambda_hurt) == pytest.approx(2.0)

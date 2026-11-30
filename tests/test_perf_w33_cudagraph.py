@@ -1547,6 +1547,7 @@ def test_resolve_triton_nvfp4_gs_zero_h2d_and_capture_slot_traceback(
     monkeypatch.setattr(torch.cuda, "Stream", _boom_stream)
 
     runner = CUDAGraphDecodeRunner(_FakeTextModel(), None, step_fn=lambda *a: None)  # type: ignore[arg-type]
+    monkeypatch.setattr(logging.getLogger("qloop"), "propagate", True)
     with caplog.at_level(logging.WARNING, logger="qloop"):
         slot = runner._capture_slot(
             (1, 1, 64, "native"),

@@ -6,11 +6,16 @@
 """
 from __future__ import annotations
 
+import logging
+import math
 from dataclasses import dataclass
 from typing import Any
 
 import pytest
 import torch
+import torch.nn.functional as F
+from torch import nn
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from qloop.eval.generate import Generator
 from qloop.eval.testing import ByteTokenizer
@@ -30,6 +35,7 @@ from qloop.infer.engine import (
     choose_static_cache_bucket,
 )
 from qloop.model import lsa as lsa_mod
+from qloop.model import quant_autograd as qa
 from qloop.model.loop import LoopController, LoopSpec, SharedKVView, apply_loop
 from qloop.model.toy import ToyConfig, ToyForCausalLM, ToyHybridCache, build_toy
 
@@ -1309,3 +1315,392 @@ def test_cuda_graph_generator_b1_and_shared_prefix_batched_parity(
     for i in range(n_samples):
         assert got[i].token_ids == ref[i].token_ids
         assert got[i].logprobs == pytest.approx(ref[i].logprobs, abs=2e-2)
+
+
+# ============================================================================ 5. MoE CUDA-Graph safety regressions
+
+
+class _NoBincountOrSyncDispatchGuard(TorchDispatchMode):
+    """Fail if `aten::bincount` or any host-sync/dynamic-shape op runs during zero-sync dispatch."""
+
+    _FORBIDDEN = frozenset(
+        {
+            "bincount",
+            "_local_scalar_dense",
+            "item",
+            "nonzero",
+            "masked_select",
+        }
+    )
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.violations: list[str] = []
+
+    def __torch_dispatch__(self, func: Any, types: Any, args: Any = (), kwargs: Any = None) -> Any:
+        op_name = getattr(getattr(func, "_schema", None), "name", str(func))
+        short = op_name.split("::")[-1].split(".")[0]
+        if short in self._FORBIDDEN:
+            self.violations.append(op_name)
+        return func(*args, **(kwargs or {}))
+
+
+def _ref_dispatch_plan_bincount(
+    top_k_index: torch.Tensor,
+    n_exp: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    k_slots = int(top_k_index.shape[1]) if top_k_index.ndim >= 2 else 1
+    flat_idx = top_k_index.reshape(-1).to(device=device, dtype=torch.long)
+    valid = (flat_idx >= 0) & (flat_idx < n_exp)
+    safe_idx = torch.where(valid, flat_idx, flat_idx.new_zeros(()))
+    sorted_e, perm = safe_idx.sort(dim=0, stable=True)
+    valid_sorted = valid.index_select(0, perm)
+    tok_sorted = torch.div(perm, k_slots, rounding_mode="floor")
+    slot_sorted = perm % k_slots
+    counts = torch.bincount(sorted_e, minlength=n_exp)
+    offs = counts.cumsum(0).to(torch.int32)
+    return perm, tok_sorted, slot_sorted, valid_sorted, offs
+
+
+def test_build_moe_dispatch_plan_zero_sync_scatter_add_parity_and_no_bincount() -> None:
+    """CPU regression: `scatter_add_` matches `bincount` across empty experts, duplicates, and sentinels."""
+    cpu = torch.device("cpu")
+    cases: list[tuple[str, torch.Tensor, int]] = [
+        # Leading, middle, and trailing empty experts
+        ("empty_experts", torch.tensor([[2, 5], [5, 2], [2, 6]], dtype=torch.long), 8),
+        # Duplicate experts within a token and across tokens
+        ("duplicates", torch.tensor([[3, 3, 0, 3], [0, 0, 7, 7], [3, 7, 3, 0]], dtype=torch.long), 8),
+        # Out-of-range sentinels (< 0 and >= n_exp) mixed with valid IDs
+        ("sentinels_mixed", torch.tensor([[-1, 4, 8, 0], [99, -5, 4, 7], [2, 8, -1, 2]], dtype=torch.long), 8),
+        # All-sentinel batch -> all routed safely to expert 0 with valid_sorted all False
+        ("all_sentinels", torch.tensor([[-1, 8], [15, -3]], dtype=torch.long), 8),
+        # Single expert with sentinels
+        ("single_expert", torch.tensor([[0, -1, 1, 0]], dtype=torch.long), 1),
+        # Sparse 256-expert decode (B=1, k=8 -> 248+ empty experts)
+        ("sparse_256", torch.tensor([[0, 17, 17, 64, 128, 255, -1, 256]], dtype=torch.long), 256),
+        # 1D top_k_index (`k_slots == 1`)
+        ("1d_indices", torch.tensor([5, -1, 2, 5, 8, 0], dtype=torch.long), 8),
+        # Empty routing tensor (`numel == 0`)
+        ("empty_tokens", torch.empty((0, 4), dtype=torch.long), 8),
+    ]
+
+    for label, top_k_index, n_exp in cases:
+        ref = _ref_dispatch_plan_bincount(top_k_index, n_exp, cpu)
+        guard = _NoBincountOrSyncDispatchGuard()
+        with guard:
+            got = qa._build_moe_dispatch_plan_zero_sync(top_k_index, n_exp, cpu)
+        assert guard.violations == [], f"case={label}: forbidden ops invoked: {guard.violations}"
+
+        assert len(got) == 5 and len(ref) == 5
+        for name, g_t, r_t in zip(("perm", "tok_sorted", "slot_sorted", "valid_sorted", "offs"), got, ref):
+            assert g_t.dtype == r_t.dtype, f"case={label} {name}: dtype {g_t.dtype} != {r_t.dtype}"
+            assert g_t.shape == r_t.shape, f"case={label} {name}: shape {g_t.shape} != {r_t.shape}"
+            assert torch.equal(g_t, r_t), f"case={label} {name}: mismatch {g_t} != {r_t}"
+
+        offs = got[4]
+        assert offs.dtype == torch.int32
+        assert int(offs[-1].item()) == int(top_k_index.numel())
+
+    with pytest.raises(ValueError, match="n_exp must be > 0"):
+        qa._build_moe_dispatch_plan_zero_sync(torch.zeros((1, 2), dtype=torch.long), 0, cpu)
+
+
+def test_resolve_triton_nvfp4_gs_zero_h2d_and_capture_slot_traceback(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify `_resolve_triton_nvfp4_gs` avoids `torch.tensor`/H2D copies & `_capture_slot` logs tracebacks."""
+    cpu = torch.device("cpu")
+    meta = torch.device("meta")
+    full_calls: list[tuple[tuple[int, ...], float, torch.device, torch.dtype]] = []
+    orig_full = torch.full
+
+    def _spy_full(size: Any, fill_value: Any, *args: Any, **kwargs: Any) -> torch.Tensor:
+        full_calls.append(
+            (
+                tuple(int(d) for d in size),
+                float(fill_value),
+                torch.device(kwargs.get("device", "cpu")),
+                kwargs.get("dtype", torch.float32),
+            )
+        )
+        return orig_full(size, fill_value, *args, **kwargs)
+
+    def _forbid_torch_tensor(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("torch.tensor() must NOT be called inside _resolve_triton_nvfp4_gs")
+
+    monkeypatch.setattr(torch, "full", _spy_full)
+    monkeypatch.setattr(torch, "tensor", _forbid_torch_tensor)
+
+    # 1. Python float -> pure `torch.full`, zero `torch.tensor` H2D copy
+    r_flt = qa._resolve_triton_nvfp4_gs((4, 32, 64), 2.5, cpu)
+    assert r_flt is not None
+    has_gs, gs_t, is_sc, gs_div = r_flt
+    assert (has_gs, is_sc, gs_div) == (True, True, 1)
+    assert gs_t.shape == (1,) and gs_t.dtype == torch.float32 and float(gs_t.item()) == pytest.approx(2.5)
+    assert full_calls[-1] == ((1,), 2.5, cpu, torch.float32)
+
+    # 2. 1-elem CPU tensor targeting a different device (`meta` simulating non-CPU target) -> pure `torch.full`
+    cpu_scalar_0d = orig_full((), 3.25, device="cpu", dtype=torch.float32)
+    cpu_scalar_1d = orig_full((1,), 4.75, device="cpu", dtype=torch.float32)
+    for src_t, exp_val in ((cpu_scalar_0d, 3.25), (cpu_scalar_1d, 4.75)):
+        r_meta = qa._resolve_triton_nvfp4_gs((4, 32, 64), src_t, meta)
+        assert r_meta is not None
+        has_gs_m, gs_m, is_sc_m, gs_div_m = r_meta
+        assert (has_gs_m, is_sc_m, gs_div_m) == (True, True, 1)
+        assert gs_m.device == meta and gs_m.shape == (1,) and gs_m.dtype == torch.float32
+        assert full_calls[-1] == ((1,), exp_val, meta, torch.float32)
+
+    # 3. `None` -> unscaled empty placeholder
+    r_none = qa._resolve_triton_nvfp4_gs((4, 32, 64), None, cpu)
+    assert r_none is not None and r_none[0] is False and r_none[1].shape == (1,) and r_none[2] is True
+
+    monkeypatch.undo()
+
+    # 4. Python float `global_scale` on an NVFP4 experts module resolves & matches tensor `global_scale`
+    torch.manual_seed(77)
+    n_exp, h_dim, i_dim = 4, 32, 16
+    gu_f32 = torch.randn(n_exp, 2 * i_dim, h_dim) / math.sqrt(h_dim)
+    dn_f32 = torch.randn(n_exp, h_dim, i_dim) / math.sqrt(i_dim)
+    gu_p, gu_s, gu_gs = qa.quantize_nvfp4_tensor(gu_f32, group_size=16)
+    dn_p, dn_s, dn_gs = qa.quantize_nvfp4_tensor(dn_f32, group_size=16)
+
+    def _make_nvfp4_cpu_mod(gs_gu_val: Any, gs_dn_val: Any) -> nn.Module:
+        m = nn.Module()
+        m.register_buffer("gate_up_proj_packed", gu_p.clone())
+        m.register_buffer("gate_up_proj_scale", gu_s.clone())
+        m.register_buffer("down_proj_packed", dn_p.clone())
+        m.register_buffer("down_proj_scale", dn_s.clone())
+        m.gate_up_proj_global_scale = gs_gu_val  # type: ignore[attr-defined]
+        m.down_proj_global_scale = gs_dn_val  # type: ignore[attr-defined]
+        m.group_size = 16  # type: ignore[attr-defined]
+        m._qloop_nvfp4_scale_mode = "divisor"  # type: ignore[attr-defined]
+        m.act_fn = F.silu  # type: ignore[attr-defined]
+        return m
+
+    mod_t = _make_nvfp4_cpu_mod(gu_gs.clone(), dn_gs.clone())
+    mod_f = _make_nvfp4_cpu_mod(float(gu_gs.item()), float(dn_gs.item()))
+    spec_f = qa._resolve_w2_triton_moe_spec(mod_f, cpu, torch.bfloat16, h_dim, require_cuda_triton=False)
+    assert spec_f is not None and spec_f.kind == "moe_nvfp4"
+    assert spec_f.gu.gs_mode == 1 and spec_f.dn.gs_mode == 1
+    assert float(spec_f.gu.gs_t.item()) == pytest.approx(float(gu_gs.item()))
+    assert float(spec_f.dn.gs_t.item()) == pytest.approx(float(dn_gs.item()))
+
+    x_in = torch.randn(3, h_dim, dtype=torch.float32)
+    top_idx = torch.tensor([[0, 2], [3, 1], [2, 2]], dtype=torch.long)
+    top_w = torch.softmax(torch.randn(3, 2), dim=-1)
+    y_t, _ = qa._moe_routed_forward_impl(x_in, top_idx, top_w, mod_t)
+    y_f, _ = qa._moe_routed_forward_impl(x_in, top_idx, top_w, mod_f)
+    assert torch.allclose(y_f, y_t, atol=1e-5, rtol=1e-5)
+
+    # 5. `CUDAGraphDecodeRunner._capture_slot` logs full traceback on capture failure
+    class _FakeCudaDevice:
+        type = "cuda"
+
+    class _FakeCudaParam:
+        device = _FakeCudaDevice()
+
+    class _FakeTextModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed_tokens = nn.Identity()
+            self.layers = nn.ModuleList([nn.Identity()])
+
+        def parameters(self, recurse: bool = True) -> Any:
+            return iter([_FakeCudaParam()])
+
+    class _FakeStaticCache:
+        def __init__(self) -> None:
+            self._prefer_own_cache_position = False
+            self.cache_position = torch.zeros((1,), dtype=torch.int64)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        StaticQuantizedHybridCache,
+        "from_template_cache",
+        classmethod(lambda cls, *a, **kw: _FakeStaticCache()),
+    )
+    orig_zeros = torch.zeros
+    orig_ones = torch.ones
+    monkeypatch.setattr(
+        torch,
+        "zeros",
+        lambda shape, *a, **kw: orig_zeros(shape, dtype=kw.get("dtype", torch.float32)),
+    )
+    monkeypatch.setattr(
+        torch,
+        "ones",
+        lambda shape, *a, **kw: orig_ones(shape, dtype=kw.get("dtype", torch.float32)),
+    )
+
+    def _boom_stream(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("simulated graph capture boom")
+
+    monkeypatch.setattr(torch.cuda, "Stream", _boom_stream)
+
+    runner = CUDAGraphDecodeRunner(_FakeTextModel(), None, step_fn=lambda *a: None)  # type: ignore[arg-type]
+    with caplog.at_level(logging.WARNING, logger="qloop"):
+        slot = runner._capture_slot(
+            (1, 1, 64, "native"),
+            object(),
+            batch_size=1,
+            max_cache_len=64,
+            kv_mode="native",
+        )
+    assert slot is None
+    assert (1, 1, 64, "native") in runner._failed_keys
+    warn_msgs = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert any(
+        "capture failed for key=" in msg
+        and "Traceback (most recent call last):" in msg
+        and "RuntimeError: simulated graph capture boom" in msg
+        for msg in warn_msgs
+    ), f"expected warning with full traceback, got: {warn_msgs}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for real torch.cuda.CUDAGraph capture/replay")
+def test_cuda_graph_capture_w2_triton_moe_nvfp4_and_fp8() -> None:
+    """Real CUDA Graph capture & multi-step replay for NVFP4 (float/CPU-1elem/CUDA gs) and FP8 W2 MoE."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    dtype = torch.bfloat16
+    n_exp, h_dim, i_dim = 16, 128, 128
+    batch_tokens, top_k = 2, 4
+
+    torch.manual_seed(331)
+    gu_f32 = (torch.randn(n_exp, 2 * i_dim, h_dim) / math.sqrt(h_dim)).to(device)
+    dn_f32 = (torch.randn(n_exp, h_dim, i_dim) / math.sqrt(i_dim)).to(device)
+
+    gu_p, gu_s, gu_gs_cuda = qa.quantize_nvfp4_tensor(gu_f32, group_size=16)
+    dn_p, dn_s, dn_gs_cuda = qa.quantize_nvfp4_tensor(dn_f32, group_size=16)
+    gu_p, gu_s = gu_p.contiguous(), gu_s.contiguous()
+    dn_p, dn_s = dn_p.contiguous(), dn_s.contiguous()
+    gu_gs_cuda = gu_gs_cuda.to(device=device, dtype=torch.float32)
+    dn_gs_cuda = dn_gs_cuda.to(device=device, dtype=torch.float32)
+
+    def _build_nvfp4_mod(gs_variant: str) -> nn.Module:
+        mod = nn.Module()
+        mod.register_buffer("gate_up_proj_packed", gu_p)
+        mod.register_buffer("gate_up_proj_scale", gu_s)
+        mod.register_buffer("down_proj_packed", dn_p)
+        mod.register_buffer("down_proj_scale", dn_s)
+        mod.group_size = 16  # type: ignore[attr-defined]
+        mod._qloop_nvfp4_scale_mode = "divisor"  # type: ignore[attr-defined]
+        mod.act_fn = F.silu  # type: ignore[attr-defined]
+        if gs_variant == "cuda_tensor":
+            mod.register_buffer("gate_up_proj_global_scale", gu_gs_cuda.clone())
+            mod.register_buffer("down_proj_global_scale", dn_gs_cuda.clone())
+        elif gs_variant == "cpu_1elem":
+            mod.gate_up_proj_global_scale = gu_gs_cuda.detach().cpu().reshape(1).clone()  # type: ignore[attr-defined]
+            mod.down_proj_global_scale = dn_gs_cuda.detach().cpu().reshape(1).clone()  # type: ignore[attr-defined]
+        elif gs_variant == "py_float":
+            mod.gate_up_proj_global_scale = float(gu_gs_cuda.item())  # type: ignore[attr-defined]
+            mod.down_proj_global_scale = float(dn_gs_cuda.item())  # type: ignore[attr-defined]
+        else:
+            raise ValueError(f"unknown gs_variant={gs_variant!r}")
+        return mod
+
+    gu_fp8, gu_fp8_s = qa.quantize_fp8_blockwise(gu_f32, block_size=(128, 128))
+    dn_fp8, dn_fp8_s = qa.quantize_fp8_blockwise(dn_f32, block_size=(128, 128))
+    fp8_mod = nn.Module()
+    fp8_mod.register_buffer("gate_up_proj", gu_fp8.contiguous())
+    fp8_mod.register_buffer("gate_up_proj_scale_inv", gu_fp8_s.contiguous())
+    fp8_mod.register_buffer("down_proj", dn_fp8.contiguous())
+    fp8_mod.register_buffer("down_proj_scale_inv", dn_fp8_s.contiguous())
+    fp8_mod.weight_block_size = [128, 128]  # type: ignore[attr-defined]
+    fp8_mod.act_fn = F.silu  # type: ignore[attr-defined]
+
+    # 4 multi-step replay inputs: sparse distinct, duplicates, mixed sentinels (-1 / >=n_exp), all-sentinels
+    g = torch.Generator(device="cpu").manual_seed(404)
+    step_inputs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = [
+        (
+            (torch.randn(batch_tokens, h_dim, generator=g) * 0.5).to(device=device, dtype=dtype),
+            torch.tensor([[0, 5, 11, 15], [2, 7, 9, 14]], device=device, dtype=torch.long),
+            torch.softmax(torch.randn(batch_tokens, top_k, generator=g), dim=-1).to(device=device, dtype=torch.float32),
+        ),
+        (
+            (torch.randn(batch_tokens, h_dim, generator=g) * 0.5).to(device=device, dtype=dtype),
+            torch.tensor([[3, 3, 12, 0], [8, 8, 8, 1]], device=device, dtype=torch.long),
+            torch.softmax(torch.randn(batch_tokens, top_k, generator=g), dim=-1).to(device=device, dtype=torch.float32),
+        ),
+        (
+            (torch.randn(batch_tokens, h_dim, generator=g) * 0.5).to(device=device, dtype=dtype),
+            torch.tensor([[1, -1, 6, n_exp], [n_exp + 3, 4, -2, 13]], device=device, dtype=torch.long),
+            torch.softmax(torch.randn(batch_tokens, top_k, generator=g), dim=-1).to(device=device, dtype=torch.float32),
+        ),
+        (
+            (torch.randn(batch_tokens, h_dim, generator=g) * 0.5).to(device=device, dtype=dtype),
+            torch.tensor([[-1, -1, n_exp, n_exp + 1], [-3, n_exp, -1, n_exp + 2]], device=device, dtype=torch.long),
+            torch.softmax(torch.randn(batch_tokens, top_k, generator=g), dim=-1).to(device=device, dtype=torch.float32),
+        ),
+    ]
+
+    variants: list[tuple[str, nn.Module, str]] = [
+        ("nvfp4_cuda_tensor", _build_nvfp4_mod("cuda_tensor"), "moe_nvfp4"),
+        ("nvfp4_cpu_1elem", _build_nvfp4_mod("cpu_1elem"), "moe_nvfp4"),
+        ("nvfp4_py_float", _build_nvfp4_mod("py_float"), "moe_nvfp4"),
+        ("fp8_block128", fp8_mod, "moe_fp8"),
+    ]
+
+    nvfp4_outputs: dict[str, list[torch.Tensor]] = {}
+    with torch.no_grad():
+        for name, mod, expected_kind in variants:
+            static_h = torch.empty((batch_tokens, h_dim), device=device, dtype=dtype)
+            static_idx = torch.empty((batch_tokens, top_k), device=device, dtype=torch.long)
+            static_w = torch.empty((batch_tokens, top_k), device=device, dtype=torch.float32)
+
+            if qa._HAS_TRITON:
+                spec = qa._resolve_w2_triton_moe_dispatch(
+                    static_h, static_idx, mod, n_exp, 256, True
+                )
+                assert spec is not None and spec.kind == expected_kind, (
+                    f"{name}: expected Wave 2 Triton {expected_kind}, got {spec}"
+                )
+
+            capture_stream = torch.cuda.Stream(device=device)
+            capture_stream.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(capture_stream):
+                for _ in range(3):
+                    static_h.copy_(step_inputs[0][0])
+                    static_idx.copy_(step_inputs[0][1])
+                    static_w.copy_(step_inputs[0][2])
+                    _ = qa._moe_routed_forward_impl(static_h, static_idx, static_w, mod)[0]
+                capture_stream.synchronize()
+
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=capture_stream):
+                    static_out, _ = qa._moe_routed_forward_impl(static_h, static_idx, static_w, mod)
+            torch.cuda.current_stream(device).wait_stream(capture_stream)
+
+            step_outs: list[torch.Tensor] = []
+            for step_i, (h_s, idx_s, w_s) in enumerate(step_inputs):
+                static_h.copy_(h_s)
+                static_idx.copy_(idx_s)
+                static_w.copy_(w_s)
+                graph.replay()
+                got = static_out.clone()
+                ref, _ = qa._moe_routed_forward_impl(h_s, idx_s, w_s, mod)
+
+                assert torch.isfinite(got).all(), f"{name} step={step_i}: non-finite CUDA graph output"
+                if step_i == len(step_inputs) - 1:
+                    assert torch.equal(got, torch.zeros_like(got)), f"{name}: all-sentinel step must be exact zero"
+                else:
+                    assert float(got.float().abs().max().item()) > 0.0, f"{name} step={step_i}: unexpected all-zero out"
+                assert torch.allclose(got.float(), ref.float(), atol=5e-3, rtol=5e-3), (
+                    f"{name} step={step_i}: CUDA graph vs eager max_abs="
+                    f"{(got.float() - ref.float()).abs().max().item():.6f}"
+                )
+                step_outs.append(got)
+
+            if expected_kind == "moe_nvfp4":
+                nvfp4_outputs[name] = step_outs
+            torch.cuda.synchronize(device)
+
+    # All 3 NVFP4 global_scale forms (CUDA tensor, 1-elem CPU tensor, Python float) must match identically
+    for alt_name in ("nvfp4_cpu_1elem", "nvfp4_py_float"):
+        for step_i in range(len(step_inputs)):
+            base_out = nvfp4_outputs["nvfp4_cuda_tensor"][step_i].float()
+            alt_out = nvfp4_outputs[alt_name][step_i].float()
+            assert torch.allclose(alt_out, base_out, atol=5e-3, rtol=5e-3), (
+                f"{alt_name} vs nvfp4_cuda_tensor step={step_i}: max_abs={(alt_out - base_out).abs().max().item():.6f}"
+            )

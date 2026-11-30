@@ -57,6 +57,7 @@ from qloop.eval.runners import _depth_label, run_benchmark
 from qloop.eval.sprint2_audit import _BASE_ARM_SENTINELS, _load_arm_stack, _parse_int_list, build_smoke_cpu_stack
 from qloop.model.d1_lora import D1LoRAConfig, install_d1_lora
 from qloop.model.toy import ToyConfig, ToyForCausalLM
+from qloop.persona import resolve_system_prompt
 
 log = logging.getLogger("qloop")
 
@@ -1129,10 +1130,13 @@ def run_sprint2_reasoning(
     capabilities: Sequence[str] | None = None,
     arm_factories: Mapping[str, Callable[[], tuple[Any, str | None]]] | None = None,
     mode: str = "eval",
+    persona: str | None = None,
 ) -> dict[str, Any]:
     """Run head-to-head generative reasoning evaluation across ``arms`` and write JSON/MD artifacts."""
     if not arms:
         raise ValueError("run_sprint2_reasoning requires at least one arm")
+    persona_prompt = resolve_system_prompt(persona)
+    resolved_persona = persona.strip().lower() if (persona is not None and persona_prompt is not None) else "raw"
     t_start = time.perf_counter()
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -1283,6 +1287,7 @@ def run_sprint2_reasoning(
                             allow_mixed_cache=bool(allow_mixed_cache),
                             model_id=eff_model_id,
                             checkpoint_path=resolved_ckpt,
+                            persona=persona,
                         )
                         if is_cuda:
                             torch.cuda.synchronize(dev)
@@ -1391,6 +1396,7 @@ def run_sprint2_reasoning(
         "trained_groups": eff_trained,
         "enable_thinking": str(enable_thinking),
         "chat_template_kwargs": ctk or {},
+        "persona": resolved_persona,
         "batch_size": int(batch_size),
         "padded_batching": bool(padded_batching),
         "probe_max_new_tokens": int(probe_max_new_tokens),
@@ -1457,6 +1463,7 @@ def format_reasoning_markdown(report: Mapping[str, Any]) -> str:
             f"- **Thinking Mode:** `{report.get('enable_thinking')}` "
             f"(`chat_template_kwargs={report.get('chat_template_kwargs')}`)"
         ),
+        f"- **Persona:** `{report.get('persona', 'raw')}`",
         f"- **Batching:** `batch_size={report.get('batch_size')}`, `padded_batching={report.get('padded_batching')}`",
         f"- **Trained Contamination Groups:** `{', '.join(report.get('trained_groups') or []) or 'none'}`",
         f"- **Seed:** `{report.get('seed')}` | **Elapsed:** `{(report.get('metadata') or {}).get('elapsed_s', 0.0)}s`",
@@ -1708,6 +1715,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Qwen3.6 thinking control: auto (omit kwarg), true, or false (default: auto).",
     )
+    ap.add_argument(
+        "--persona",
+        type=str,
+        default=None,
+        help=(
+            "Optional system-prompt persona from qloop.persona "
+            "(e.g. grounded_peer, reasoning_crisp, raw; default: None)."
+        ),
+    )
     ap.add_argument("--batch-size", type=int, default=1, help="Generator batch size (default: 1).")
     ap.add_argument(
         "--padded-batching",
@@ -1792,6 +1808,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             offline_items=offline_items,
             arm_factories=factories,
             mode="smoke_cpu",
+            persona=args.persona,
         )
     else:
         try:
@@ -1830,6 +1847,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             probe_max_new_tokens=int(args.probe_max_new_tokens),
             overrides=args.overrides,
             mode="eval",
+            persona=args.persona,
         )
 
     print(format_reasoning_markdown(report))

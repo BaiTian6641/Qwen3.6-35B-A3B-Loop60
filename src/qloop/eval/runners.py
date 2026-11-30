@@ -23,6 +23,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from qloop.debug import require, stage
+from qloop.persona import apply_persona, resolve_system_prompt
 
 from .registry import BenchmarkSpec, get_spec, load_items, missing_requirements
 from .scoring import compute_family_pass_k, get_scorer, majority_vote, pass_at_k
@@ -516,7 +517,10 @@ def run_benchmark(spec: BenchmarkSpec | str, generator: Any, limit: int | None =
                   items: list[dict[str, Any]] | None = None, capabilities: Iterable[str] | None = None,
                   chunk_size: int | None = None, allow_mixed_cache: bool = False,
                   model_id: str | None = None, checkpoint_sha: str | None = None,
-                  checkpoint_path: str | None = None, dataset_rev: str | None = None) -> dict[str, Any]:
+                  checkpoint_path: str | None = None, dataset_rev: str | None = None,
+                  persona: str | None = None) -> dict[str, Any]:
+    persona_prompt = resolve_system_prompt(persona)
+    persona_key = persona.strip().lower() if (persona is not None and persona_prompt is not None) else None
     spec = get_spec(spec) if isinstance(spec, str) else spec
     require(spec.scorer is not None, f"benchmark {spec.name} has no local scorer; use qloop.eval.external "
             f"(harness={spec.harness})")
@@ -554,6 +558,8 @@ def run_benchmark(spec: BenchmarkSpec | str, generator: Any, limit: int | None =
         }
         if spec.revision is not None:
             cfg["revision"] = spec.revision
+        if persona_key is not None:
+            cfg["persona"] = persona_key
         run_identity = build_run_identity(
             spec,
             generator,
@@ -600,9 +606,9 @@ def run_benchmark(spec: BenchmarkSpec | str, generator: Any, limit: int | None =
                         continue
                     id_diff[k] = (old_val, new_val)
                 param_diff = {
-                    k: (old.get(k), v)
-                    for k, v in cfg.items()
-                    if k not in ("depths", "run_identity") and old.get(k) != v
+                    k: (old.get(k), cfg.get(k))
+                    for k in sorted((set(old) | set(cfg)) - {"depths", "run_identity"})
+                    if old.get(k) != cfg.get(k)
                 }
                 if id_diff or param_diff:
                     if not allow_mixed_cache:
@@ -650,6 +656,8 @@ def run_benchmark(spec: BenchmarkSpec | str, generator: Any, limit: int | None =
                 for c in range(0, len(todo), bs):
                     chunk = todo[c:c + bs]
                     prompts = [spec.build_prompt(it) for it in chunk]
+                    if persona_prompt is not None:
+                        prompts = [apply_persona(msgs, persona_key) for msgs in prompts]
                     seeds = [_item_seed(seed, it["id"]) for it in chunk]
                     outs = generator.generate(prompts, max_new_tokens=max_new, temperature=temperature, top_p=top_p,
                                               n=n_samples, seed=seeds, top_k=top_k, depth=d)
@@ -701,6 +709,7 @@ def run_benchmark(spec: BenchmarkSpec | str, generator: Any, limit: int | None =
             "kind": spec.kind,
             "scorer": spec.scorer,
             "contamination_group": spec.contamination_group,
+            "persona": persona_key or "raw",
             "run_identity": run_identity,
             "config": cfg,
             "depths": per_depth,
@@ -751,7 +760,8 @@ def run_suite(suite_cfg: dict[str, Any], generator: Any, out_dir: str,
     os.makedirs(out_dir, exist_ok=True)
     results: dict[str, Any] = {}
     allowed = {"limit", "depths", "n_samples", "max_new_tokens", "temperature", "top_p", "top_k", "seed",
-               "chunk_size", "allow_mixed_cache", "model_id", "checkpoint_sha", "checkpoint_path", "dataset_rev"}
+               "chunk_size", "allow_mixed_cache", "model_id", "checkpoint_sha", "checkpoint_path", "dataset_rev",
+               "persona"}
     for entry in cfg["benchmarks"]:
         e = {"name": entry} if isinstance(entry, str) else _as_dict(entry)
         name = e.get("name")

@@ -211,6 +211,19 @@ def _first_tensor_attr(mod: nn.Module, names: tuple[str, ...]) -> tuple[str | No
     return None, None
 
 
+def _first_global_scale_attr(
+    mod: nn.Module,
+    names: tuple[str, ...],
+) -> tuple[str | None, torch.Tensor | float | None]:
+    for name in names:
+        val = getattr(mod, name, None)
+        if isinstance(val, torch.Tensor):
+            return name, val
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return name, float(val)
+    return None, None
+
+
 def _iter_module_named_tensors(mod: nn.Module) -> list[tuple[str, torch.Tensor]]:
     out: list[tuple[str, torch.Tensor]] = []
     seen: set[str] = set()
@@ -1693,7 +1706,19 @@ def _resolve_triton_nvfp4_gs(
     if weight_global_scale is None:
         return False, torch.empty((1,), device=device, dtype=torch.float32), True, 1
     if not isinstance(weight_global_scale, torch.Tensor):
-        return True, torch.tensor([float(weight_global_scale)], device=device, dtype=torch.float32), True, 1
+        return True, torch.full((1,), float(weight_global_scale), device=device, dtype=torch.float32), True, 1
+
+    if (
+        weight_global_scale.device != device
+        and weight_global_scale.device.type == "cpu"
+        and weight_global_scale.numel() == 1
+    ):
+        return (
+            True,
+            torch.full((1,), float(weight_global_scale.item()), device=device, dtype=torch.float32),
+            True,
+            1,
+        )
 
     raw_gs = weight_global_scale.to(device=device, dtype=torch.float32)
     if raw_gs.ndim == 0 or raw_gs.numel() == 1:
@@ -1834,10 +1859,18 @@ def dequantize_nvfp4_tensor(
     # so eager & fused Triton compute identical `v * (sc * inv_gs)` with 0.0 max abs diff.
     gs_post: torch.Tensor | float | None = None
     if weight_global_scale is not None:
-        if isinstance(weight_global_scale, torch.Tensor):
+        if (
+            isinstance(weight_global_scale, torch.Tensor)
+            and weight_global_scale.device != u8.device
+            and weight_global_scale.device.type == "cpu"
+            and weight_global_scale.numel() == 1
+        ):
+            gs_val: torch.Tensor | float = float(weight_global_scale.item())
+            gs_broadcast_on_s = True
+        elif isinstance(weight_global_scale, torch.Tensor):
             gs_t = weight_global_scale.to(device=u8.device, dtype=torch.float32)
             if gs_t.ndim == 0 or gs_t.numel() == 1:
-                gs_val: torch.Tensor | float = gs_t.reshape(())
+                gs_val = gs_t.reshape(())
                 gs_broadcast_on_s = True
             elif fp4_val.ndim == 2:
                 if gs_t.ndim == 1 and gs_t.shape[0] == fp4_val.shape[0]:
@@ -2166,7 +2199,7 @@ def _dequant_linear_weight(
         if not isinstance(wp, torch.Tensor):
             wp = mod.weight
         ws = mod.weight_scale
-        gs_name, gs = _first_tensor_attr(mod, ("weight_global_scale", "global_scale", "weight_scale_2"))
+        gs_name, gs = _first_global_scale_attr(mod, ("weight_global_scale", "global_scale", "weight_scale_2"))
         gsize = int(getattr(mod, "group_size", None) or 16)
         mode = nvfp4_mode_override or _nvfp4_scale_mode_for_module(mod, gs_name)
         return dequantize_nvfp4_tensor(wp, ws, gs, dtype=dtype, group_size=gsize, global_scale_mode=mode)
@@ -2250,15 +2283,15 @@ def _is_expert_pair_transposed(
 
 
 def _slice_expert_scale(
-    scale: torch.Tensor | None,
+    scale: torch.Tensor | float | None,
     e: int,
     num_experts: int,
     *,
     weight_2d_shape: tuple[int, int] | None = None,
     block_size: tuple[int, int] | None = None,
-) -> torch.Tensor | None:
-    if scale is None:
-        return None
+) -> torch.Tensor | float | None:
+    if scale is None or not isinstance(scale, torch.Tensor):
+        return scale
     if scale.ndim == 0 or scale.numel() == 1:
         return scale
     if scale.ndim == 2 and num_experts > 0:
@@ -2301,16 +2334,16 @@ def _select_dim0(t: torch.Tensor, id_slice: slice | None, eids: torch.Tensor | N
 
 
 def _slice_expert_scale_batch(
-    scale: torch.Tensor | None,
+    scale: torch.Tensor | float | None,
     expert_ids: torch.Tensor | None,
     num_experts: int,
     *,
     weight_2d_shape: tuple[int, int] | None = None,
     block_size: tuple[int, int] | None = None,
     id_slice: slice | None = None,
-) -> torch.Tensor | None:
-    if scale is None:
-        return None
+) -> torch.Tensor | float | None:
+    if scale is None or not isinstance(scale, torch.Tensor):
+        return scale
     if scale.ndim == 0 or scale.numel() == 1:
         return scale
     eids = (
@@ -2408,11 +2441,11 @@ def _dequant_single_expert(
         n_exp = int(gu_p.shape[0])
         gu_s = experts_mod.gate_up_proj_scale
         dn_s = experts_mod.down_proj_scale
-        gu_gs_name, gu_gs = _first_tensor_attr(
+        gu_gs_name, gu_gs = _first_global_scale_attr(
             experts_mod,
             ("gate_up_proj_global_scale", "gate_up_global_scale", "gate_up_proj_scale_2"),
         )
-        dn_gs_name, dn_gs = _first_tensor_attr(
+        dn_gs_name, dn_gs = _first_global_scale_attr(
             experts_mod,
             ("down_proj_global_scale", "down_global_scale", "down_proj_scale_2"),
         )
@@ -2564,11 +2597,11 @@ def _dequant_experts_chunk(
         eids_t = None if id_slice is not None else torch.tensor(expert_ids, device=gu_p.device, dtype=torch.long)
         gu_s = experts_mod.gate_up_proj_scale
         dn_s = experts_mod.down_proj_scale
-        gu_gs_name, gu_gs = _first_tensor_attr(
+        gu_gs_name, gu_gs = _first_global_scale_attr(
             experts_mod,
             ("gate_up_proj_global_scale", "gate_up_global_scale", "gate_up_proj_scale_2"),
         )
-        dn_gs_name, dn_gs = _first_tensor_attr(
+        dn_gs_name, dn_gs = _first_global_scale_attr(
             experts_mod,
             ("down_proj_global_scale", "down_global_scale", "down_proj_scale_2"),
         )
@@ -3582,11 +3615,11 @@ def _resolve_w2_triton_moe_spec(
         ):
             return None
         gsize = int(getattr(experts_mod, "group_size", None) or 16)
-        gu_gs_name, gu_gs = _first_tensor_attr(
+        gu_gs_name, gu_gs = _first_global_scale_attr(
             experts_mod,
             ("gate_up_proj_global_scale", "gate_up_global_scale", "gate_up_proj_scale_2"),
         )
-        dn_gs_name, dn_gs = _first_tensor_attr(
+        dn_gs_name, dn_gs = _first_global_scale_attr(
             experts_mod,
             ("down_proj_global_scale", "down_global_scale", "down_proj_scale_2"),
         )
@@ -4270,6 +4303,8 @@ def _build_moe_dispatch_plan_zero_sync(
     `offs[-1] == N` holds for `torch._grouped_mm`, while `valid_sorted` zeroes their forward
     routing weights and backward `(grad_w, grad_y)` contributions exactly.
     """
+    if n_exp <= 0:
+        raise ValueError(f"n_exp must be > 0, got {n_exp}")
     k_slots = int(top_k_index.shape[1]) if top_k_index.ndim >= 2 else 1
     flat_idx = top_k_index.reshape(-1).to(device=device, dtype=torch.long)
     valid = (flat_idx >= 0) & (flat_idx < n_exp)
@@ -4278,7 +4313,8 @@ def _build_moe_dispatch_plan_zero_sync(
     valid_sorted = valid.index_select(0, perm)
     tok_sorted = torch.div(perm, k_slots, rounding_mode="floor")
     slot_sorted = perm % k_slots
-    counts = torch.bincount(sorted_e, minlength=n_exp)
+    counts = torch.zeros((n_exp,), device=device, dtype=torch.int32)
+    counts.scatter_add_(0, sorted_e, torch.ones_like(sorted_e, dtype=torch.int32))
     offs = counts.cumsum(0).to(torch.int32)
     return perm, tok_sorted, slot_sorted, valid_sorted, offs
 
@@ -5209,7 +5245,7 @@ def _calibrate_nvfp4_linear_scale_mode(
 ) -> None:
     if getattr(mod, "_qloop_nvfp4_scale_mode", None) is not None:
         return
-    gs_name, gs = _first_tensor_attr(mod, ("weight_global_scale", "global_scale", "weight_scale_2"))
+    gs_name, gs = _first_global_scale_attr(mod, ("weight_global_scale", "global_scale", "weight_scale_2"))
     if gs is None:
         return
     default_mode = _nvfp4_scale_mode_for_module(mod, gs_name)
@@ -5248,7 +5284,10 @@ def _calibrate_nvfp4_moe_scale_mode(
 ) -> None:
     if getattr(mod, "_qloop_nvfp4_scale_mode", None) is not None:
         return
-    gs_name, gs = _first_tensor_attr(mod, ("gate_up_proj_global_scale", "gate_up_global_scale", "gate_up_proj_scale_2"))
+    gs_name, gs = _first_global_scale_attr(
+        mod,
+        ("gate_up_proj_global_scale", "gate_up_global_scale", "gate_up_proj_scale_2"),
+    )
     if gs is None:
         return
     default_mode = _nvfp4_scale_mode_for_module(mod, gs_name)
@@ -5911,7 +5950,7 @@ def _layout_probe_key(mod: nn.Module, kind: str, dev: torch.device) -> tuple[Any
         wp = getattr(mod, "weight_packed", None)
         if not isinstance(wp, torch.Tensor):
             wp = mod.weight
-        gs_name, _ = _first_tensor_attr(mod, ("weight_global_scale", "global_scale", "weight_scale_2"))
+        gs_name, _ = _first_global_scale_attr(mod, ("weight_global_scale", "global_scale", "weight_scale_2"))
         return (kind, type(mod), inst_fwd, wp.dtype, gs_name, str(dev))
     if kind == "moe_fp8":
         sname, gu_s = _resolve_moe_fp8_scale(mod, mod.gate_up_proj, role="gu")
@@ -5919,7 +5958,10 @@ def _layout_probe_key(mod: nn.Module, kind: str, dev: torch.device) -> tuple[Any
     gu_p = getattr(mod, "gate_up_proj_packed", None)
     if not isinstance(gu_p, torch.Tensor):
         gu_p = mod.gate_up_proj
-    gs_name, _ = _first_tensor_attr(mod, ("gate_up_proj_global_scale", "gate_up_global_scale", "gate_up_proj_scale_2"))
+    gs_name, _ = _first_global_scale_attr(
+        mod,
+        ("gate_up_proj_global_scale", "gate_up_global_scale", "gate_up_proj_scale_2"),
+    )
     return (kind, type(mod), inst_fwd, gu_p.dtype, gs_name, str(dev))
 
 

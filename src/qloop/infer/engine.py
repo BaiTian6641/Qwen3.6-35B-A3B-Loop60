@@ -24,6 +24,7 @@ import logging
 import math
 import os
 import time
+import traceback
 import types
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -2913,10 +2914,11 @@ class CUDAGraphDecodeRunner:
                         )
         except Exception as exc:
             log.warning(
-                "CUDAGraphDecodeRunner: capture failed for key=%s (%s: %s); falling back to eager decode",
+                "CUDAGraphDecodeRunner: capture failed for key=%s (%s: %s); falling back to eager decode\n%s",
                 key,
                 type(exc).__name__,
                 exc,
+                traceback.format_exc(),
             )
             self._failed_keys.add(key)
             return None

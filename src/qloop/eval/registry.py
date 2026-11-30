@@ -1030,6 +1030,66 @@ def _load_hf_rows(spec: BenchmarkSpec, token: str | None = None) -> Iterable[dic
             rows.append(row)
         log.info("loaded github:%s[%s]: %d tasks", repo, spec.split, len(rows))
         return rows
+    hf_jsonl_files = spec.extra.get("hf_jsonl_files")
+    if hf_jsonl_files:
+        if isinstance(hf_jsonl_files, (str, bytes)) or not isinstance(hf_jsonl_files, Iterable):
+            raise ValueError(
+                f"{spec.name}: spec.extra['hf_jsonl_files'] must be a list of filenames, got {hf_jsonl_files!r}"
+            )
+        file_list = [str(fn).strip() for fn in hf_jsonl_files if str(fn).strip()]
+        if file_list:
+            try:
+                import huggingface_hub
+            except ImportError as e:
+                raise ImportError(
+                    f"loading {spec.hf_id} JSONL files needs `pip install huggingface_hub` (or pass offline_items=)"
+                ) from e
+            tok = token or os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+            rows: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
+            for fn in file_list:
+                try:
+                    local_path = huggingface_hub.hf_hub_download(
+                        spec.hf_id,
+                        fn,
+                        repo_type="dataset",
+                        revision=spec.revision,
+                        token=tok,
+                    )
+                except Exception as e:
+                    hint = " (gated dataset: accept the terms on the HF page and set HF_TOKEN)" if spec.gated else ""
+                    rev = f", revision={spec.revision!r}" if spec.revision is not None else ""
+                    raise RuntimeError(
+                        f"hf_hub_download({spec.hf_id!r}, {fn!r}, repo_type='dataset'{rev}) failed{hint}: "
+                        f"{type(e).__name__}: {e}"
+                    ) from e
+                with open(local_path, encoding="utf-8-sig") as f:
+                    for line in f:
+                        s = line.strip()
+                        if not s:
+                            continue
+                        rec = json.loads(s)
+                        require(
+                            isinstance(rec, dict),
+                            "HF JSONL row must be a JSON object",
+                            file=fn,
+                            path=str(local_path),
+                        )
+                        rid = _first(rec, ("question_id", "id"))
+                        if rid is not None:
+                            key = str(rid)
+                            if key in seen_ids:
+                                continue
+                            seen_ids.add(key)
+                        rows.append(rec)
+            log.info(
+                "loaded hf_jsonl %s (%s)%s: %d rows",
+                spec.hf_id,
+                ",".join(file_list),
+                f"@{spec.revision}" if spec.revision else "",
+                len(rows),
+            )
+            return rows
     try:
         import datasets
     except ImportError as e:
@@ -1149,10 +1209,10 @@ def _register_defaults() -> None:
           notes="APEX Shortlist (47 Olympiad math problems with symbolic answers, scored by MATH equivalence)."),
         S("livecodebench", "livecodebench/code_generation_lite", "release_v6", "test", "code", "lcb", {"code_exec"},
           contamination_group="livecodebench", prompt_builder=code_prompt, adapter=adapt_lcb, max_new_tokens=32768,
-          verified=False,
-          notes="config = version_tag. Filter by contest date after the base model cutoff via "
-                "extra.min_contest_date. Requires trust_remote_code on newer datasets versions.",
-          extra={"min_contest_date": "2025-02-01"}),
+          verified=True,
+          notes="LiveCodeBench release_v6 loaded script-free via raw HF JSONL files (test5.jsonl + test6.jsonl, "
+                "datasets>=4.0 safe) and filtered by extra.min_contest_date >= 2025-02-01.",
+          extra={"min_contest_date": "2025-02-01", "hf_jsonl_files": ["test5.jsonl", "test6.jsonl"]}),
         S("gpqa_diamond", "Idavidrein/gpqa", "gpqa_diamond", "train", "mcq", "mcq", set(), gated=True,
           contamination_group="gpqa", prompt_builder=mcq_prompt, adapter=adapt_gpqa, max_new_tokens=16384,
           verified=True, notes="198 questions; choices shuffled deterministically per Record ID."),

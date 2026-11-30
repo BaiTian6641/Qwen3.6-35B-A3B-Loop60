@@ -14,6 +14,7 @@ from qloop.eval.generate import GenOut
 from qloop.model.experts import param_group_of
 from qloop.train.rl import GRPOTrainer, TeacherClient, _Seq, group_advantages
 from qloop.train.sirsi import (
+    DEFAULT_SLOP_PATTERNS,
     TAG_AI_SLOP,
     TAG_LOOP_DEGENERATION,
     TAG_PREMATURE_EXIT,
@@ -23,6 +24,7 @@ from qloop.train.sirsi import (
     build_curriculum_sculpt_messages,
     build_hint_messages,
     detect_pathologies,
+    human_presence_metrics,
     map_char_span_to_token_mask,
     parse_and_decontaminate_sculpted_tasks,
     unlikelihood_span_loss,
@@ -132,6 +134,122 @@ def test_detect_pathologies_unclosed_think_premature_exit_and_antislop_invariant
     # All-pass tie-breaker: vibrant direct response beats boilerplate-heavy response
     adv_tie = group_advantages([r_correct_crisp, r_correct_sloppy])
     assert adv_tie is not None and adv_tie[0] > 0.0 > adv_tie[1]
+
+
+def test_detect_loop_onset_windowed_avoids_math_casework_and_mcq_false_positives():
+    # 1. Distant math casework spread across >500 tokens must NOT trigger with default loop_window_tokens=256,
+    #    whereas legacy loop_window_tokens=0 reproduces the old global false positive.
+    filler_a = " ".join(f"alpha_{i}" for i in range(180))
+    filler_b = " ".join(f"beta_{i}" for i in range(180))
+    filler_c = " ".join(f"gamma_{i}" for i in range(180))
+    repeated_clause = "The remaining boundary value satisfies the exact parity constraint on the interval."
+    distant_casework = (
+        f"Case 1: {repeated_clause} {filler_a}\n"
+        f"Case 2: {repeated_clause} {filler_b}\n"
+        f"Case 3: {repeated_clause} {filler_c}\n"
+        "Combining all three cases yields \\boxed{277}."
+    )
+    res_win = detect_pathologies(distant_casework, reward=1.0)
+    assert TAG_LOOP_DEGENERATION not in res_win.tags
+    assert res_win.loop_onset_char is None
+
+    res_legacy = detect_pathologies(distant_casework, reward=1.0, cfg={"loop_window_tokens": 0})
+    assert TAG_LOOP_DEGENERATION in res_legacy.tags
+
+    # 2. 10-way SuperGPQA-style MCQ option elimination with spaced LaTeX formulas must NOT false-positive.
+    mcq_lines = [
+        "Let us check each of the ten candidate signal expressions carefully:",
+        "A) $\\operatorname{sin} \\pi t \\left[ u ( t ) - u ( t - 1 ) \\right]$ fails at t = 1.5 because pulse ends.",
+        "B) $\\operatorname{sin} \\pi t \\left[ u ( t ) - u ( t - 2 ) \\right]$ matches the full period on [0, 2].",
+        "C) $\\operatorname{sin} \\pi t \\left[ u ( t - 2 ) - u ( t ) \\right]$ has inverted sign on the interval.",
+        "D) $\\operatorname{sin} \\pi t \\left[ u ( t ) + u ( t - 2 ) \\right]$ stays nonzero for all t > 2.",
+        "E) $\\operatorname{sin} \\pi t \\left[ u ( t ) - u ( t + 2 ) \\right]$ activates on negative time [-2, 0].",
+        "F) $\\operatorname{sin} \\pi t \\left[ u ( t + 1 ) - u ( t - 1 ) \\right]$ is shifted left by one unit.",
+        "G) $\\operatorname{cos} \\pi t \\left[ u ( t ) - u ( t - 2 ) \\right]$ starts at 1 instead of 0.",
+        "H) $\\operatorname{sin} 2 \\pi t \\left[ u ( t ) - u ( t - 2 ) \\right]$ doubles the frequency.",
+        "I) $\\operatorname{sin} \\pi t \\left[ u ( t - 1 ) - u ( t - 3 ) \\right]$ is delayed by one second.",
+        "J) $\\operatorname{sin} \\pi t \\left[ u ( t ) - u ( t - 4 ) \\right]$ spans two full periods.",
+        "Therefore the unique valid choice is B.",
+    ]
+    mcq_text = "\n".join(mcq_lines)
+    assert TAG_LOOP_DEGENERATION not in detect_pathologies(mcq_text, reward=1.0).tags
+
+    # 3. Markdown table separator line must NOT trigger char-level loop detection.
+    table_text = (
+        "| Species | Initial (M) | Change (M) | Equilibrium (M) |\n"
+        "|-----------|-------------|------------|-----------------|\n"
+        "| H2 | 1.00 | -x | 1.00 - x |\n"
+        "Solving gives x = 0.25."
+    )
+    assert TAG_LOOP_DEGENERATION not in detect_pathologies(table_text, reward=1.0).tags
+
+    # 4. Genuine degenerate loops ARE 100% caught under default window=256:
+    alg_loop = "The relationship is: a^2 + b^2 + c^2 = " + "5d^2 - 5d^2 + 5d^2 = " * 8
+    res_alg = detect_pathologies(alg_loop, reward=0.0)
+    assert TAG_LOOP_DEGENERATION in res_alg.tags
+    assert res_alg.loop_onset_char is not None
+
+    parity_loop = (
+        "Checking parity recursion: "
+        + "If a_1 is odd and a_2 is even then S_2 equals a_1 minus a_2 and we test a_3 next. " * 4
+    )
+    res_parity = detect_pathologies(parity_loop, reward=0.0)
+    assert TAG_LOOP_DEGENERATION in res_parity.tags
+    assert res_parity.loop_onset_char is not None
+
+    # 5. Config validation for loop_window_tokens.
+    assert SIRSIConfig().loop_window_tokens == 256
+    assert SIRSIConfig.from_dict({"loop_window_tokens": 128}).loop_window_tokens == 128
+    with pytest.raises(AssertionError, match="loop_window_tokens"):
+        SIRSIConfig.from_dict({"loop_window_tokens": -1})
+
+
+def test_detect_pathologies_bilingual_en_zh_antislop_and_legacy_parity():
+    # All 21 original EN slop patterns remain preserved at the front of DEFAULT_SLOP_PATTERNS.
+    assert len(DEFAULT_SLOP_PATTERNS) > 21
+    assert DEFAULT_SLOP_PATTERNS[0].startswith(r"\bcertainly!")
+    assert DEFAULT_SLOP_PATTERNS[20].startswith(r"\bi\s+hope\s+this\s+helps!")
+
+    # Modern EN tells
+    en_modern = (
+        "<think>compute directly</think>\n"
+        "That's an insightful question! Here's a comprehensive breakdown.\n"
+        "### 🎯 Core Idea\n"
+        "Let's break this down step by step: it's not just faster, it's cleaner.\n"
+        "Hope that helps! Let me know if you need anything else."
+    )
+    p_en = detect_pathologies(en_modern, reward=1.0, cfg={"max_slop_penalty": 0.05})
+    assert TAG_AI_SLOP in p_en.tags
+    assert len(p_en.slop_hits) >= 5
+    assert 0.0 < p_en.slop_penalty <= 0.05
+
+    # Modern ZH tells (客服腔 / 公文腔 / 翻译腔)
+    zh_modern = (
+        "<think>直接计算结果即可</think>\n"
+        "这是一个非常好的问题！很高兴为您解答。\n"
+        "让我们一步步来深入探讨：值得注意的是，这不仅仅是速度提升，更是全方位赋能与打造生态闭环。\n"
+        "需要指出的是，总而言之，方案可行。希望以上信息能帮到您，如果您还有任何问题，请随时告诉我！"
+    )
+    p_zh = detect_pathologies(zh_modern, reward=1.0, cfg={"max_slop_penalty": 0.05})
+    assert TAG_AI_SLOP in p_zh.tags
+    assert len(p_zh.slop_hits) >= 7
+    assert 0.0 < p_zh.slop_penalty <= 0.05
+
+    # ZH slop strictly inside <think> MUST NOT be penalized when final answer is clean.
+    zh_think_only = (
+        "<think>这是一个非常好的问题，值得注意的是总而言之，需要指出的是全方位赋能。</think>\n"
+        "直接用滑动窗口把 n-gram 匹配限制在 256 个 token 内即可，不会误杀正常分情况讨论。"
+    )
+    p_zh_clean = detect_pathologies(zh_think_only, reward=1.0)
+    assert TAG_AI_SLOP not in p_zh_clean.tags
+    assert p_zh_clean.slop_hits == []
+    assert p_zh_clean.slop_penalty == 0.0
+
+    # Metrics helper consistency check
+    m_clean = human_presence_metrics(zh_think_only)
+    m_slop = human_presence_metrics(zh_modern)
+    assert m_clean["slop_count"] == 0 and m_slop["slop_count"] >= 7
+    assert m_clean["human_presence_score"] > m_slop["human_presence_score"] + 0.5
 
 
 # ============================================================================ unlikelihood loss & span mask

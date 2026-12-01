@@ -514,6 +514,9 @@ class HotExpertDeltas(nn.Module):
     scale = alpha / rank).
     """
 
+    _STATIC_DECODE_MAX_TOKENS: int = 16
+    _STATIC_DECODE_MAX_HOT: int = 32
+
     def __init__(self, model: nn.Module, hot: dict[int, list[int]], rank: int = 0, alpha: float | None = None,
                  dtype: torch.dtype | None = None, dequant_fn: DequantFn | None = None,
                  num_experts: int | None = None, top_k: int | None = None, norm_topk_prob: bool | None = None):
@@ -550,6 +553,8 @@ class HotExpertDeltas(nn.Module):
         object.__setattr__(self, "_pending", {})
         object.__setattr__(self, "_is_probs", {})
         object.__setattr__(self, "_ckpt_route_stack", {})
+        object.__setattr__(self, "_static_base_cache", {})
+        object.__setattr__(self, "_cudagraph_safe_decode_override", None)
         n = sum(p.numel() for p in self.parameters())
         log.info("hot-expert deltas: %d layers, %d experts, rank=%s, %.2fM trainable params", len(self.hot),
                  sum(len(v) for v in self.hot.values()), self.rank or "full", n / 1e6)
@@ -612,6 +617,37 @@ class HotExpertDeltas(nn.Module):
     def attached(self) -> bool:
         return bool(self._handles)
 
+    @property
+    def cudagraph_safe_decode(self) -> bool:
+        override = getattr(self, "_cudagraph_safe_decode_override", None)
+        if override is not None:
+            return bool(override)
+        return all(len(v) <= self._STATIC_DECODE_MAX_HOT for v in self.hot.values())
+
+    @cudagraph_safe_decode.setter
+    def cudagraph_safe_decode(self, value: bool | None) -> None:
+        object.__setattr__(
+            self,
+            "_cudagraph_safe_decode_override",
+            None if value is None else bool(value),
+        )
+
+    def clear_static_cache(self, layer: int | None = None) -> None:
+        """Clear cached frozen base-weight stacks used by the vectorized static decode path."""
+        cache = getattr(self, "_static_base_cache", None)
+        if not cache:
+            return
+        if layer is None:
+            cache.clear()
+        else:
+            target = int(layer)
+            for k in [k for k in cache if k[0] == target]:
+                cache.pop(k, None)
+
+    def _apply(self, fn: Any, recurse: bool = True) -> HotExpertDeltas:
+        self.clear_static_cache()
+        return super()._apply(fn, recurse=recurse)
+
     def _load_from_state_dict(
         self,
         state_dict: dict[str, Any],
@@ -626,6 +662,7 @@ class HotExpertDeltas(nn.Module):
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
         self.clear_checkpoint_cache()
+        self.clear_static_cache()
 
     def clear_checkpoint_cache(self, layer: int | None = None) -> None:
         """Clear cached checkpoint routing replay decisions and any pending per-call routes."""
@@ -671,6 +708,7 @@ class HotExpertDeltas(nn.Module):
             h.remove()
         self._handles.clear()
         self.clear_checkpoint_cache()
+        self.clear_static_cache()
 
     def _pre_hook(self, layer: int):
         def hook(mod: nn.Module, args: Any) -> None:
@@ -729,7 +767,96 @@ class HotExpertDeltas(nn.Module):
             return (new, *out[1:]) if isinstance(out, tuple) else new
         return hook
 
+    def _get_static_base(
+        self,
+        layer: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return cached `(hot_ids [K], gu_base [K, 2I, H], dn_base [K, H, I])` of frozen base weights.
+
+        ONLY frozen base weights are cached (never trainable delta parameters). If a different
+        `(device, dtype)` arrives for `layer`, stale entries for `layer` are evicted immediately so
+        VRAM never accumulates across device/dtype moves.
+        """
+        key = (layer, device, dtype)
+        cached = self._static_base_cache.get(key)
+        if cached is not None:
+            return cached
+        for stale_key in [k for k in self._static_base_cache if k[0] == layer]:
+            self._static_base_cache.pop(stale_key, None)
+        with torch.no_grad():
+            experts = self.hot[layer]
+            hot_ids = torch.tensor(experts, dtype=torch.long, device=device)
+            pairs = [self.base_weights(layer, e) for e in experts]
+            gu_base = torch.stack(
+                [g.detach().to(device=device, dtype=dtype) for g, _ in pairs], dim=0
+            ).contiguous()
+            dn_base = torch.stack(
+                [d.detach().to(device=device, dtype=dtype) for _, d in pairs], dim=0
+            ).contiguous()
+        entry = (hot_ids, gu_base, dn_base)
+        self._static_base_cache[key] = entry
+        return entry
+
+    def _delta_static(self, layer: int, x: torch.Tensor, route: RouteInfo) -> torch.Tensor:
+        """Zero-host-sync, CUDAGraph-safe vectorized hot-expert delta path.
+
+        Reads frozen base weights from `_static_base_cache` and LIVE trainable `Parameter` tensors
+        from `self.deltas[f"L{layer}"]` via `torch.stack(...)` on every call so in-place optimizer
+        steps, `kl_ref_mode='init_weights'` weight swaps, and rollbacks take effect immediately
+        during CUDA Graph replay without re-capturing.
+        """
+        experts = self.hot[layer]
+        if not experts:
+            return torch.zeros_like(x)
+        ld = self.deltas[f"L{layer}"]
+        act = getattr(self._infos[layer].experts, "act_fn", None) or F.silu
+        hot_ids, gu_base, dn_base = self._get_static_base(layer, x.device, x.dtype)
+
+        match = route.top_idx.unsqueeze(-1) == hot_ids  # [N, top_k, K]
+        w_hot = (match.to(route.top_w.dtype) * route.top_w.unsqueeze(-1)).sum(dim=1)  # [N, K]
+
+        x_c = x.contiguous()
+        x_k = x_c.unsqueeze(0).expand(len(experts), x_c.shape[0], x_c.shape[1])  # [K, N, H]
+        gu_b = torch.bmm(x_k, gu_base.transpose(1, 2))  # [K, N, 2I]
+        if self.rank <= 0:
+            d_gu = torch.stack([ld.gate_up[str(e)] for e in experts], dim=0).to(device=x.device, dtype=x.dtype)
+            gu_m = gu_b + torch.bmm(x_k, d_gu.transpose(1, 2))
+        else:
+            gu_A = torch.stack([ld.gate_up_A[str(e)] for e in experts], dim=0).to(device=x.device, dtype=x.dtype)
+            gu_B = torch.stack([ld.gate_up_B[str(e)] for e in experts], dim=0).to(device=x.device, dtype=x.dtype)
+            gu_m = gu_b + torch.bmm(torch.bmm(x_k, gu_A.transpose(1, 2)), gu_B.transpose(1, 2)) * self.scale
+
+        g_b, u_b = gu_b.chunk(2, dim=-1)
+        h_b = act(g_b) * u_b
+        g_m, u_m = gu_m.chunk(2, dim=-1)
+        h_m = act(g_m) * u_m
+
+        d_base = torch.bmm(h_m - h_b, dn_base.transpose(1, 2))  # [K, N, H]
+        if self.rank <= 0:
+            d_dn = torch.stack([ld.down[str(e)] for e in experts], dim=0).to(device=x.device, dtype=x.dtype)
+            d_all = d_base + torch.bmm(h_m, d_dn.transpose(1, 2))
+        else:
+            dn_A = torch.stack([ld.down_A[str(e)] for e in experts], dim=0).to(device=x.device, dtype=x.dtype)
+            dn_B = torch.stack([ld.down_B[str(e)] for e in experts], dim=0).to(device=x.device, dtype=x.dtype)
+            d_all = d_base + torch.bmm(torch.bmm(h_m, dn_A.transpose(1, 2)), dn_B.transpose(1, 2)) * self.scale
+
+        return (d_all * w_hot.transpose(0, 1).unsqueeze(-1).to(d_all.dtype)).sum(dim=0)  # [N, H]
+
     def _delta(self, layer: int, x: torch.Tensor, route: RouteInfo) -> torch.Tensor | None:
+        capturing = bool(x.is_cuda and torch.cuda.is_current_stream_capturing())
+        override = getattr(self, "_cudagraph_safe_decode_override", None)
+        allow_static = (
+            override is True
+            or (override is None and len(self.hot[layer]) <= self._STATIC_DECODE_MAX_HOT)
+        )
+        if capturing or (
+            not torch.is_grad_enabled()
+            and allow_static
+            and int(x.shape[0]) <= self._STATIC_DECODE_MAX_TOKENS
+        ):
+            return self._delta_static(layer, x, route)
         info = self._infos[layer]
         ld = self.deltas[f"L{layer}"]
         act = getattr(info.experts, "act_fn", None) or F.silu
@@ -777,6 +904,7 @@ class HotExpertDeltas(nn.Module):
                     dn[e] += ddn.to(dn.dtype)
                 n += 1
         self.reset_()
+        self.clear_static_cache()
         log.info("merged %d hot-expert deltas into the fused base weights (deltas reset to zero)", n)
         return n
 
@@ -991,6 +1119,9 @@ def fold_expert_deltas_state_into_base_(
             dn[e] += ddn.to(dn.dtype)
         folded.add((layer, e))
     if folded:
+        ed = getattr(find_text_model(model), "expert_deltas", None)
+        if hasattr(ed, "clear_static_cache"):
+            ed.clear_static_cache()
         log.info("folded %d prior-stage hot-expert deltas into float base experts", len(folded))
     return folded
 

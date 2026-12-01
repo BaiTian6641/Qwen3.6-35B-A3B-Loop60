@@ -471,12 +471,8 @@ def _has_mounted_engram(model: Any) -> bool:
     return False
 
 
-def _has_mounted_hot_deltas(model: Any) -> bool:
-    """Return True if `model` (or any submodule) has mounted `HotExpertDeltas` hooks.
-
-    `HotExpertDeltas._delta()` dispatches active hot experts via `(route.top_idx == e).nonzero()`,
-    which requires a host-device sync and cannot be captured inside a CUDA graph.
-    """
+def _iter_mounted_hot_deltas(model: Any) -> Iterator[Any]:
+    """Yield every mounted `HotExpertDeltas`-like object found on `model` or its submodules."""
     hot_delta_types = ("HotExpertDeltas", "_StandaloneHotExpertDeltas")
 
     def _is_hot_deltas_obj(obj: Any, *, from_attr: bool = False) -> bool:
@@ -498,18 +494,21 @@ def _has_mounted_hot_deltas(model: Any) -> bool:
         return False
 
     seen: set[int] = set()
+    yielded: set[int] = set()
     stack: list[Any] = [model]
     while stack:
         cur = stack.pop()
         if cur is None or id(cur) in seen:
             continue
         seen.add(id(cur))
-        if _is_hot_deltas_obj(cur):
-            return True
+        if _is_hot_deltas_obj(cur) and id(cur) not in yielded:
+            yielded.add(id(cur))
+            yield cur
         for attr in ("expert_deltas", "hot_deltas"):
             val = getattr(cur, attr, None)
-            if val is not None and _is_hot_deltas_obj(val, from_attr=True):
-                return True
+            if val is not None and _is_hot_deltas_obj(val, from_attr=True) and id(val) not in yielded:
+                yielded.add(id(val))
+                yield val
         for attr in ("model", "backbone"):
             nxt = getattr(cur, attr, None)
             if nxt is not None and id(nxt) not in seen:
@@ -519,12 +518,36 @@ def _has_mounted_hot_deltas(model: Any) -> bool:
                 if id(mod) in seen:
                     continue
                 seen.add(id(mod))
-                if _is_hot_deltas_obj(mod):
-                    return True
+                if _is_hot_deltas_obj(mod) and id(mod) not in yielded:
+                    yielded.add(id(mod))
+                    yield mod
                 for attr in ("expert_deltas", "hot_deltas"):
                     val = getattr(mod, attr, None)
-                    if val is not None and _is_hot_deltas_obj(val, from_attr=True):
-                        return True
+                    if val is not None and _is_hot_deltas_obj(val, from_attr=True) and id(val) not in yielded:
+                        yielded.add(id(val))
+                        yield val
+
+
+def _has_mounted_hot_deltas(model: Any) -> bool:
+    """Return True if `model` (or any submodule) has mounted `HotExpertDeltas` hooks."""
+    return any(True for _ in _iter_mounted_hot_deltas(model))
+
+
+def _has_cudagraph_unsafe_hot_deltas(model: Any, *, decode_tokens: int | None = None) -> bool:
+    """Return True if `model` has mounted `HotExpertDeltas` that cannot safely run in a CUDA graph.
+
+    A mounted `HotExpertDeltas` is considered CUDA-graph-safe only when
+    `bool(getattr(mod, "cudagraph_safe_decode", False))` is True (and, when `decode_tokens` is
+    provided, `decode_tokens <= getattr(mod, "_STATIC_DECODE_MAX_TOKENS", decode_tokens)` so
+    eager warmup in `CUDAGraphDecodeRunner` populates `_static_base_cache` before capture).
+    """
+    for mod in _iter_mounted_hot_deltas(model):
+        if not bool(getattr(mod, "cudagraph_safe_decode", False)):
+            return True
+        if decode_tokens is not None:
+            max_tok = getattr(mod, "_STATIC_DECODE_MAX_TOKENS", None)
+            if max_tok is not None and int(decode_tokens) > int(max_tok):
+                return True
     return False
 
 
@@ -1041,7 +1064,7 @@ class Generator:
             and getattr(cache, "mode", None) != "hadamard_int4"
             and getattr(cache, "_pending_replay", None) is None
             and not _has_mounted_engram(self.model)
-            and not _has_mounted_hot_deltas(self.model)
+            and not _has_cudagraph_unsafe_hot_deltas(self.model, decode_tokens=b)
             and all(lens[0] == seq_l for seq_l in lens)
         )
         cg_slot: Any = None

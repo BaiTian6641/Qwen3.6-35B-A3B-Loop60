@@ -1,4 +1,6 @@
 """ESFT primitives on the structurally faithful toy: router scan, hot-expert deltas, freezing."""
+from __future__ import annotations
+
 import copy
 
 import pytest
@@ -882,3 +884,303 @@ def test_fold_expert_deltas_warn_non_float_toggle(
         folded_warn = fold_expert_deltas_state_into_base_(model, saved, warn_non_float=True)
     assert folded_warn == set()
     assert any("skipping fold of expert 0 into non-float base weights" in rec.message for rec in caplog.records)
+
+
+# ============================================================================
+# Vectorized zero-host-sync / CUDAGraph-safe static decode path tests
+# ============================================================================
+
+
+def _make_nvfp4_experts_for_static_test(orig_experts: torch.nn.Module) -> torch.nn.Module:
+    """Wrap `ToyExperts` fused float weights into buffer-backed NVFP4 experts."""
+    import torch.nn.functional as F
+
+    from qloop.model.quant_autograd import dequantize_nvfp4_tensor, quantize_nvfp4_tensor
+
+    class _NVFP4Experts(torch.nn.Module):
+        def __init__(self, gu: torch.Tensor, dn: torch.Tensor, group_size: int = 16) -> None:
+            super().__init__()
+            self.num_experts = int(gu.shape[0])
+            self.intermediate_size = int(dn.shape[2])
+            self.hidden_size = int(dn.shape[1])
+            self.group_size = int(group_size)
+            self.global_scale_mode = "divisor"
+            gu_p, gu_s, gu_gs = quantize_nvfp4_tensor(
+                gu.detach().float(), group_size=self.group_size, global_scale_mode=self.global_scale_mode
+            )
+            dn_p, dn_s, dn_gs = quantize_nvfp4_tensor(
+                dn.detach().float(), group_size=self.group_size, global_scale_mode=self.global_scale_mode
+            )
+            self.register_buffer("gate_up_proj_packed", gu_p)
+            self.register_buffer("gate_up_proj_scale", gu_s)
+            self.register_buffer("gate_up_proj_global_scale", gu_gs)
+            self.register_buffer("down_proj_packed", dn_p)
+            self.register_buffer("down_proj_scale", dn_s)
+            self.register_buffer("down_proj_global_scale", dn_gs)
+
+        def forward(
+            self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.zeros_like(hidden_states)
+            for e in torch.unique(top_k_index).tolist():
+                eid = int(e)
+                tok, slot = (top_k_index == eid).nonzero(as_tuple=True)
+                if tok.numel() == 0:
+                    continue
+                gu = dequantize_nvfp4_tensor(
+                    self.gate_up_proj_packed[eid],
+                    self.gate_up_proj_scale[eid],
+                    self.gate_up_proj_global_scale,
+                    dtype=hidden_states.dtype,
+                    group_size=self.group_size,
+                    global_scale_mode=self.global_scale_mode,
+                )
+                dn = dequantize_nvfp4_tensor(
+                    self.down_proj_packed[eid],
+                    self.down_proj_scale[eid],
+                    self.down_proj_global_scale,
+                    dtype=hidden_states.dtype,
+                    group_size=self.group_size,
+                    global_scale_mode=self.global_scale_mode,
+                )
+                gate, up = F.linear(hidden_states[tok], gu).chunk(2, dim=-1)
+                y = F.linear(F.silu(gate) * up, dn)
+                out.index_add_(0, tok, y * top_k_weights[tok, slot, None].to(hidden_states.dtype))
+            return out
+
+    return _NVFP4Experts(orig_experts.gate_up_proj, orig_experts.down_proj, group_size=16)
+
+
+@pytest.mark.parametrize("base_kind", ["float", "nvfp4"])
+@pytest.mark.parametrize("dtype,tol", [(torch.float64, 1e-12), (torch.float32, 1e-5)])
+@pytest.mark.parametrize("rank,alpha", [(0, None), (8, 16.0)])
+@pytest.mark.parametrize("n_tokens", [1, 4, 8])
+def test_delta_static_exact_parity_with_sparse_delta(
+    base_kind: str,
+    dtype: torch.dtype,
+    tol: float,
+    rank: int,
+    alpha: float | None,
+    n_tokens: int,
+) -> None:
+    """`_delta_static()` matches sparse `_delta()` across dtypes, ranks, token counts, hit counts, and NVFP4."""
+    from qloop.model.experts import RouteInfo
+    from qloop.model.quant_autograd import auto_dequant_expert_fn
+
+    layer = 5
+    hot_experts = [0, 2, 5]  # cold experts: 1, 3, 4, 6, 7
+    model = build_toy(seed=17)
+    if base_kind == "nvfp4":
+        model.model.layers[layer].mlp.experts = _make_nvfp4_experts_for_static_test(
+            model.model.layers[layer].mlp.experts
+        )
+    else:
+        model = model.to(dtype=dtype)
+
+    dequant_calls = 0
+
+    def _counting_dequant(exp_mod: torch.nn.Module, e: int) -> tuple[torch.Tensor, torch.Tensor]:
+        nonlocal dequant_calls
+        dequant_calls += 1
+        return auto_dequant_expert_fn(exp_mod, e)
+
+    deltas = HotExpertDeltas(
+        model,
+        {layer: hot_experts},
+        rank=rank,
+        alpha=alpha,
+        dtype=dtype,
+        dequant_fn=_counting_dequant if base_kind == "nvfp4" else None,
+    )
+    assert deltas.cudagraph_safe_decode is True
+    if rank > 0:
+        assert deltas.scale == pytest.approx(2.0)
+
+    # Zero-init deltas produce exact zero from `_delta_static()`
+    gen = torch.Generator().manual_seed(100 + n_tokens)
+    x = torch.randn(n_tokens, 32, generator=gen, dtype=dtype)
+    probs = torch.softmax(torch.randn(n_tokens, 8, generator=gen, dtype=dtype), dim=-1)
+    top_w0 = torch.tensor([[0.6, 0.4]] * n_tokens, dtype=dtype)
+    top_idx0 = torch.tensor([[0, 2]] * n_tokens, dtype=torch.long)
+    with torch.no_grad():
+        zero_out = deltas._delta_static(layer, x, RouteInfo(probs, top_w0, top_idx0))
+    assert torch.equal(zero_out, torch.zeros_like(x))
+
+    # Randomize all delta parameters (including B matrices) so deltas have strong non-zero effect
+    _randomize(deltas.parameters(), scale=0.25, seed=31)
+
+    # Test patterns covering 0 hot hits, 1 hot hit, and multiple (2) hot hits
+    if n_tokens == 1:
+        patterns = [
+            torch.tensor([[1, 3]], dtype=torch.long),  # 0 hot hits
+            torch.tensor([[2, 4]], dtype=torch.long),  # 1 hot hit
+            torch.tensor([[0, 5]], dtype=torch.long),  # 2 hot hits
+        ]
+    else:
+        rows = [
+            [1, 3],  # token 0: 0 hot hits
+            [2, 4],  # token 1: 1 hot hit
+            [0, 5],  # token 2: 2 hot hits (multiple)
+            [5, 6],  # token 3: 1 hot hit
+            [7, 1],  # token 4: 0 hot hits
+            [2, 0],  # token 5: 2 hot hits (multiple)
+            [3, 5],  # token 6: 1 hot hit
+            [0, 2],  # token 7: 2 hot hits (multiple)
+        ]
+        patterns = [torch.tensor(rows[:n_tokens], dtype=torch.long)]
+
+    # Clear cache & reset dequant counter to verify cache reuse across calls
+    deltas.clear_static_cache()
+    dequant_calls = 0
+
+    for idx_i, top_idx in enumerate(patterns):
+        w_raw = torch.rand(n_tokens, 2, generator=gen, dtype=dtype) + 0.1
+        top_w = w_raw / w_raw.sum(dim=-1, keepdim=True)
+        route = RouteInfo(probs, top_w, top_idx)
+
+        before_static = dequant_calls
+        with torch.no_grad():
+            got_static = deltas._delta_static(layer, x, route)
+        if base_kind == "nvfp4":
+            # Static path populates cache once on first call (K=3 dequants) and does 0 dequants on hits
+            expected_delta_dequants = len(hot_experts) if idx_i == 0 else 0
+            assert (dequant_calls - before_static) == expected_delta_dequants, (
+                f"expected {expected_delta_dequants} dequants in _delta_static on pattern {idx_i}, "
+                f"got {dequant_calls - before_static}"
+            )
+
+        # Force sparse `_delta()` via grad-enabled mode (must NOT touch `_static_base_cache`)
+        cache_before_sparse = dict(deltas._static_base_cache)
+        with torch.enable_grad():
+            got_sparse = deltas._delta(layer, x.detach(), route)
+        assert deltas._static_base_cache == cache_before_sparse
+        got_sparse = torch.zeros_like(x) if got_sparse is None else got_sparse.detach()
+
+        max_diff = float((got_static - got_sparse).abs().max().item())
+        assert max_diff < tol, (
+            f"parity mismatch base={base_kind} dtype={dtype} rank={rank} N={n_tokens} "
+            f"pattern={idx_i}: max_diff={max_diff:.3e} >= {tol:.1e}"
+        )
+
+
+@pytest.mark.parametrize("rank,alpha", [(0, None), (8, 16.0)])
+def test_delta_static_live_inplace_updates_merge_invalidation_and_zero_train_cache(
+    rank: int,
+    alpha: float | None,
+) -> None:
+    """Verify live in-place updates, `merge_into_base_()` invalidation, dtype eviction, and zero train cache."""
+    model = build_toy(seed=23).double()
+    ref = copy.deepcopy(model)
+    hot = {2: [0, 1], 5: [0, 2, 7]}
+    deltas = attach_hot_expert_deltas(model, hot, rank=rank, alpha=alpha, dtype=torch.float64)
+    _randomize(deltas.parameters(), scale=0.2, seed=41)
+
+    # 1. Training (`torch.is_grad_enabled()`) MUST NEVER populate `_static_base_cache` (0 bytes overhead!)
+    ids_train = _ids(b=1, t=6, seed=9)
+    model.train()
+    out_tr = model(ids_train).logits
+    assert deltas._static_base_cache == {}, "grad-enabled forward must never populate _static_base_cache"
+    out_tr.square().mean().backward()
+    assert deltas._static_base_cache == {}, "backward must never populate _static_base_cache"
+    model.zero_grad(set_to_none=True)
+
+    # 2. Long-prompt prefill (`N > _STATIC_DECODE_MAX_TOKENS`) under `no_grad` MUST NOT populate `_static_base_cache`
+    ids_prefill = _ids(b=1, t=HotExpertDeltas._STATIC_DECODE_MAX_TOKENS + 4, seed=10)
+    model.eval()
+    with torch.no_grad():
+        _ = model(ids_prefill).logits
+    assert deltas._static_base_cache == {}, "long prefill must stay on sparse path with 0 static cache"
+
+    # 3. Short decode (`N <= _STATIC_DECODE_MAX_TOKENS`) under `no_grad` populates `_static_base_cache`
+    ids_dec = _ids(b=2, t=2, seed=11)  # N=4 <= 16
+    with torch.no_grad():
+        logits_before = model(ids_dec).logits.clone()
+    assert set(deltas._static_base_cache.keys()) == {
+        (2, torch.device("cpu"), torch.float64),
+        (5, torch.device("cpu"), torch.float64),
+    }
+    cached_ptrs = {
+        k: (v[0].data_ptr(), v[1].data_ptr(), v[2].data_ptr()) for k, v in deltas._static_base_cache.items()
+    }
+
+    # 4. In-place parameter update (`p.data.add_` / optimizer step) reflects LIVE without clearing `_static_base_cache`
+    with torch.no_grad():
+        for p in deltas.parameters():
+            p.data.add_(0.15)
+        logits_after_inplace = model(ids_dec).logits.clone()
+
+    # Base cache entries were reused (not invalidated) while output changed and matches merged reference
+    assert {
+        k: (v[0].data_ptr(), v[1].data_ptr(), v[2].data_ptr()) for k, v in deltas._static_base_cache.items()
+    } == cached_ptrs
+    assert not torch.allclose(logits_after_inplace, logits_before, atol=1e-4)
+
+    ref_copy = copy.deepcopy(ref)
+    _merge_into_copy(ref_copy, deltas)
+    with torch.no_grad():
+        want_after_inplace = ref_copy(ids_dec).logits
+    torch.testing.assert_close(logits_after_inplace, want_after_inplace, rtol=1e-10, atol=1e-10)
+
+    # 5. Stale `(device, dtype)` eviction in `_get_static_base`: never accumulates multiple entries for one layer
+    _ = deltas._get_static_base(2, torch.device("cpu"), torch.float32)
+    layer2_keys = [k for k in deltas._static_base_cache if k[0] == 2]
+    assert layer2_keys == [(2, torch.device("cpu"), torch.float32)]
+
+    # 6. `merge_into_base_()` MUST invalidate `_static_base_cache` and stay accurate even while still attached
+    deltas.merge_into_base_()
+    assert deltas._static_base_cache == {}, "merge_into_base_() must clear _static_base_cache"
+    with torch.no_grad():
+        logits_post_merge = model(ids_dec).logits
+    torch.testing.assert_close(logits_post_merge, want_after_inplace, rtol=1e-10, atol=1e-10)
+    assert len(deltas._static_base_cache) == len(hot)
+
+    # 7. `_load_from_state_dict()`, `_apply()` (`.to()`), and `detach()` all clear `_static_base_cache`
+    deltas.load_state_dict(deltas.state_dict())
+    assert deltas._static_base_cache == {}
+
+    with torch.no_grad():
+        _ = model(ids_dec).logits
+    assert len(deltas._static_base_cache) == len(hot)
+    deltas.to(dtype=torch.float64)
+    assert deltas._static_base_cache == {}
+
+    with torch.no_grad():
+        _ = model(ids_dec).logits
+    assert len(deltas._static_base_cache) == len(hot)
+    deltas.detach()
+    assert deltas._static_base_cache == {}
+
+
+@pytest.mark.parametrize("rank,alpha", [(0, None), (8, 16.0)])
+def test_delta_static_zero_host_sync_ops_on_cache_hit(rank: int, alpha: float | None) -> None:
+    """`_delta_static()` executes zero host-sync ops (`nonzero`, `.item()`, `unique`) on cache hit."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from qloop.model.experts import RouteInfo
+
+    model = build_toy(seed=29)
+    deltas = HotExpertDeltas(model, {5: [0, 2, 5]}, rank=rank, alpha=alpha)
+    _randomize(deltas.parameters(), scale=0.2, seed=53)
+    x = torch.randn(4, 32)
+    probs = torch.softmax(torch.randn(4, 8), dim=-1)
+    top_w, top_idx = probs.topk(2, dim=-1)
+    route = RouteInfo(probs, top_w, top_idx)
+
+    # Warmup populates `_static_base_cache`
+    with torch.no_grad():
+        _ = deltas._delta_static(5, x, route)
+
+    forbidden: list[str] = []
+
+    class _NoHostSyncMode(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            name = str(func)
+            if any(bad in name for bad in ("nonzero", "_local_scalar_dense", "unique")):
+                forbidden.append(name)
+            return func(*args, **(kwargs or {}))
+
+    with torch.no_grad(), _NoHostSyncMode():
+        out = deltas._delta_static(5, x, route)
+
+    assert forbidden == [], f"host-sync ops detected inside _delta_static: {forbidden}"
+    assert out.shape == x.shape and torch.isfinite(out).all()

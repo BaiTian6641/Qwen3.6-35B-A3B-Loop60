@@ -2238,3 +2238,209 @@ def test_cuda_graph_survives_kl_init_weights_ref_swap_and_step() -> None:
         f"post-step CUDAGraph vs fresh eager logits max_abs="
         f"{(logits_after_cg[0].float() - eager_logits_last).abs().max().item():.6f}"
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_graph_decode_with_hot_expert_deltas_and_live_inplace_updates() -> None:
+    """Real `CUDAGraphDecodeRunner` capture + replay on `d=2` looped MoE + `HotExpertDeltas(rank=8, alpha=16)`.
+
+    Verifies:
+      1. Capture succeeds with zero `cudaErrorStreamCaptureUnsupported`,
+      2. Replay output matches eager decode (`<1e-4`),
+      3. In-place delta updates (`p.data.add_()` and `FusedStepOptimizer.step()`) are reflected
+         IMMEDIATELY on replay with ZERO recapture (`capture_count == 1`).
+    """
+    from qloop.eval.generate import _has_cudagraph_unsafe_hot_deltas, _has_mounted_hot_deltas
+    from qloop.model.experts import attach_hot_expert_deltas
+
+    device = torch.device("cuda")
+    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        model, ctl = _build_perturbed_loop_toy(seed=73, num_passes=2, head_dim=32, dtype=torch.float32, device=device)
+        tok = ByteTokenizer()
+
+        hot = {2: [0, 1, 2, 3], 3: [0, 2, 4, 6], 4: [1, 3, 5, 7]}
+        deltas = attach_hot_expert_deltas(model, hot, rank=8, alpha=16.0, dtype=torch.float32)
+        assert deltas.scale == pytest.approx(2.0)
+        assert deltas.cudagraph_safe_decode is True
+        assert _has_mounted_hot_deltas(model) is True
+        assert _has_cudagraph_unsafe_hot_deltas(model) is False
+
+        gen_init = torch.Generator(device=device).manual_seed(901)
+        with torch.no_grad():
+            for p in deltas.parameters():
+                p.add_(torch.randn(p.shape, generator=gen_init, device=device, dtype=p.dtype) * 0.25)
+
+        for p in model.parameters():
+            p.requires_grad_(False)
+        named_deltas: list[tuple[str, nn.Parameter]] = []
+        for n, p in deltas.named_parameters():
+            p.requires_grad_(True)
+            named_deltas.append((f"expert_deltas.{n}", p))
+        assert named_deltas
+        ptrs_before = {n: p.data_ptr() for n, p in named_deltas}
+
+        # ---------------------------------------------------------------- 1. Direct CUDAGraphDecodeRunner test
+        model.eval()
+        ctl.set_active_passes(2)
+        prompt_ids = torch.tensor(
+            [
+                [10, 22, 35, 44, 51, 63, 72, 81],
+                [14, 29, 31, 47, 58, 66, 70, 88],
+            ],
+            dtype=torch.long,
+            device=device,
+        )
+        decode_steps = [
+            torch.tensor([[19], [27]], dtype=torch.long, device=device),
+            torch.tensor([[33], [41]], dtype=torch.long, device=device),
+            torch.tensor([[52], [60]], dtype=torch.long, device=device),
+            torch.tensor([[77], [15]], dtype=torch.long, device=device),
+        ]
+        batch_size, prompt_len = int(prompt_ids.shape[0]), int(prompt_ids.shape[1])
+
+        runner = CUDAGraphDecodeRunner(model.model, model.lm_head)
+        with torch.no_grad():
+            pre_cg = model(input_ids=prompt_ids, use_cache=True)
+            pre_eager = model(input_ids=prompt_ids, use_cache=True)
+            slot = runner.prepare_prefill(
+                pre_cg.past_key_values,
+                prompt_len,
+                depth=2,
+                batch_size=batch_size,
+                max_cache_len=64,
+                kv_mode="native",
+                model=model,
+            )
+            assert slot is not None, "CUDAGraph capture must succeed with HotExpertDeltas mounted"
+            assert runner.capture_count == 1
+            assert len(deltas._static_base_cache) == len(hot)
+
+            eager_cache = pre_eager.past_key_values
+            cg_logits_before: list[torch.Tensor] = []
+            for step_idx, step_tok in enumerate(decode_steps):
+                lg_cg = runner.replay_step(slot, step_tok, prompt_len + step_idx, model=model).detach().clone()
+                out_ea = model(input_ids=step_tok, past_key_values=eager_cache, use_cache=True)
+                eager_cache = out_ea.past_key_values
+                lg_ea = out_ea.logits.detach()
+                max_diff = float((lg_cg - lg_ea).abs().max().item())
+                assert max_diff < 1e-4, f"pre-update CUDAGraph vs eager mismatch at step {step_idx}: {max_diff:.3e}"
+                cg_logits_before.append(lg_cg)
+
+        # ---------------------------------------------------------------- 2. In-place p.data.add_() without recapture
+        gen_upd = torch.Generator(device=device).manual_seed(902)
+        with torch.no_grad():
+            for _n, p in named_deltas:
+                p.data.add_(torch.randn(p.shape, generator=gen_upd, device=device, dtype=p.dtype) * 0.35)
+        for n, p in named_deltas:
+            assert p.data_ptr() == ptrs_before[n], f"in-place update must preserve data_ptr for {n}"
+
+        with torch.no_grad():
+            pre_cg2 = model(input_ids=prompt_ids, use_cache=True)
+            pre_eager2 = model(input_ids=prompt_ids, use_cache=True)
+            slot2 = runner.prepare_prefill(
+                pre_cg2.past_key_values,
+                prompt_len,
+                depth=2,
+                batch_size=batch_size,
+                max_cache_len=64,
+                kv_mode="native",
+                model=model,
+            )
+            assert slot2 is slot
+            assert runner.capture_count == 1, "in-place HotExpertDeltas update must require ZERO recapture"
+
+            eager_cache2 = pre_eager2.past_key_values
+            max_delta_moved = 0.0
+            for step_idx, step_tok in enumerate(decode_steps):
+                lg_cg2 = runner.replay_step(slot2, step_tok, prompt_len + step_idx, model=model).detach().clone()
+                out_ea2 = model(input_ids=step_tok, past_key_values=eager_cache2, use_cache=True)
+                eager_cache2 = out_ea2.past_key_values
+                lg_ea2 = out_ea2.logits.detach()
+                max_diff = float((lg_cg2 - lg_ea2).abs().max().item())
+                assert max_diff < 1e-4, f"post-update CUDAGraph vs eager mismatch at step {step_idx}: {max_diff:.3e}"
+                max_delta_moved = max(max_delta_moved, float((lg_cg2 - cg_logits_before[step_idx]).abs().max().item()))
+            assert max_delta_moved > 1e-2, f"captured graph did not reflect new delta weights (moved={max_delta_moved})"
+
+        # ---------------------------------------------------------------- 3. Generator + FusedStepOptimizer.step() E2E
+        gen_cg = Generator(
+            model,
+            tok,
+            device,
+            ctl,
+            batch_size=1,
+            unpadded_batched_decode=True,
+            use_cuda_graphs=True,
+            static_cache_max_len=128,
+            eos_token_ids=(),
+        )
+        gen_eager = Generator(
+            model,
+            tok,
+            device,
+            ctl,
+            batch_size=1,
+            unpadded_batched_decode=True,
+            use_cuda_graphs=False,
+            eos_token_ids=(),
+        )
+        prompt = "stage u6b hot expert deltas cudagraph test"
+        out_cg_before = gen_cg.generate(
+            [prompt], max_new_tokens=6, temperature=0.0, n=4, seed=123, depth=2, return_logprobs=True
+        )[0]
+        out_ea_before = gen_eager.generate(
+            [prompt], max_new_tokens=6, temperature=0.0, n=4, seed=123, depth=2, return_logprobs=True
+        )[0]
+        assert gen_cg._last_cuda_graph_used is True
+        g_runner = gen_cg._cuda_graph_runner
+        assert g_runner is not None and g_runner.capture_count == 1
+        g_slot = next(iter(g_runner._slots.values()))
+        g_logits_before = g_slot.static_logits.detach().clone()
+        for i in range(4):
+            assert out_cg_before[i].token_ids == out_ea_before[i].token_ids
+            assert out_cg_before[i].logprobs == pytest.approx(out_ea_before[i].logprobs, abs=1e-4)
+
+        opt = FusedStepOptimizer.from_config(
+            named_deltas,
+            {
+                "lr": 0.25,
+                "fused": False,
+                "impl": "auto",
+                "warmup_steps": 0,
+                "total_steps": 10,
+                "max_grad_norm": 5.0,
+            },
+        )
+        model.train()
+        ctl.set_active_passes(2)
+        p_ids = gen_eager.encode_prompt(prompt)
+        train_ids = torch.tensor([p_ids + out_cg_before[0].token_ids], dtype=torch.long, device=device)
+        out_tr = model(input_ids=train_ids, use_cache=False)
+        loss = F.cross_entropy(
+            out_tr.logits[:, :-1].float().reshape(-1, out_tr.logits.shape[-1]),
+            train_ids[:, 1:].reshape(-1),
+        )
+        loss.backward()
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+        ctl.aux_loss()
+        model.eval()
+        for n, p in named_deltas:
+            assert p.data_ptr() == ptrs_before[n], f"FusedStepOptimizer must update {n} IN-PLACE"
+
+        out_cg_after = gen_cg.generate(
+            [prompt], max_new_tokens=6, temperature=0.0, n=4, seed=123, depth=2, return_logprobs=True
+        )[0]
+        out_ea_after = gen_eager.generate(
+            [prompt], max_new_tokens=6, temperature=0.0, n=4, seed=123, depth=2, return_logprobs=True
+        )[0]
+        assert gen_cg._last_cuda_graph_used is True
+        assert g_runner.capture_count == 1, "FusedStepOptimizer step on HotExpertDeltas must require ZERO recapture"
+        g_logits_after = g_slot.static_logits.detach().clone()
+        assert float((g_logits_after - g_logits_before).abs().max().item()) > 1e-3
+        for i in range(4):
+            assert out_cg_after[i].token_ids == out_ea_after[i].token_ids
+            assert out_cg_after[i].logprobs == pytest.approx(out_ea_after[i].logprobs, abs=1e-4)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32

@@ -170,25 +170,52 @@ def test_restores_training_mode():
     assert gen.model.training
 
 
-def test_has_mounted_hot_deltas_and_disables_cuda_graph(monkeypatch: pytest.MonkeyPatch):
+def test_has_mounted_hot_deltas_and_cudagraph_gating(monkeypatch: pytest.MonkeyPatch):
     from types import SimpleNamespace
 
-    from qloop.eval.generate import _has_mounted_hot_deltas
-    from qloop.model.experts import attach_hot_expert_deltas
+    from qloop.eval.generate import _has_cudagraph_unsafe_hot_deltas, _has_mounted_hot_deltas
+    from qloop.model.experts import HotExpertDeltas, attach_hot_expert_deltas
 
     model = build_toy(seed=0, vocab_size=ByteTokenizer.vocab_size)
     assert _has_mounted_hot_deltas(model) is False
+    assert _has_cudagraph_unsafe_hot_deltas(model) is False
 
+    # 1. Standard HotExpertDeltas (K <= 32) is mounted AND cudagraph-safe
     deltas = attach_hot_expert_deltas(model, {2: [0, 1], 6: [3]}, rank=2)
+    assert deltas.cudagraph_safe_decode is True
     assert _has_mounted_hot_deltas(model) is True
+    assert _has_cudagraph_unsafe_hot_deltas(model) is False
+    assert _has_cudagraph_unsafe_hot_deltas(model, decode_tokens=8) is False
+    assert (
+        _has_cudagraph_unsafe_hot_deltas(model, decode_tokens=HotExpertDeltas._STATIC_DECODE_MAX_TOKENS + 1)
+        is True
+    )
+
+    # Explicit override or K > _STATIC_DECODE_MAX_HOT marks it unsafe for CUDA Graph capture
+    deltas.cudagraph_safe_decode = False
+    assert deltas.cudagraph_safe_decode is False
+    assert _has_mounted_hot_deltas(model) is True
+    assert _has_cudagraph_unsafe_hot_deltas(model) is True
+    deltas.cudagraph_safe_decode = None
+    assert deltas.cudagraph_safe_decode is True
+    assert _has_cudagraph_unsafe_hot_deltas(model) is False
 
     deltas.detach()
     assert _has_mounted_hot_deltas(model) is False
+    assert _has_cudagraph_unsafe_hot_deltas(model) is False
 
     deltas.attach()
     assert _has_mounted_hot_deltas(model) is True
+    assert _has_cudagraph_unsafe_hot_deltas(model) is False
 
-    # Also recognizes `_StandaloneHotExpertDeltas` and duck-typed `expert_deltas` attributes
+    # 2. K > _STATIC_DECODE_MAX_HOT (`K=33`) is detected as unsafe
+    wide_model = build_toy(seed=1, vocab_size=ByteTokenizer.vocab_size, num_experts=40)
+    wide_deltas = attach_hot_expert_deltas(wide_model, {2: list(range(33))}, rank=2)
+    assert wide_deltas.cudagraph_safe_decode is False
+    assert _has_mounted_hot_deltas(wide_model) is True
+    assert _has_cudagraph_unsafe_hot_deltas(wide_model) is True
+
+    # 3. Legacy `_StandaloneHotExpertDeltas` and duck-typed `expert_deltas` (without cudagraph_safe_decode) stay unsafe
     class _StandaloneHotExpertDeltas(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -198,22 +225,32 @@ def test_has_mounted_hot_deltas_and_disables_cuda_graph(monkeypatch: pytest.Monk
     standalone_host = torch.nn.Module()
     standalone_host.expert_deltas = _StandaloneHotExpertDeltas()
     assert _has_mounted_hot_deltas(standalone_host) is True
+    assert _has_cudagraph_unsafe_hot_deltas(standalone_host) is True
 
     duck_attached = SimpleNamespace(expert_deltas=SimpleNamespace(attached=True))
     assert _has_mounted_hot_deltas(duck_attached) is True
+    assert _has_cudagraph_unsafe_hot_deltas(duck_attached) is True
 
     duck_md = SimpleNamespace(expert_deltas=SimpleNamespace(deltas=torch.nn.ModuleDict({"L0": torch.nn.Linear(2, 2)})))
     assert _has_mounted_hot_deltas(duck_md) is True
+    assert _has_cudagraph_unsafe_hot_deltas(duck_md) is True
 
-    # Verify `can_cuda_graph` in `Generator._decode_from_prefill` is disabled when HotExpertDeltas is mounted
+    # 4. Verify `can_cuda_graph` gate in `Generator._decode_from_prefill`
     class _FakeCache:
         mode = "native"
         _pending_replay = None
 
-    def _probe_cuda_graph_attempted(mount_hot: bool) -> tuple[bool, bool]:
-        lm = build_toy(seed=0, vocab_size=ByteTokenizer.vocab_size)
-        if mount_hot:
-            attach_hot_expert_deltas(lm, {2: [0, 1]}, rank=2)
+    def _probe_cuda_graph_attempted(mode: str, *, batch_size: int = 1) -> tuple[bool, bool]:
+        if mode == "hot_wide":
+            lm = build_toy(seed=0, vocab_size=ByteTokenizer.vocab_size, num_experts=40)
+            attach_hot_expert_deltas(lm, {2: list(range(33))}, rank=2)
+        else:
+            lm = build_toy(seed=0, vocab_size=ByteTokenizer.vocab_size)
+            if mode == "hot_safe":
+                attach_hot_expert_deltas(lm, {2: [0, 1]}, rank=2)
+            elif mode == "hot_unsafe_override":
+                d = attach_hot_expert_deltas(lm, {2: [0, 1]}, rank=2)
+                d.cudagraph_safe_decode = False
         gen = Generator(lm, ByteTokenizer(), device="cpu", use_cuda_graphs=True)
         # Simulate CUDA device check for `can_cuda_graph` without touching actual CUDA kernels
         gen.device = SimpleNamespace(type="cuda")  # type: ignore[assignment]
@@ -235,14 +272,14 @@ def test_has_mounted_hot_deltas_and_disables_cuda_graph(monkeypatch: pytest.Monk
             "tensor",
             lambda data, dtype=None, device=None, _orig=torch.tensor: _orig(data, dtype=dtype, device="cpu"),
         )
-        logits0 = torch.zeros(1, ByteTokenizer.vocab_size)
+        logits0 = torch.zeros(batch_size, ByteTokenizer.vocab_size)
         logits0[:, 65] = 5.0
         try:
             gen._decode_from_prefill(
                 logits0,
                 _FakeCache(),
-                [2],
-                [0],
+                [2] * batch_size,
+                list(range(batch_size)),
                 None,
                 None,
                 3,
@@ -256,8 +293,41 @@ def test_has_mounted_hot_deltas_and_disables_cuda_graph(monkeypatch: pytest.Monk
             assert "cuda graph runner attempted" in str(exc)
         return attempted["called"], gen._last_cuda_graph_used
 
-    attempted_bare, _ = _probe_cuda_graph_attempted(mount_hot=False)
-    attempted_hot, used_hot = _probe_cuda_graph_attempted(mount_hot=True)
+    attempted_bare, _ = _probe_cuda_graph_attempted("bare")
+    attempted_safe, _ = _probe_cuda_graph_attempted("hot_safe")
+    attempted_unsafe_override, used_override = _probe_cuda_graph_attempted("hot_unsafe_override")
+    attempted_wide, used_wide = _probe_cuda_graph_attempted("hot_wide")
+    attempted_over_batch, used_over_batch = _probe_cuda_graph_attempted(
+        "hot_safe", batch_size=HotExpertDeltas._STATIC_DECODE_MAX_TOKENS + 1
+    )
+
     assert attempted_bare is True, "control run without HotExpertDeltas should attempt CUDA graph capture"
-    assert attempted_hot is False, "HotExpertDeltas must disable can_cuda_graph before runner capture"
-    assert used_hot is False
+    assert attempted_safe is True, "cudagraph-safe HotExpertDeltas (K<=32) should allow CUDA graph capture"
+    assert attempted_unsafe_override is False and used_override is False
+    assert attempted_wide is False and used_wide is False
+    assert attempted_over_batch is False and used_over_batch is False
+
+    # 5. End-to-end B>1 batched decode parity with BOTH cudagraph-safe and unsafe HotExpertDeltas
+    for force_unsafe in (False, True):
+        lm = build_toy(seed=4, vocab_size=ByteTokenizer.vocab_size)
+        d = attach_hot_expert_deltas(lm, {2: [0, 1], 5: [2, 3]}, rank=4, alpha=8.0)
+        g = torch.Generator().manual_seed(19)
+        with torch.no_grad():
+            for p in d.parameters():
+                p.add_(torch.randn(p.shape, generator=g, dtype=p.dtype) * 0.25)
+        if force_unsafe:
+            d.cudagraph_safe_decode = False
+
+        gen_cg = Generator(
+            lm, ByteTokenizer(), device="cpu", batch_size=3, unpadded_batched_decode=True, use_cuda_graphs=True
+        )
+        gen_eager = Generator(
+            lm, ByteTokenizer(), device="cpu", batch_size=1, unpadded_batched_decode=False, use_cuda_graphs=False
+        )
+        prompts = ["alpha", "beta", "gamma"]
+        res_cg = gen_cg.generate(prompts, max_new_tokens=5, temperature=0.0, n=2, seed=7, return_logprobs=True)
+        res_eager = gen_eager.generate(prompts, max_new_tokens=5, temperature=0.0, n=2, seed=7, return_logprobs=True)
+        for row_cg, row_ea in zip(res_cg, res_eager):
+            for out_cg, out_ea in zip(row_cg, row_ea):
+                assert out_cg.token_ids == out_ea.token_ids
+                assert out_cg.logprobs == pytest.approx(out_ea.logprobs, abs=1e-4)

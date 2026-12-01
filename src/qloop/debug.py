@@ -133,6 +133,8 @@ def describe(obj: Any, max_len: int = 160) -> str:
             s = f"Tensor{tuple(obj.shape)} {str(obj.dtype).replace('torch.', '')} {obj.device}"
             if obj.requires_grad:
                 s += " grad"
+            if obj.is_cuda and torch.cuda.is_current_stream_capturing():
+                return s + " (capturing)"
             if obj.numel() and obj.is_floating_point() and obj.numel() <= 50_000_000:
                 with torch.no_grad():
                     f = obj.detach().float()

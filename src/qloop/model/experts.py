@@ -155,8 +155,13 @@ def parse_router_output(
     outs = out if isinstance(out, (tuple, list)) else (out,)
     tensors = [o for o in outs if isinstance(o, torch.Tensor)]
     full = next((o for o in tensors if o.is_floating_point() and o.shape[-1] == num_experts), None)
-    require(full is not None, f"router output has no float tensor with last dim == num_experts={num_experts}",
-            outputs=[describe(o) for o in outs])
+    if full is None:
+        require(
+            False,
+            f"router output has no float tensor with last dim == num_experts={num_experts}",
+            outputs=[describe(o) for o in outs],
+        )
+        assert full is not None
     full = full.reshape(-1, num_experts)
     if is_probs is None:
         is_probs = _looks_like_probs(full)
@@ -759,13 +764,23 @@ class HotExpertDeltas(nn.Module):
     def _mlp_hook(self, layer: int):
         def hook(mod: nn.Module, args: Any, kwargs: Any, out: Any) -> Any:
             route = self._pending.pop(layer, None)
-            require(route is not None, f"layer {layer}: MoE block ran but its router `mlp.gate` hook did not fire "
-                    "(fused routing kernel bypassing the gate module?) - cannot apply expert deltas")
+            if route is None:
+                require(
+                    False,
+                    f"layer {layer}: MoE block ran but its router `mlp.gate` hook did not fire "
+                    "(fused routing kernel bypassing the gate module?) - cannot apply expert deltas",
+                )
+                assert route is not None
             x = args[0] if args else next(v for v in kwargs.values() if isinstance(v, torch.Tensor))
             main = out[0] if isinstance(out, tuple) else out
             flat = x.reshape(-1, x.shape[-1])
-            require(route.top_idx.shape[0] == flat.shape[0], f"layer {layer}: router saw a different token count",
-                    top_idx=route.top_idx, x=x)
+            if route.top_idx.shape[0] != flat.shape[0]:
+                require(
+                    False,
+                    f"layer {layer}: router saw a different token count",
+                    top_idx=route.top_idx,
+                    x=x,
+                )
             delta = self._delta(layer, flat, route)
             if delta is None:
                 return None

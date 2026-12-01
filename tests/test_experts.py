@@ -1186,6 +1186,161 @@ def test_delta_static_zero_host_sync_ops_on_cache_hit(rank: int, alpha: float | 
     assert out.shape == x.shape and torch.isfinite(out).all()
 
 
+@pytest.mark.parametrize("rank,alpha", [(0, None), (8, 16.0)])
+def test_full_forward_loop_hot_expert_deltas_zero_host_sync_ops(
+    rank: int,
+    alpha: float | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Full `ToyForCausalLM` + `LoopController(num_passes=2, per_pass_router=True)` + `HotExpertDeltas` forward
+    executes zero host-sync / dynamic-shape / CPU-copy ops across the entire hook chain."""
+    import types
+
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from qloop.infer.engine import _toy_experts_graph_safe_forward
+    from qloop.model import experts as experts_mod
+    from qloop.model.loop import LoopSpec
+
+    model = build_toy(seed=29)
+    spec = LoopSpec(
+        prelude_end=4,
+        core_end=12,
+        num_passes=2,
+        target_virtual_layers=24,
+        per_pass_router=True,
+        router_adapter_rank=4,
+        router_repel_init=1.0,
+    )
+    ctl = apply_loop(model, spec)
+    _randomize(ctl.trainable_parameters(), scale=0.25, seed=41)
+
+    hot = {0: [0, 1], 5: [0, 2, 5], 13: [3, 4]}  # prelude + core (runs twice) + coda
+    deltas = attach_hot_expert_deltas(model, hot, rank=rank, alpha=alpha)
+    _randomize(deltas.parameters(), scale=0.2, seed=53)
+
+    seen_exp: set[int] = set()
+    for mod in model.modules():
+        if type(mod).__name__ == "ToyExperts" and id(mod) not in seen_exp:
+            seen_exp.add(id(mod))
+            mod.forward = types.MethodType(_toy_experts_graph_safe_forward, mod)  # type: ignore[method-assign]
+
+    model.eval()
+    ids = _ids(b=1, t=2, seed=13)
+
+    # Eager warmup populates `_is_probs`, `ctl._is_probs_cache`, and `_static_base_cache`
+    with torch.no_grad():
+        _ = model(ids).logits
+    assert set(deltas._is_probs.keys()) == set(hot.keys())
+    assert len(deltas._static_base_cache) == len(hot)
+
+    parse_calls = 0
+    static_calls = 0
+    describe_calls = 0
+    orig_parse = experts_mod.parse_router_output
+    orig_delta_static = deltas._delta_static
+    orig_describe = experts_mod.describe
+
+    def _spy_parse(*args, **kwargs):
+        nonlocal parse_calls
+        parse_calls += 1
+        return orig_parse(*args, **kwargs)
+
+    def _spy_delta_static(*args, **kwargs):
+        nonlocal static_calls
+        static_calls += 1
+        return orig_delta_static(*args, **kwargs)
+
+    def _spy_describe(*args, **kwargs):
+        nonlocal describe_calls
+        describe_calls += 1
+        return orig_describe(*args, **kwargs)
+
+    monkeypatch.setattr(experts_mod, "parse_router_output", _spy_parse)
+    monkeypatch.setattr(deltas, "_delta_static", _spy_delta_static)
+    monkeypatch.setattr(experts_mod, "describe", _spy_describe)
+
+    forbidden: list[str] = []
+
+    class _StrictGraphSafeMode(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            name = str(func)
+            kw = kwargs or {}
+            if (
+                name in ("aten._local_scalar_dense.default", "aten.nonzero.default", "aten.masked_select.default")
+                or any(bad in name for bad in ("_local_scalar_dense", "nonzero", "masked_select", "unique"))
+            ):
+                forbidden.append(name)
+            elif "_to_copy" in name:
+                target_dev = kw.get("device")
+                if target_dev is not None and torch.device(target_dev).type == "cpu":
+                    forbidden.append(f"{name}(device={target_dev})")
+            return func(*args, **kw)
+
+    with torch.no_grad(), _StrictGraphSafeMode():
+        logits = model(ids).logits
+
+    assert forbidden == [], f"host-sync / graph-unsafe ops detected in full forward: {forbidden}"
+    # Layer 0 (1x) + core layer 5 (2 passes -> 2x) + layer 13 (1x) = 4 router/delta invocations
+    assert parse_calls == 4, f"expected 4 parse_router_output calls, got {parse_calls}"
+    assert static_calls == 4, f"expected 4 _delta_static calls, got {static_calls}"
+    assert describe_calls == 0, f"describe() must never run on parse_router_output happy path (got {describe_calls})"
+    assert logits.shape == (1, 2, model.config.vocab_size) and torch.isfinite(logits).all()
+
+    # Error path in `parse_router_output` still formats `outputs=...` via `describe()`
+    with pytest.raises(AssertionError, match=r"num_experts=8.*outputs="):
+        orig_parse(torch.randn(2, 5), 8, 2, True)
+    assert describe_calls == 1
+
+
+def test_debug_describe_skips_sync_while_cuda_graph_capturing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`debug.describe()` skips `.item()` / `isfinite` during CUDA Graph capture and reports full stats otherwise."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from qloop.debug import describe
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    t_nan = torch.tensor([[1.0, -2.5], [0.5, float("nan")]], dtype=torch.float32)
+    t_cuda = t_nan.as_subclass(_FakeCudaTensor)
+    t_cuda_grad = torch.tensor([1.0, -3.0], dtype=torch.float32, requires_grad=True).as_subclass(_FakeCudaTensor)
+
+    sync_ops: list[str] = []
+
+    class _NoSyncOrStatsMode(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            name = str(func)
+            if any(bad in name for bad in ("_local_scalar_dense", "isfinite")):
+                sync_ops.append(name)
+            return func(*args, **(kwargs or {}))
+
+    # 1. While CUDA Graph capturing: zero `.item()` / `isfinite` ops, tagged `(capturing)`
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with _NoSyncOrStatsMode():
+        desc_cap = describe(t_cuda)
+        desc_cap_grad = describe(t_cuda_grad)
+
+    assert sync_ops == [], f"describe() executed sync/stats ops during CUDA Graph capture: {sync_ops}"
+    assert "Tensor(2, 2) float32" in desc_cap and "(capturing)" in desc_cap
+    assert "absmax=" not in desc_cap and "mean=" not in desc_cap and "NONFINITE=" not in desc_cap
+    assert "grad" in desc_cap_grad and "(capturing)" in desc_cap_grad
+
+    # 2. When NOT capturing: full stats are reported normally (both CUDA-flagged and plain CPU tensors)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    desc_normal_cuda = describe(t_cuda)
+    desc_normal_cpu = describe(t_nan)
+    desc_finite = describe(torch.tensor([1.0, -3.0], dtype=torch.float32))
+
+    for d in (desc_normal_cuda, desc_normal_cpu):
+        assert "Tensor(2, 2) float32" in d
+        assert "(capturing)" not in d
+        assert "absmax=" in d and "mean=" in d and "NONFINITE=1" in d
+    assert "absmax=3" in desc_finite and "mean=-1" in desc_finite and "NONFINITE" not in desc_finite
+
+
 def test_delta_static_cudagraph_capture_guards(monkeypatch: pytest.MonkeyPatch) -> None:
     """CUDA Graph capture refuses unsafe `_delta()`, cold `_get_static_base()`, and cold `_gate_hook()`."""
     from qloop.model.experts import RouteInfo

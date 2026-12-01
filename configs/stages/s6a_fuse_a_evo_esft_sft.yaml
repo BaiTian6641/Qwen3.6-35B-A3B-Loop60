@@ -1,0 +1,158 @@
+# Stage U6 Phase 6A (`s6a_fuse_a_evo_esft_sft`) - `Qwen3.6-35B-A3B-Loop64-Evo` Partial ESFT Hot-Expert
+# Knowledge, Reasoning & Crisp Voice SFT on 1x NVIDIA RTX PRO 6000 Blackwell (96 GB GDDR7 ECC VRAM, sm_120).
+#
+# Architecture: builds directly on winning Stage U1 `v2@300` (`runs/s2_v4_opt_ab_loop_unlock_v2`, `64L d=2`:
+# [0,12) x1 + [12,36) x2 + [36,40) x1) + pruned `GDN-2-1M` (`qed_enabled: false`, `neg_eigval_max_boost: 0.0`)
+# + sparse `D-LSA 1.0x` (`num_query_passes: 1`, `mode: sparse`) + 1M YaRN (`yarn_target_len: 1048576`).
+#
+# Partial ESFT Hot-Expert Unfreeze: base NVFP4/FP8 expert tensors stay 100% bit-exact frozen
+# (`sha256_frozen_experts: true`, `trainable: []`, `allowed_groups: [expert_deltas]`); `HotExpertDeltas` attaches
+# zero-init rank-64 (`alpha: 128`, scale=2.0) trainable deltas strictly to the top-8 affinity core experts across
+# `[12, 36)` (`24 * 8 = 192 / 10,240 = 1.88%` of routed experts), preserving Step-0 exact bit-identity while
+# unlocking high-capacity reasoning, knowledge, and anti-slop human voice adaptation inside 96 GB GDDR7 ECC.
+# Uses 8K packing with 100% permissive clean-room sources and full Nov-2026 14-group 13-gram decontamination.
+_base_: [../base.yaml, ../model/qwen36_nvfp4.yaml]
+stage: s6a_fuse_a_evo_esft_sft
+stage_type: lm
+run: {name: s6a_fuse_a_evo_esft_sft}
+
+model:
+  yarn_target_len: 1048576
+
+loop:
+  enabled: true
+  prelude_end: 12
+  core_end: 36
+  num_passes: 2
+  target_virtual_layers: 64
+  kv_share: true
+  bridge_init: [0.05, 0.80, 0.15]
+  bridge_rank: 256
+  bridge_mode: subspace
+  bridge_up_std: 0.01
+  bridge_drop_raw_h_prev: true
+  bridge_rms_preserve: true
+  bridge_anchor_max_start: 0.40
+  bridge_anchor_max_end: 0.40
+  bridge_anchor_anneal_frac: 0.60
+  bridge_anchor_aux_weight: 0.05
+  gate_mode: softplus_floor
+  gate_floor_start: 0.02
+  gate_floor_end: 0.02
+  gate_floor_anneal_frac: 0.50
+  gate_init: -2.0
+  capture_pass_hiddens: false
+  attn_adapter_rank: 64
+  step_embedding: true
+  per_pass_router: true
+  router_adapter_rank: 32
+  router_repel_init: 0.0
+  router_diversity_weight: 0.0
+  mor: false
+  write_mask: true
+  checkpoint: true
+  checkpoint_every: 1
+  checkpoint_coda: true
+  train_pass_probs: [0.0, 1.0]
+
+gdn2:
+  enabled: true
+  rank: 64
+  chunk_size: 64
+  checkpoint_segments: false
+  fla_segment_len: 0
+  decay_log_min: -3.0
+  decay_log_max: 0.5
+  qed_enabled: false
+  neg_eigval_max_boost: 0.0
+  backend: auto
+
+hssd:
+  enabled: false
+
+lsa:
+  enabled: true
+  mode: sparse
+  compact_active_slots: true
+  max_selected_keys: 768
+  num_query_passes: 1
+  index_dim: 64
+  index_on: nope
+  pool: 4
+  block_size: 512
+  avg_bucket_keys: 8
+  max_bucket_keys: 32
+  num_select: 64
+  window: 512
+  sinks: 64
+  search: flat
+  temperature: 0.1
+  query_chunk: 256
+
+bptt:
+  enabled: false
+
+experts:
+  enabled: true
+  stats_path: runs/s0_probe/esft_stats.json
+  by: affinity
+  per_pass: union
+  per_layer_k: 8
+  layer_min: 12
+  layer_max: 36
+  rank: 64
+  alpha: 128
+
+d1_lora:
+  enabled: false
+
+engram:
+  enabled: false
+
+train:
+  init_from: runs/s2_v4_opt_ab_loop_unlock_v2
+  steps: 100
+  micro_batch: 1
+  grad_accum: 8
+  prefetch_batches: 16
+  log_every: 5
+  ckpt_every: 50
+  eval_every: 50
+  sha256_frozen_experts: true
+  trainable: []
+  train_expert_deltas: true
+  train_loop_adapters: false
+  train_hssd: false
+  train_gdn2: false
+  train_lsa: false
+  train_d1_lora: false
+  train_engram: false
+  allowed_groups: [expert_deltas]
+  aux_weights:
+    _replace_: true
+  optim:
+    lr: 1.0e-4
+    weight_decay: 0.01
+    warmup_steps: 15
+    fused: false
+    max_grad_norm: 1.0
+    lr_mult:
+      _replace_: true
+      expert_deltas: 1.0
+
+data:
+  seq_len: 8192
+  respect_doc_boundaries: true
+  holdout_mod: 100                      # Deterministic SHA-1 A1 document holdout (2% eval / 98% train, zero overlap)
+  holdout_eval_buckets: 2
+  sources:                              # 100% permissive clean-room reasoning + crisp human-voice mix
+    - {name: openthoughts3, weight: 0.35}
+    - {name: nemotron_post, weight: 0.25}
+    - {name: loop64_fable_sirsi, weight: 0.20}
+    - {name: aya_human_zh_en, weight: 0.15}
+    - {name: finepdfs_mix, weight: 0.05}
+  decontaminate: {enabled: true, ngram: 13, groups: [aime_2026, hmmt_2026, apex_math, gpqa, hle, livecodebench, terminal_bench, hfe, human_presence, mmlu_pro, frames, browsecomp, arc_agi_2, kernelbench], on_missing: warn}
+
+eval_quick:
+  n_batches: 8
+  depths: [1, 2]

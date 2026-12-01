@@ -1,0 +1,221 @@
+# Stage U6 Phase 6B (`s6b_fuse_a_evo_esft_guard_rl`) - `Qwen3.6-35B-A3B-Loop64-Evo` Multi-Cycle Long-Horizon
+# Evolutionary RSI with Partial ESFT Hot-Expert Unfreeze + `loop_adapters` + `GUARD Soft-HURT`
+# on 1x NVIDIA RTX PRO 6000 Blackwell (96 GB GDDR7 ECC VRAM, sm_120).
+#
+# Architecture: [0,12) x1 + [12,36) x2 + [36,40) x1 = 64 virtual layers (`loop.enabled: true`, `num_passes: 2`,
+# `gate_mode: softplus_floor`, `gate_floor_start/end: 0.02`, `kv_share: true`, `checkpoint_every: 1`,
+# `checkpoint_coda: true`) + pruned `GDN-2-1M` + sparse `D-LSA 1.0x` + 1M YaRN (`yarn_target_len: 1048576`).
+#
+# Initializes from Phase 6A (`runs/s6a_fuse_a_evo_esft_sft`) with base NVFP4/FP8 expert tensors 100% bit-exact
+# frozen (`sha256_frozen_experts: true`, `trainable: []`, `allowed_groups: [expert_deltas, loop_adapters]`):
+#   * Partial ESFT `HotExpertDeltas` on `192/10,240` (`1.88%`) core hot experts (`[12, 36)`, `per_layer_k: 8`,
+#     `rank: 64`, `alpha: 128`) trained jointly with `loop_adapters` using differential LRs
+#     (`expert_deltas: 2.0` -> 4.0e-5, `loop_adapters: 0.5` -> 1.0e-5) and gate no-decay exemption.
+#   * `kl_ref_mode: init_weights`, `kl_coef: 0.01`: anchors directly to Phase 6A weights inside 96 GB GDDR7 ECC.
+#   * Fast `B=8` batched decode geometry (`group_size: 4`, `prompts_per_step: 4`, `unpadded_batched_decode: true`,
+#     `use_cuda_graphs: true` — automatically bypassed safely when `_has_mounted_hot_deltas` detects active hooks).
+#   * Dr. GRPO (`adv_norm: mean`) + GSPO (`is_mode: gspo`, `record_rollout_logprobs: true`, `ppo_epochs: 1`)
+#     with surgical SI-RSI SLAP targeting `[expert_deltas, loop_adapters]`.
+#   * Mixed verifiable tasks: 55% DAPO-Math-17k + 45% SuperGPQA (100% permissive clean-room sources only).
+#   * `GUARD Soft-HURT` monotonic gate at `depth: 2` (`every: 15`, `eval_at_step_0: true`, `lambda_hurt: 2.0`,
+#     `max_hurt_frac: 0.05`, `max_bench_drop: 0.025`, `rollback: true`) on `aime_2026` + `gpqa_diamond`.
+_base_: [../base.yaml, ../model/qwen36_nvfp4.yaml]
+stage: s6b_fuse_a_evo_esft_guard_rl
+stage_type: rl
+run: {name: s6b_fuse_a_evo_esft_guard_rl}
+
+model:
+  yarn_target_len: 1048576
+
+loop:
+  enabled: true
+  prelude_end: 12
+  core_end: 36
+  num_passes: 2
+  target_virtual_layers: 64
+  kv_share: true
+  bridge_init: [0.05, 0.80, 0.15]
+  bridge_rank: 256
+  bridge_mode: subspace
+  bridge_up_std: 0.01
+  bridge_drop_raw_h_prev: true
+  bridge_rms_preserve: true
+  bridge_anchor_max_start: 0.40
+  bridge_anchor_max_end: 0.40
+  bridge_anchor_anneal_frac: 0.60
+  bridge_anchor_aux_weight: 0.05
+  gate_mode: softplus_floor
+  gate_floor_start: 0.02
+  gate_floor_end: 0.02
+  gate_floor_anneal_frac: 0.50
+  gate_init: -2.0
+  capture_pass_hiddens: false
+  attn_adapter_rank: 64
+  step_embedding: true
+  per_pass_router: true
+  router_adapter_rank: 32
+  router_repel_init: 0.0
+  router_diversity_weight: 0.0
+  mor: false
+  write_mask: true
+  checkpoint: true
+  checkpoint_every: 1
+  checkpoint_coda: true
+  train_pass_probs: [0.0, 1.0]
+
+gdn2:
+  enabled: true
+  rank: 64
+  chunk_size: 64
+  checkpoint_segments: false
+  fla_segment_len: 0
+  decay_log_min: -3.0
+  decay_log_max: 0.5
+  qed_enabled: false
+  neg_eigval_max_boost: 0.0
+  backend: auto
+
+hssd:
+  enabled: false
+
+lsa:
+  enabled: true
+  mode: sparse
+  compact_active_slots: true
+  max_selected_keys: 768
+  num_query_passes: 1
+  index_dim: 64
+  index_on: nope
+  pool: 4
+  block_size: 512
+  avg_bucket_keys: 8
+  max_bucket_keys: 32
+  num_select: 64
+  window: 512
+  sinks: 64
+  search: flat
+  temperature: 0.1
+  query_chunk: 256
+
+bptt:
+  enabled: false
+
+experts:
+  enabled: true
+  stats_path: runs/s0_probe/esft_stats.json
+  by: affinity
+  per_pass: union
+  per_layer_k: 8
+  layer_min: 12
+  layer_max: 36
+  rank: 64
+  alpha: 128
+
+d1_lora:
+  enabled: false
+
+engram:
+  enabled: false
+
+train:
+  init_from: runs/s6a_fuse_a_evo_esft_sft
+  steps: 45
+  ckpt_every: 5
+  sha256_frozen_experts: true
+  trainable: []
+  train_expert_deltas: true
+  train_loop_adapters: true
+  train_hssd: false
+  train_gdn2: false
+  train_lsa: false
+  train_d1_lora: false
+  train_engram: false
+  allowed_groups: [expert_deltas, loop_adapters]
+  aux_weights:
+    _replace_: true
+    loop_aux: 1.0
+    lsa_kl: 0.0
+  optim:
+    lr: 2.0e-5
+    weight_decay: 0.01
+    warmup_steps: 5
+    fused: false
+    max_grad_norm: 0.5
+    max_grad_norm_per_param: 0.5
+    no_decay_patterns:
+      - "loop_adapters\\.gates$"
+      - "\\.gamma$"
+      - "\\.s_null_raw$"
+    lr_mult:
+      _replace_: true
+      expert_deltas: 2.0
+      loop_adapters: 0.5
+
+rl:
+  enable_thinking: false
+  tasks:
+    - {source: hf, name: dapo_math, hf_id: BytedTsinghua-SIA/DAPO-Math-17k, split: train,
+       prompt_field: prompt, answer_field: reward_model.ground_truth, verifier: "scorer:math", weight: 0.55}
+    - {source: registry, name: supergpqa, verifier: "scorer:mcq", weight: 0.45}
+  group_size: 4
+  prompts_per_step: 4
+  unpadded_batched_decode: true
+  use_cuda_graphs: true
+  max_new_tokens: 2048
+  temperature: 1.0
+  top_p: 1.0
+  micro_batch_seqs: 1
+  logprob_chunk_size: 512
+  clip_low: 0.2
+  clip_high: 0.28
+  adv_norm: mean
+  is_mode: gspo
+  record_rollout_logprobs: true
+  ppo_epochs: 1
+  kl_coef: 0.01
+  kl_ref_mode: init_weights
+  rollout_depth: 2
+  entropy_floor_frac: 0.6
+  temperature_max: 1.3
+  overlong:
+    enabled: true
+    buffer: 384
+    penalty: 1.0
+    accuracy_gated: true
+    concise_bonus: 0.15
+    target_tokens: 1024
+    min_pass_rate: 0.25
+  verifier_workers: 8
+  teacher: {}
+  sirsi:
+    enabled: true
+    slap_weight: 0.02
+    slap_eps: 0.02
+    slap_max_seqs_per_step: 2
+    slap_target_groups: [expert_deltas, loop_adapters]
+    anti_slop_weight: 0.05
+    min_answer_chars: 8
+    guided_hint_enabled: true
+    max_hints_per_step: 2
+    failure_ledger: true
+    curriculum_sculpt_n_tasks: 4
+    regret_enabled: true
+    atomic_checks_enabled: true
+  gate:
+    mode: soft_hurt
+    eval_at_step_0: true
+    lambda_hurt: 2.0
+    max_hurt_frac: 0.05
+    max_bench_drop: 0.025
+    every: 15
+    depth: 2
+    min_delta: 0.0
+    max_len_growth: 1.5
+    rollback: true
+    benchmarks:
+      - {name: aime_2026, limit: 30, max_new_tokens: 2048, weight: 0.5}
+      - {name: gpqa_diamond, limit: 50, max_new_tokens: 1024, weight: 0.5}
+
+eval_quick:
+  n_batches: 8
+  depths: [1, 2]

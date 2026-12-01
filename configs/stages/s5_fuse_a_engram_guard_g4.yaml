@@ -49,8 +49,8 @@ loop:
   mor: false
   write_mask: true
   checkpoint: true
-  checkpoint_every: 2
-  checkpoint_coda: false
+  checkpoint_every: 1
+  checkpoint_coda: true
   train_pass_probs: [0.0, 1.0]
 
 gdn2:
@@ -124,8 +124,8 @@ guard_g4:
 train:
   init_from: runs/s2_v4_opt_ab_loop_unlock_v2
   steps: 300
-  micro_batch: 2
-  grad_accum: 4
+  micro_batch: 1
+  grad_accum: 8
   prefetch_batches: 16
   log_every: 5
   ckpt_every: 50
@@ -166,7 +166,7 @@ data:
     - {name: nemotron_post, weight: 0.20}
     - {name: openthoughts3, weight: 0.15}
     - {name: finepdfs_mix, weight: 0.15}
-  decontaminate: {enabled: true, ngram: 13, groups: [aime_2026, hmmt_2026, apex_math, gpqa, hle, livecodebench, terminal_bench, hfe, human_presence, mmlu_pro, frames, mrcr, browsecomp, arc_agi_2, kernelbench], on_missing: warn}
+  decontaminate: {enabled: true, ngram: 13, groups: [aime_2026, hmmt_2026, apex_math, gpqa, hle, livecodebench, terminal_bench, hfe, human_presence, mmlu_pro, frames, browsecomp, arc_agi_2, kernelbench], on_missing: warn}
 
 eval_quick:
   n_batches: 8

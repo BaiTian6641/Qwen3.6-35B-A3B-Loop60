@@ -325,6 +325,58 @@ def arc_task_rows(split: str, data_dir: str | None = None, repo: str = "arcprize
 
 def _hf_rows(spec: DatasetSpec, seed: int, epoch: int, skip: int, streaming: bool, shuffle_buffer: int,
              token: str | None) -> Iterator[dict[str, Any]]:
+    if spec.hf_jsonl_files and spec.data_files is None:
+        if isinstance(spec.hf_jsonl_files, (str, bytes)) or not isinstance(spec.hf_jsonl_files, Iterable):
+            raise ValueError(
+                f"[{spec.name}] hf_jsonl_files must be a list of filenames, got {spec.hf_jsonl_files!r}"
+            )
+        file_list = [str(fn).strip() for fn in spec.hf_jsonl_files if str(fn).strip()]
+        if file_list:
+            try:
+                import huggingface_hub
+            except ImportError as e:  # pragma: no cover - colab only
+                raise ImportError(
+                    f"[{spec.name}] loading {spec.hf_id} JSONL files needs `huggingface_hub` "
+                    "(pip install -e '.[colab]')"
+                ) from e
+            rows: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
+            for fn in file_list:
+                local_path = huggingface_hub.hf_hub_download(
+                    spec.hf_id,
+                    fn,
+                    repo_type="dataset",
+                    revision=spec.revision,
+                    token=token,
+                )
+                with open(local_path, encoding="utf-8-sig") as f:
+                    for line in f:
+                        s = line.strip()
+                        if not s:
+                            continue
+                        rec = json.loads(s)
+                        require(
+                            isinstance(rec, dict),
+                            f"[{spec.name}] HF JSONL row must be a JSON object",
+                            file=fn,
+                            path=str(local_path),
+                        )
+                        rid = None
+                        for id_k in ("question_id", "id"):
+                            val = rec.get(id_k)
+                            if val is not None and val != "":
+                                rid = val
+                                break
+                        if rid is not None:
+                            key = str(rid)
+                            if key in seen_ids:
+                                continue
+                            seen_ids.add(key)
+                        rows.append(rec)
+            if shuffle_buffer > 0:
+                random.Random(seed + epoch).shuffle(rows)
+            yield from rows[skip:]
+            return
     try:
         import datasets
     except ImportError as e:  # pragma: no cover - colab only
@@ -383,8 +435,13 @@ def _iter_raw_rows(spec: DatasetSpec, seed: int, epoch: int, skip: int = 0, src_
     """Unfiltered raw rows of one epoch starting at raw position `skip` (deterministic for (seed, epoch))."""
     cfg = src_cfg or {}
     if spec.kind == "builtin":
-        n = int(cfg.get("toy_rows", 512))
         which = spec.hf_id.split(":", 1)[1]
+        if which == "human_presence_eval":
+            from qloop.eval.registry import HUMAN_PRESENCE_EVAL_ITEMS
+
+            yield from [dict(it) for it in HUMAN_PRESENCE_EVAL_ITEMS][skip:]
+            return
+        n = int(cfg.get("toy_rows", 512))
         for i in range(skip, n):
             if which == "toy_cot":
                 yield toy_cot_row(seed, epoch, i, float(cfg.get("bad_frac", 0.0)))
@@ -398,8 +455,25 @@ def _iter_raw_rows(spec: DatasetSpec, seed: int, epoch: int, skip: int = 0, src_
         random.Random(seed * 7 + epoch).shuffle(rows)
         yield from rows[skip:]
         return
+    if spec.kind == "kaggle":
+        slug = spec.hf_id.split(":", 1)[1]
+        local_path = cfg.get("local_path")
+        if not local_path and isinstance(spec.data_files, str) and spec.data_files.strip():
+            local_path = spec.data_files.strip()
+        if not local_path:
+            local_path = os.environ.get("QLOOP_HFE_PATH")
+        if not local_path:
+            raise FileNotFoundError(
+                f"[{spec.name}] Kaggle benchmark ({slug}) requires a local export; "
+                "set QLOOP_HFE_PATH (or pass local_path) to enable loading/decontamination."
+            )
+        from qloop.eval.registry import _load_local_rows
+
+        rows = _load_local_rows(str(local_path))
+        yield from rows[skip:]
+        return
     yield from _hf_rows(spec, seed, epoch, skip, streaming, int(cfg.get("shuffle_buffer", 10_000)),
-                        cfg.get("token") or os.environ.get("HF_TOKEN"))
+                        cfg.get("token") or os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN"))
 
 
 def raw_rows(spec: DatasetSpec, seed: int, epoch: int, skip: int = 0, src_cfg: dict[str, Any] | None = None,
@@ -906,7 +980,7 @@ def _as_plain(d: Any) -> Any:
 
 
 _SRC_RUNTIME_KEYS = {
-    "name", "weight", "max_rows", "toy_rows", "bad_frac", "data_dir", "shuffle_buffer", "token",
+    "name", "weight", "max_rows", "toy_rows", "bad_frac", "data_dir", "local_path", "shuffle_buffer", "token",
     "split_role", "holdout_mod", "holdout_eval_buckets",
 }
 

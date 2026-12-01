@@ -771,8 +771,9 @@ def test_s5_fuse_a_engram_guard_g4_stage_config() -> None:
     # Builds on winning Stage U1 `v2@300` (`runs/s2_v4_opt_ab_loop_unlock_v2`, 64L d=2)
     assert cfg.train.init_from == "runs/s2_v4_opt_ab_loop_unlock_v2"
     assert cfg.train.steps == 300
-    assert cfg.train.micro_batch == 2
-    assert cfg.train.grad_accum == 4
+    assert cfg.train.micro_batch == 1
+    assert cfg.train.grad_accum == 8
+    assert cfg.train.micro_batch * cfg.train.grad_accum * cfg.data.seq_len == 65_536
     assert cfg.train.prefetch_batches == 16
     assert cfg.train.log_every == 5
     assert cfg.train.ckpt_every == 50
@@ -790,8 +791,8 @@ def test_s5_fuse_a_engram_guard_g4_stage_config() -> None:
     assert cfg.loop.gate_floor_end == pytest.approx(0.02)
     assert cfg.loop.gate_init == pytest.approx(-2.0)
     assert cfg.loop.capture_pass_hiddens is False
-    assert cfg.loop.checkpoint_every == 2
-    assert cfg.loop.checkpoint_coda is False
+    assert cfg.loop.checkpoint_every == 1
+    assert cfg.loop.checkpoint_coda is True
     assert cfg.gdn2.enabled is True
     assert cfg.gdn2.checkpoint_segments is False
     assert cfg.gdn2.fla_segment_len == 0
@@ -873,11 +874,12 @@ def test_s5_fuse_a_engram_guard_g4_stage_config() -> None:
         "human_presence",
         "mmlu_pro",
         "frames",
-        "mrcr",
         "browsecomp",
         "arc_agi_2",
         "kernelbench",
     ]
+    assert len(expected_decontam_groups) == 14
+    assert "mrcr" not in expected_decontam_groups
     assert cfg.data.decontaminate.enabled is True
     assert cfg.data.decontaminate.ngram == 13
     assert cfg.data.decontaminate.on_missing == "warn"

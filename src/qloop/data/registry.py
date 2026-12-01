@@ -54,6 +54,7 @@ class DatasetSpec:
     data_files: Any = None               # passed to load_dataset (local / non-standard layouts)
     min_chars: int = 1                   # pretrain: drop shorter docs
     revision: str | None = None          # optional HF git tag/commit (only forwarded when not None)
+    hf_jsonl_files: list[str] = field(default_factory=list)  # script-free direct JSONL files from HF dataset repo
 
     def __post_init__(self) -> None:
         require(self.role in ROLES, f"DatasetSpec[{self.name}]: role must be one of {ROLES}", role=self.role)
@@ -308,8 +309,9 @@ _SPECS: list[DatasetSpec] = [
     DatasetSpec(
         "livecodebench", "livecodebench/code_generation_lite", config="release_v6", split="test", role="eval",
         format="eval_text", gated=False, license="mit", stages=["eval"], contamination_group="livecodebench",
-        text_fields=["question_content"], verified=True,
-        notes="LiveCodeBench code_generation_lite (release_v6, test split); competitive programming decontamination.",
+        text_fields=["question_content"], hf_jsonl_files=["test5.jsonl", "test6.jsonl"], verified=True,
+        notes="LiveCodeBench code_generation_lite (release_v6, loaded script-free via raw HF JSONL test5/test6); "
+              "competitive programming decontamination.",
     ),
     DatasetSpec(
         "human_presence_eval", "builtin:human_presence_eval", split="test", role="eval", format="eval_text",

@@ -11,7 +11,9 @@ from typing import Any
 
 import pytest
 
+from qloop.data import mixture as M
 from qloop.data import registry as DR
+from qloop.data.decontam import Decontaminator
 from qloop.eval import registry as R
 from qloop.eval import scoring as S
 from qloop.eval.generate import GenOut
@@ -590,3 +592,195 @@ def test_nov2026_benchmarks_registered_in_eval_and_data_registries(tmp_path, mon
     monkeypatch.setenv("QLOOP_HFE_PATH", str(tmp_path / "does_not_exist.jsonl"))
     rep_missing = DR.verify_specs([hfe_dr])
     assert rep_missing[0]["ok"] is False and rep_missing[0]["exists"] is False
+
+
+def test_decontam_human_presence_eval_builtin_provider(monkeypatch):
+    def _forbid_datasets(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(
+            f"datasets.load_dataset must not be called for builtin:human_presence_eval: {args} {kwargs}"
+        )
+
+    monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(load_dataset=_forbid_datasets))
+
+    spec = DR.get_spec("human_presence_eval")
+    assert spec.kind == "builtin"
+    prov = M.eval_text_provider(spec)
+    texts = list(prov())
+    assert len(texts) == 24
+    assert texts == [str(it["question"]).strip() for it in R.HUMAN_PRESENCE_EVAL_ITEMS]
+    assert len(list(M.raw_rows(spec, seed=0, epoch=0, skip=20, streaming=False))) == 4
+
+    dec = Decontaminator.from_providers({"human_presence": prov}, n=13, on_missing="error")
+    assert dec.grams_per_group["human_presence"] > 0
+    assert dec.size > 0
+    sample_en = R.HUMAN_PRESENCE_EVAL_ITEMS[0]["question"]
+    assert dec.is_contaminated(f"Leaked prompt copy: {sample_en}") == (True, "human_presence")
+    assert dec.is_contaminated("Completely unrelated brand new sentence with zero overlap here.") == (False, None)
+
+
+def test_decontam_livecodebench_hf_jsonl_provider_offline(tmp_path, monkeypatch):
+    spec = DR.get_spec("livecodebench")
+    assert spec.hf_id == "livecodebench/code_generation_lite"
+    assert spec.config == "release_v6"
+    assert spec.hf_jsonl_files == ["test5.jsonl", "test6.jsonl"]
+
+    def _forbid_datasets(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"datasets.load_dataset must not be called for livecodebench: {args} {kwargs}")
+
+    monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(load_dataset=_forbid_datasets))
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
+
+    q1 = (
+        "Given an undirected weighted graph with up to two hundred thousand vertices "
+        "compute the minimum spanning tree."
+    )
+    q2 = (
+        "You are given an array of positive integers find the maximum length subarray "
+        "whose bitwise XOR equals zero."
+    )
+    q3 = (
+        "Count the number of distinct palindromic subsequences in a lowercase string "
+        "modulo one billion plus seven."
+    )
+    q4 = (
+        "Unkeyed fourth competitive programming statement with more than thirteen "
+        "unique tokens included."
+    )
+    q_dup = "Duplicate problem statement from test6 that must be skipped because question_id collides with test5."
+
+    test5 = tmp_path / "test5.jsonl"
+    test6 = tmp_path / "test6.jsonl"
+    test5.write_text(
+        "\n".join([
+            json.dumps({"question_id": "lcb_01", "question_content": q1}),
+            "",
+            json.dumps({"question_id": "lcb_shared", "question_content": q2}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    test6.write_text(
+        "\n\n" + "\n".join([
+            json.dumps({"question_id": "lcb_shared", "question_content": q_dup}),
+            json.dumps({"id": "lcb_03", "question_content": q3}),
+            json.dumps({"question_content": q4}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    file_map = {"test5.jsonl": str(test5), "test6.jsonl": str(test6)}
+    calls: list[dict[str, Any]] = []
+
+    def _fake_hf_hub_download(
+        repo_id: str,
+        filename: str,
+        *,
+        repo_type: str | None = None,
+        revision: str | None = None,
+        token: str | None = None,
+    ) -> str:
+        calls.append({
+            "repo_id": repo_id,
+            "filename": filename,
+            "repo_type": repo_type,
+            "revision": revision,
+            "token": token,
+        })
+        return file_map[filename]
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(hf_hub_download=_fake_hf_hub_download))
+
+    prov = M.eval_text_provider(spec, src_cfg={"token": "tok_lcb"})
+    texts = list(prov())
+    assert texts == [q1, q2, q3, q4]
+    assert q_dup not in texts
+    assert calls == [
+        {
+            "repo_id": "livecodebench/code_generation_lite",
+            "filename": "test5.jsonl",
+            "repo_type": "dataset",
+            "revision": None,
+            "token": "tok_lcb",
+        },
+        {
+            "repo_id": "livecodebench/code_generation_lite",
+            "filename": "test6.jsonl",
+            "repo_type": "dataset",
+            "revision": None,
+            "token": "tok_lcb",
+        },
+    ]
+
+    # Verify skip and deterministic shuffle_buffer > 0
+    skipped = list(M.raw_rows(spec, seed=0, epoch=0, skip=2, src_cfg={"shuffle_buffer": 0}, streaming=False))
+    assert [r["question_content"] for r in skipped] == texts[2:]
+    shuf_cfg = {"shuffle_buffer": 16}
+    shuf_a = [r["question_content"] for r in M.raw_rows(spec, seed=42, epoch=0, src_cfg=shuf_cfg, streaming=False)]
+    shuf_b = [r["question_content"] for r in M.raw_rows(spec, seed=42, epoch=0, src_cfg=shuf_cfg, streaming=False)]
+    assert shuf_a == shuf_b and sorted(shuf_a) == sorted(texts)
+
+    # Decontaminator indexes livecodebench 13-grams and catches leaks while ignoring deduplicated test6 copy
+    dec = Decontaminator.from_providers({"livecodebench": prov}, n=13, on_missing="error")
+    assert dec.grams_per_group["livecodebench"] > 0
+    assert dec.is_contaminated(f"Solution for: {q2}") == (True, "livecodebench")
+    assert dec.is_contaminated(q_dup) == (False, None)
+
+
+def test_decontam_hfe_kaggle_provider_env_and_missing_error(tmp_path, monkeypatch):
+    def _forbid_datasets(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"datasets.load_dataset must not be called for kaggle:hfe_text: {args} {kwargs}")
+
+    monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(load_dataset=_forbid_datasets))
+
+    spec = DR.get_spec("hfe_text")
+    assert spec.hf_id == "kaggle:deepmind/humanitys-first-exam"
+    assert spec.kind == "kaggle"
+
+    # Unset QLOOP_HFE_PATH raises FileNotFoundError mentioning QLOOP_HFE_PATH
+    monkeypatch.delenv("QLOOP_HFE_PATH", raising=False)
+    with pytest.raises(FileNotFoundError, match="QLOOP_HFE_PATH"):
+        list(M.eval_text_provider(spec)())
+
+    # default_eval_providers(..., on_missing="warn") handles unset QLOOP_HFE_PATH cleanly without crashing
+    dec_warn = Decontaminator.from_providers(
+        M.default_eval_providers(["hfe"], on_missing="warn"),
+        n=13,
+        on_missing="warn",
+    )
+    assert dec_warn.grams_per_group["hfe"] == 0
+
+    # Setting QLOOP_HFE_PATH loads local JSONL rows cleanly and indexes 13-grams
+    hfe_p1 = (
+        "A bakery packs four boxes of twelve croissants every morning and sells thirty nine before noon today."
+    )
+    hfe_p2 = (
+        "Arrange the five wooden blocks in strictly ascending order of weight "
+        "given three pairwise balance comparisons."
+    )
+    hfe_file = tmp_path / "hfe_local.jsonl"
+    hfe_file.write_text(
+        "\n".join([
+            json.dumps({"prompt_id": "hfe_1", "prompt": hfe_p1, "expected_answer": "9"}),
+            json.dumps({"id": "hfe_2", "question": hfe_p2, "answer": "A,B,C,D,E"}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("QLOOP_HFE_PATH", str(hfe_file))
+
+    prov = M.eval_text_provider(spec)
+    texts = list(prov())
+    assert texts == [hfe_p1, hfe_p2]
+    assert len(list(M.raw_rows(spec, seed=0, epoch=0, skip=1, streaming=False))) == 1
+
+    dec = Decontaminator.from_providers({"hfe": prov}, n=13, on_missing="error")
+    assert dec.grams_per_group["hfe"] > 0
+    assert dec.is_contaminated(f"Leaked HFE item: {hfe_p1}") == (True, "hfe")
+    assert dec.is_contaminated(f"Leaked HFE item 2: {hfe_p2}") == (True, "hfe")
+
+    # Explicit src_cfg local_path overrides QLOOP_HFE_PATH
+    hfe_override = tmp_path / "hfe_override.jsonl"
+    override_q = (
+        "Override prompt from local_path configuration containing more than "
+        "thirteen distinct words for decontamination."
+    )
+    hfe_override.write_text(json.dumps({"prompt": override_q}) + "\n", encoding="utf-8")
+    assert list(M.eval_text_provider(spec, src_cfg={"local_path": str(hfe_override)})()) == [override_q]

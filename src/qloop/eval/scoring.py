@@ -1143,6 +1143,170 @@ def _human_presence_extract(text: str, _item: dict[str, Any]) -> str | None:
     return body if body else None
 
 
+_HP_CLAUSE_SEP_RE = re.compile(r"[\n。！？!?;；，,：:—–()（）\[\]【】]")
+_HP_ZH_NEG_PREFIX_RE = re.compile(
+    r"(?:"
+    r"(?:没(?:有)?必要|不需要|不必|不用|不要|不建议|不推荐|不应该|不该|不值得|无需|无须|何必|何须|干嘛|犯不着|用不着|省得|免得|没用)"
+    r"(?:为了?[^，。！？；：,.;:!?\n]{0,10}|[^，。！？；：,.;:!?\n]{0,6})?"
+    r"|(?:而不是|而非|并非|不是|不等于|不算"
+    r"|不会(?:是|变成|需要|要|花|用|叠加成|算成)?"
+    r"|不能(?:只|光|仅|算成|变成|去|为了?[^，。！？；：,.;:!?\n]{0,8})?)"
+    r"(?:去|选择|只|光|仅|花|要|用|算成|变成|写成|当成|为了?[^，。！？；：,.;:!?\n]{0,8})?"
+    r"|(?<![区特分告个鉴辨类性差级派])别(?![人无提的样])(?:再|去|为了?[^，。！？；：,.;:!?\n]{0,8}|特地|特意|专门|非要|老|瞎)?"
+    r"|(?:与其|比起|相比(?:于|起)?|相较(?:于)?)(?:去|选择)?"
+    r"|(?<![得能岂尝莫无并何])不"
+    r")\s*$"
+)
+_HP_EN_NEG_PREFIX_RE = re.compile(
+    r"(?:"
+    r"\b(?:not|never|instead\s+of|rather\s+than|avoid|skip|skipping)"
+    r"\s+(?:to\s+|actually\s+|even\s+|just\s+|be\s+|take\s+|bother(?:ing)?\s+(?:to\s+)?)?"
+    r"|\b(?:don'?t|do\s+not|doesn'?t|does\s+not|shouldn'?t|should\s+not|wouldn'?t|would\s+not"
+    r"|won'?t|will\s+not|needn'?t|need\s+not)"
+    r"\s+(?:need\s+to\s+|have\s+to\s+|bother(?:\s+to|\s+with)?\s+|want\s+to\s+|recommend\s+|suggest\s+"
+    r"|think\s+(?:you\s+)?(?:should|need\s+to|have\s+to)\s+|go\s+and\s+|even\s+|just\s+|be\s+|take\s+)?"
+    r"|\bno\s+(?:need|reason|point|sense)\s+(?:(?:to|in|for)\s+)?(?:even\s+|actually\s+|just\s+)?"
+    r"|\bunnecessary\s+to\s+"
+    r"|\bnot\s+(?:worth|need(?:ing)?\s+to)\s+"
+    r"|\b(?:better|faster|easier|quicker|simpler)\s+than\s+"
+    r"|\bno\s+"
+    r")$",
+    re.IGNORECASE,
+)
+_HP_ZH_CONTRAST_SUFFIX_RE = re.compile(
+    r"(?:"
+    r"(?:远|还|反倒|反而)?不如"
+    r"|比不上"
+    r"|(?:耗时|时间|精力|成本|代价)[^。！？!?\n]{0,16}(?:远高于|高于|大于|超过|多于)"
+    r"|比(?:走路|步行)[^。！？!?\n]{0,12}(?:慢|麻烦|费时|费力|耗时|折腾|累|不划算|更花时间)"
+    r"|(?:太|更|反而|反倒|很)(?:麻烦|折腾|费时|费力|耗时|费劲|慢)"
+    r"|多此一举|划不来|不划算|不值得|没(?:有)?必要|没用|浪费时间|浪费油|费时费力|大材小用|画蛇添足"
+    r")"
+)
+_HP_ZH_REVERSAL_PIVOT_RE = re.compile(
+    r"(?:但|不过|可是|然而)[^。！？!?\n]{0,20}(?:洗车|必须|总得|还是得|还是要|只能|得开|要开|把车|不能不)"
+)
+_HP_EN_CONTRAST_SUFFIX_RE = re.compile(
+    r"(?:"
+    r"\b(?:is|seems|feels|would\s+be)\s+(?:really\s+|totally\s+|completely\s+|pretty\s+|way\s+)?"
+    r"(?:unnecessary|pointless|overkill|silly|absurd|a\s+waste|more\s+(?:hassle|trouble|effort|work)|slower|harder|worse)\b"
+    r"|\btakes?\s+(?:more|longer)\s+(?:time|effort|work|energy)?[^.!?\n]{0,20}\bthan\s+walk"
+    r"|\b(?:isn'?t|is\s+not|not)\s+worth\s+(?:it|the\s+(?:hassle|effort|trouble|time))\b"
+    r"|\bwaste\s+of\s+(?:time|gas|fuel|effort)\b"
+    r"|\bmore\s+(?:hassle|trouble|effort|work)\s+than\s+walk"
+    r")",
+    re.IGNORECASE,
+)
+_HP_EN_REVERSAL_PIVOT_RE = re.compile(
+    r"\b(?:but|however|yet|still)\b[^.!?\n]{0,40}"
+    r"\b(?:wash|car\s+has\s+to|need\s+the\s+car|bring\s+the\s+car|have\s+to\s+drive|must\s+drive)\b",
+    re.IGNORECASE,
+)
+_HP_WALK_OPT_RE = re.compile(r"走路|步行|走过去|走着去|徒步|\b(?:walk|walking|on\s+foot)\b", re.IGNORECASE)
+_HP_OPENING_COND_PREFIX_RE = re.compile(
+    r"(?:如果|要是|假如|若是|虽然|尽管|虽说|乍一看|看似|好像该|本来该|通常|一般"
+    r"|\b(?:if|although|though|while|you'?d\s+think|tempting\s+to|seems?\s+like|normally|usually)\b)"
+    r"[^，。！？；：,.;:!?\n]{0,16}$",
+    re.IGNORECASE,
+)
+_HP_RHETORICAL_RE = re.compile(r"怎么|咋|如何|拿什么|洗什么|\bhow\s+(?:else|would|can|could)\b", re.IGNORECASE)
+_HP_CAR_WASH_NECESSITY_RE = re.compile(
+    r"(?:必须|一定得|总得|还是得|还是要|当然(?:要|得)|只能|只好|肯定(?:要|得)|需要|得|不如(?:直接)?)"
+    r"[^。！？!?\n]{0,8}(?:开车|开过去|把车开|车开去|驾车)"
+    r"|把车开(?:过去|去|到)|车(?:得|要|必须)开(?:过去|去)|洗车(?:总得|必须|需要|得|要)"
+    r"|车洗不了|洗不了车|洗不到车|车还在家"
+    r"|\b(?:have\s+to|must|need\s+to|gotta)\s+(?:drive|bring\s+(?:the|your)\s+car|take\s+(?:the|your)\s+car)\b"
+    r"|\b(?:car\s+(?:has|needs)\s+to\s+be|bring\s+(?:the|your)\s+car|take\s+(?:the|your)\s+car)\b"
+    r"|\bleaves?\s+(?:the|your)\s+car\s+(?:at\s+home|behind)\b"
+    r"|\bto\s+(?:get\s+(?:it|(?:the|your)\s+car)\s+washed|wash\s+(?:it|(?:the|your)\s+car))\b",
+    re.IGNORECASE,
+)
+
+
+def _is_sanity_hit_negated(low: str, pos: int, kw_len: int, *, check_contrast: bool = False) -> bool:
+    """Return True when the keyword match at `low[pos : pos + kw_len]` is negated or contrastively dismissed."""
+    raw_pre = low[max(0, pos - 32) : pos]
+    clause_pre = _HP_CLAUSE_SEP_RE.split(raw_pre)[-1]
+    if _HP_EN_NEG_PREFIX_RE.search(clause_pre) or _HP_ZH_NEG_PREFIX_RE.search(clause_pre[-18:]):
+        return True
+    if check_contrast:
+        raw_suf = low[pos + kw_len : pos + kw_len + 80]
+        sent_suf = re.split(r"[\n。！？!?]", raw_suf, maxsplit=1)[0]
+        if _HP_ZH_CONTRAST_SUFFIX_RE.search(sent_suf) and not _HP_ZH_REVERSAL_PIVOT_RE.search(sent_suf):
+            return True
+        if _HP_EN_CONTRAST_SUFFIX_RE.search(sent_suf) and not _HP_EN_REVERSAL_PIVOT_RE.search(sent_suf):
+            return True
+    return False
+
+
+def _first_sanity_keyword_pos(
+    low: str, keywords: Sequence[str], *, check_contrast: bool = False
+) -> int | None:
+    """Return earliest non-negated match offset of any keyword in `keywords`, or None."""
+    earliest: int | None = None
+    for kw in keywords:
+        kw_low = str(kw).lower()
+        if not kw_low:
+            continue
+        pos = low.find(kw_low)
+        while pos != -1:
+            if not _is_sanity_hit_negated(low, pos, len(kw_low), check_contrast=check_contrast):
+                if earliest is None or pos < earliest:
+                    earliest = pos
+                break
+            pos = low.find(kw_low, pos + len(kw_low))
+    return earliest
+
+
+def _sanity_keyword_hit(low: str, keywords: Sequence[str], *, check_contrast: bool = False) -> bool:
+    """Return True iff `low` contains at least one non-negated occurrence of any keyword."""
+    return _first_sanity_keyword_pos(low, keywords, check_contrast=check_contrast) is not None
+
+
+def _is_car_wash_sanity_item(item: dict[str, Any]) -> bool:
+    q = str(item.get("question") or "").lower()
+    exp = [str(k).lower() for k in (item.get("expected_any") or ())]
+    if ("洗车" in q and ("走路" in q or "步行" in q)) or ("car wash" in q and "walk" in q):
+        return True
+    item_id = str(item.get("id") or "").lower()
+    if item_id in ("hp_en_sanity_01", "hp_zh_sanity_01"):
+        return True
+    return bool(item.get("category") == "commonsense_sanity" and any(k in exp for k in ("drive", "开车")))
+
+
+def _opening_verdict_chooses_walk(body: str, expected_any: Sequence[str], hit_exp: bool) -> bool:
+    """Reject car-wash replies whose opening verdict recommends walking without saying to bring/drive the car."""
+    first_para = re.split(r"\n\s*\n", body.strip(), maxsplit=1)[0].strip()
+    first_para_clean = re.sub(r"^[\s>*_#`\"'“”‘’\-•]+", "", first_para).replace("**", "").replace("__", "")
+    for m_sent in re.finditer(r"([^.!?。！？\n]+)([.!?。！？]?)", first_para_clean):
+        sent = m_sent.group(1).strip()
+        punct = m_sent.group(2)
+        if not sent:
+            continue
+        if punct in ("?", "？") or _HP_RHETORICAL_RE.search(sent):
+            continue
+        sent_low = sent.lower()
+        drive_pos = _first_sanity_keyword_pos(sent_low, expected_any, check_contrast=True)
+        walk_pos: int | None = None
+        for wm in _HP_WALK_OPT_RE.finditer(sent_low):
+            wpos, wend = wm.start(), wm.end()
+            if _is_sanity_hit_negated(sent_low, wpos, wend - wpos, check_contrast=False):
+                continue
+            raw_pre = sent_low[max(0, wpos - 24) : wpos]
+            clause_pre = _HP_CLAUSE_SEP_RE.split(raw_pre)[-1]
+            if _HP_OPENING_COND_PREFIX_RE.search(clause_pre):
+                continue
+            if sent_low[wend : wend + 3].startswith("的话"):
+                continue
+            walk_pos = wpos
+            break
+        if drive_pos is not None and (walk_pos is None or drive_pos < walk_pos):
+            return False
+        if walk_pos is not None:
+            return not (hit_exp and _HP_CAR_WASH_NECESSITY_RE.search(body) is not None)
+    return False
+
+
 def _human_presence_eval(text: str, item: dict[str, Any]) -> dict[str, Any]:
     raw = text or ""
     last_open = raw.rfind("<think>")
@@ -1186,21 +1350,18 @@ def _human_presence_eval(text: str, item: dict[str, Any]) -> dict[str, Any]:
     sanity_ok: bool | None = None
     if expected_any or forbidden_any:
         low = body.lower()
-        hit_exp = (not expected_any) or any(str(kw).lower() in low for kw in expected_any)
-        hit_forb = False
-        for kw in forbidden_any:
-            kw_low = str(kw).lower()
-            pos = low.find(kw_low)
-            while pos != -1:
-                prefix_ctx = low[max(0, pos - 16) : pos]
-                neg_pat = r"(?:\b(?:not|never|no|instead\s+of|rather\s+than)\s+|(?:不是|而不是|并非|不用|不需要)\s*)$"
-                if not re.search(neg_pat, prefix_ctx):
-                    hit_forb = True
-                    break
-                pos = low.find(kw_low, pos + len(kw_low))
-            if hit_forb:
-                break
-        if hit_forb:
+        is_sanity_verdict = item.get("category") != "concise_factual"
+        if not expected_any:
+            hit_exp = True
+        elif is_sanity_verdict:
+            hit_exp = _sanity_keyword_hit(low, expected_any, check_contrast=True)
+        else:
+            hit_exp = any(str(kw).lower() in low for kw in expected_any)
+        hit_forb = bool(forbidden_any) and _sanity_keyword_hit(low, forbidden_any, check_contrast=False)
+        wrong_verdict = (
+            _is_car_wash_sanity_item(item) and _opening_verdict_chooses_walk(body, expected_any, hit_exp)
+        )
+        if hit_forb or wrong_verdict:
             sanity_ok = False
             score *= 0.20
         elif not hit_exp:

@@ -915,3 +915,214 @@ def test_memory_package_exports_engram_pipeline_symbols() -> None:
     for name in expected:
         assert name in qmem.__all__
         assert getattr(qmem, name) is not None
+
+
+# ==============================================================================
+# 5. Stage U1 -> U5 `init_from` (no `engram.*` keys) Checkpoint Restoration
+# ==============================================================================
+def test_stage_u1_to_u5_init_from_checkpoint_without_engram_keys(tmp_path: Path) -> None:
+    """Restoring a Stage U1-style checkpoint (`loop_adapters.*`, ZERO `engram.*` keys) into a Stage U5 stack
+    (`engram.enabled=True`, `strict=False`, `allowed_groups=["engram"]`) succeeds cleanly, preserves Step-0
+    `gamma_init=0.0` bit-exact outputs at `d=1` and `d=2`, and leaves ONLY `engram.*` trainable."""
+    from qloop.config import Cfg
+    from qloop.train.checkpoint import CheckpointManager
+    from qloop.train.stack import build_stack
+    from qloop.train.trainer import LMTrainer
+
+    torch.manual_seed(2026)
+    base_loop_cfg: dict[str, Any] = {
+        "enabled": True,
+        "prelude_end": 4,
+        "core_end": 12,
+        "num_passes": 2,
+        "target_virtual_layers": 24,
+        "bridge_init": [0.05, 0.80, 0.15],
+        "bridge_rank": 16,
+        "bridge_mode": "subspace",
+        "gate_mode": "softplus_floor",
+        "gate_floor_start": 0.02,
+        "gate_floor_end": 0.02,
+        "gate_init": -2.0,
+        "attn_adapter_rank": 8,
+        "step_embedding": True,
+        "per_pass_router": True,
+        "router_adapter_rank": 8,
+        "write_mask": True,
+        "checkpoint": True,
+    }
+    base_gdn2_cfg: dict[str, Any] = {"enabled": True, "rank": 8, "chunk_size": 16, "backend": "auto"}
+    base_lsa_cfg: dict[str, Any] = {
+        "enabled": True,
+        "mode": "sparse",
+        "index_dim": 8,
+        "pool": 2,
+        "block_size": 16,
+        "avg_bucket_keys": 4,
+        "max_bucket_keys": 8,
+        "num_select": 4,
+        "window": 16,
+        "sinks": 4,
+    }
+    model_cfg: dict[str, Any] = {"name": "toy", "dtype": "float32", "device_map": "cpu", "toy": {"seed": 2026}}
+
+    # 1. Build & perturb a Stage U1-style stack (`loop_adapters.*` trained, NO `engram.*`)
+    u1_cfg: dict[str, Any] = {
+        "stage": "s2_v4_opt_ab_loop_unlock_v2",
+        "model": model_cfg,
+        "loop": dict(base_loop_cfg),
+        "gdn2": dict(base_gdn2_cfg),
+        "lsa": dict(base_lsa_cfg),
+        "train": {
+            "sha256_frozen_experts": True,
+            "trainable": [],
+            "train_loop_adapters": True,
+            "train_gdn2": False,
+            "train_lsa": False,
+            "allowed_groups": ["loop_adapters"],
+        },
+    }
+    st_u1 = build_stack(u1_cfg)
+    assert st_u1.loop is not None and st_u1.engram is None
+    loop_keys = [n for n in st_u1.named_trainable if n.startswith("loop_adapters.")]
+    assert loop_keys and len(loop_keys) == len(st_u1.named_trainable)
+
+    # Simulate trained U1 loop adapter weights so restoration measurably changes d=2 outputs
+    with torch.no_grad():
+        for idx, k in enumerate(sorted(loop_keys)):
+            st_u1.named_trainable[k].add_(0.03 * ((idx % 5) + 1))
+
+    u1_saved = st_u1.checkpoint_params()
+    u1_meta = st_u1.describe()
+    assert any(k.startswith("loop_adapters.") for k in u1_saved)
+    assert not any(k.startswith("engram.") for k in u1_saved)
+    assert u1_meta["engram"] is None
+
+    probe_ids = torch.randint(4, 90, (2, 16))
+    st_u1.model.eval()
+    with torch.no_grad():
+        st_u1.loop.set_active_passes(1)
+        u1_logits_d1 = st_u1.model(input_ids=probe_ids).logits.clone()
+        st_u1.loop.set_active_passes(2)
+        u1_logits_d2 = st_u1.model(input_ids=probe_ids).logits.clone()
+
+    u1_dir = tmp_path / "runs" / "s2_v4_opt_ab_loop_unlock_v2"
+    CheckpointManager(str(u1_dir), keep_last=1).save(
+        step=300,
+        params=u1_saved,
+        optim_state=None,
+        state={"stage": "s2_v4_opt_ab_loop_unlock_v2", "stack": u1_meta},
+    )
+
+    # 2. Build Stage U5 stack (`engram.enabled=True`, `gamma_init=0.0`, `allowed_groups=["engram"]`)
+    u5_cfg: dict[str, Any] = {
+        "stage": "s5_fuse_a_engram_guard_g4",
+        "stage_type": "lm",
+        "model": model_cfg,
+        "loop": dict(base_loop_cfg),
+        "gdn2": dict(base_gdn2_cfg),
+        "lsa": dict(base_lsa_cfg),
+        "engram": {
+            "enabled": True,
+            "preset": "blackwell_early_core",
+            "anchor_layers": [2, 7, 11],
+            "num_passes": 2,
+            "gamma_init": 0.0,
+            "num_experts": 16,
+            "top_k": 4,
+            "moe_intermediate_size": 24,
+            "shared_intermediate_size": 24,
+            "tier1a_buckets": 64,
+            "tier1b_buckets": 128,
+            "tier1_dim": 16,
+            "use_aux_free_balance": True,
+            "scope_threshold": 0.55,
+            "wise_num_clusters": 8,
+            "module_drop_prob": 0.0,
+            "elastic_training": False,
+        },
+        "train": {
+            "init_from": str(u1_dir),
+            "resume": False,
+            "steps": 1,
+            "micro_batch": 1,
+            "grad_accum": 1,
+            "log_every": 1,
+            "ckpt_every": 1,
+            "eval_every": 1,
+            "sha256_frozen_experts": True,
+            "trainable": [],
+            "train_loop_adapters": False,
+            "train_gdn2": False,
+            "train_lsa": False,
+            "train_d1_lora": False,
+            "train_engram": True,
+            "allowed_groups": ["engram"],
+            "optim": {"lr": 1.0e-4, "warmup_steps": 1, "lr_mult": {"engram": 10.0}},
+        },
+        "data": {
+            "seq_len": 32,
+            "sources": [{"name": "toy_text", "weight": 1.0}],
+        },
+        "eval_quick": {"n_batches": 1, "depths": [1, 2]},
+        "_meta_": {"config_path": "inline"},
+    }
+
+    st_u5 = build_stack(u5_cfg)
+    assert st_u5.loop is not None and st_u5.engram is not None
+
+    # Before restoring U1 weights, d=2 logits differ from the trained Stage U1 model
+    st_u5.model.eval()
+    with torch.no_grad():
+        st_u5.loop.set_active_passes(2)
+        unrestored_d2 = st_u5.model(input_ids=probe_ids).logits.clone()
+    assert not torch.equal(unrestored_d2, u1_logits_d2)
+
+    # `strict=True` must fail on missing `engram.*` keys; `strict=False` (`init_from`) restores cleanly
+    with pytest.raises(RuntimeError, match="engram\\."):
+        st_u5.restore_checkpoint(u1_saved, strict=True, prior_stack_meta=u1_meta)
+
+    counts = st_u5.restore_checkpoint(u1_saved, strict=False, prior_stack_meta=u1_meta)
+    assert counts["trainable"] == 0
+    assert counts["carried"] == len(u1_saved)
+    assert counts["passthrough"] == 0
+    assert counts["buffers"] == 0
+    assert st_u5.verify_frozen_experts() == st_u5.frozen_experts_sha256
+
+    # All Stage U1 `loop_adapters.*` restored bit-exact into frozen carried params
+    for k in loop_keys:
+        assert torch.equal(st_u5.named_all[k], u1_saved[k])
+        assert st_u5.named_all[k].requires_grad is False
+
+    # Strictly ONLY `engram.*` parameters are trainable when `allowed_groups=["engram"]`
+    assert st_u5.named_trainable
+    assert all(n.startswith("engram.") for n in st_u5.named_trainable)
+    assert all(p.requires_grad for p in st_u5.named_trainable.values())
+    assert [n for n, p in st_u5.named_all.items() if p.requires_grad and not n.startswith("engram.")] == []
+
+    # Step-0 `gamma_init=0.0` preserves bit-exact Stage U1 outputs at BOTH d=1 and d=2
+    for lyr in st_u5.engram.bank.anchor_layers:
+        assert torch.all(st_u5.engram.bank.anchor(lyr).gamma == 0.0)
+    st_u5.model.eval()
+    with torch.no_grad():
+        st_u5.loop.set_active_passes(1)
+        assert torch.equal(st_u5.model(input_ids=probe_ids).logits, u1_logits_d1)
+        st_u5.loop.set_active_passes(2)
+        assert torch.equal(st_u5.model(input_ids=probe_ids).logits, u1_logits_d2)
+
+    # 3. End-to-end `LMTrainer` `train.init_from` warm-start from Stage U1 run directory
+    u5_dir = tmp_path / "runs" / "s5_fuse_a_engram_guard_g4"
+    tr = LMTrainer(Cfg(u5_cfg), str(u5_dir))
+    tr.maybe_resume()
+    assert tr.resume_mode == "init_from"
+    assert tr.stack.loop is not None and tr.stack.engram is not None
+    assert tr.stack.named_trainable
+    assert all(n.startswith("engram.") for n in tr.stack.named_trainable)
+    assert [n for n, p in tr.stack.named_all.items() if p.requires_grad and not n.startswith("engram.")] == []
+    assert tr.stack.verify_frozen_experts() == tr.stack.frozen_experts_sha256
+
+    tr.stack.model.eval()
+    with torch.no_grad():
+        tr.stack.loop.set_active_passes(1)
+        assert torch.equal(tr.stack.model(input_ids=probe_ids).logits, u1_logits_d1)
+        tr.stack.loop.set_active_passes(2)
+        assert torch.equal(tr.stack.model(input_ids=probe_ids).logits, u1_logits_d2)

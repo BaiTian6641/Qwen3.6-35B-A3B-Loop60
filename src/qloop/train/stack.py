@@ -333,8 +333,76 @@ class Stack:
         }
 
 
-def _hot_map(ecfg: dict[str, Any]) -> dict[int, list[int]] | None:
+def _parse_hot_layer_filters(
+    ecfg: dict[str, Any],
+) -> tuple[int | None, int | None, set[int] | None]:
+    raw_min = ecfg.get("layer_min")
+    raw_max = ecfg.get("layer_max")
+    raw_layers = ecfg.get("layers")
+
+    lmin: int | None = None
+    if raw_min is not None:
+        require(
+            isinstance(raw_min, int) and not isinstance(raw_min, bool),
+            "experts.layer_min must be an int",
+            layer_min=raw_min,
+        )
+        lmin = int(raw_min)
+        require(lmin >= 0, "experts.layer_min must be >= 0", layer_min=lmin)
+
+    lmax: int | None = None
+    if raw_max is not None:
+        require(
+            isinstance(raw_max, int) and not isinstance(raw_max, bool),
+            "experts.layer_max must be an int",
+            layer_max=raw_max,
+        )
+        lmax = int(raw_max)
+        require(lmax > 0, "experts.layer_max must be > 0", layer_max=lmax)
+
+    if lmin is not None and lmax is not None:
+        require(
+            lmin < lmax,
+            "experts.layer_min must be < experts.layer_max",
+            layer_min=lmin,
+            layer_max=lmax,
+        )
+
+    explicit: set[int] | None = None
+    if raw_layers is not None:
+        require(
+            isinstance(raw_layers, (list, tuple, set)) and not isinstance(raw_layers, (str, bytes)),
+            "experts.layers must be a list of ints",
+            layers=raw_layers,
+        )
+        require(
+            all(isinstance(x, int) and not isinstance(x, bool) for x in raw_layers),
+            "experts.layers entries must be ints",
+            layers=raw_layers,
+        )
+        explicit = {int(x) for x in raw_layers}
+        require(bool(explicit), "experts.layers must be non-empty", layers=raw_layers)
+        require(
+            all(x >= 0 for x in explicit),
+            "experts.layers entries must be >= 0",
+            layers=sorted(explicit),
+        )
+
+    return lmin, lmax, explicit
+
+
+def _hot_map(ecfg: dict[str, Any]) -> dict[int, list[int]]:
     from ..hub import resolve_run_path
+
+    lmin, lmax, explicit = _parse_hot_layer_filters(ecfg)
+    has_filter = lmin is not None or lmax is not None or explicit is not None
+
+    def _keep_layer(layer: int) -> bool:
+        if lmin is not None and layer < lmin:
+            return False
+        if lmax is not None and layer >= lmax:
+            return False
+        return explicit is None or layer in explicit
 
     hm_path = resolve_run_path(ecfg.get("hot_map_path"))
     if hm_path:
@@ -342,20 +410,30 @@ def _hot_map(ecfg: dict[str, Any]) -> dict[int, list[int]] | None:
 
         with open(hm_path, encoding="utf-8") as f:
             raw = json.load(f)
-        return {int(k): [int(e) for e in v] for k, v in raw.items()}
-    path = resolve_run_path(ecfg.get("stats_path"))
-    require(bool(path) and os.path.exists(path), "experts.enabled needs experts.stats_path (run `qloop scan-experts`) "
-            "or experts.hot_map_path", stats_path=path)
-    assert path is not None
-    stats = ExpertStats.from_json(path)
-    sel: dict[str, Any] = {"by": ecfg.get("by", "affinity"), "per_pass": ecfg.get("per_pass", "union")}
-    if ecfg.get("per_layer_k") is not None:
-        sel["per_layer_k"] = int(ecfg["per_layer_k"])
-    elif ecfg.get("mass") is not None:
-        sel["mass"] = float(ecfg["mass"])
+        hot = {int(k): [int(e) for e in v] for k, v in raw.items()}
     else:
-        sel["fraction"] = float(ecfg.get("fraction", 0.1))
-    return stats.select_hot(**sel)
+        path = resolve_run_path(ecfg.get("stats_path"))
+        require(
+            bool(path) and os.path.exists(path),
+            "experts.enabled needs experts.stats_path (run `qloop scan-experts`) or experts.hot_map_path",
+            stats_path=path,
+        )
+        assert path is not None
+        stats = ExpertStats.from_json(path)
+        sel: dict[str, Any] = {"by": ecfg.get("by", "affinity"), "per_pass": ecfg.get("per_pass", "union")}
+        if ecfg.get("per_layer_k") is not None:
+            sel["per_layer_k"] = int(ecfg["per_layer_k"])
+        elif ecfg.get("mass") is not None:
+            sel["mass"] = float(ecfg["mass"])
+        else:
+            sel["fraction"] = float(ecfg.get("fraction", 0.1))
+        if has_filter:
+            sel["layers"] = [lyr for lyr in stats.layers() if _keep_layer(lyr)]
+        hot = stats.select_hot(**sel)
+
+    if not has_filter:
+        return hot
+    return {lyr: exps for lyr, exps in hot.items() if _keep_layer(lyr) and exps}
 
 
 def _enable_gradient_checkpointing(model: nn.Module, text_model: nn.Module) -> bool:

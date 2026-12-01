@@ -15,6 +15,7 @@ via lightweight forward hooks — zero modifications to frozen base weights or `
 from __future__ import annotations
 
 import logging
+import weakref
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -296,8 +297,13 @@ class EngramMountManager:
                 cues = self.bank.export_ngram_cues(ids, prev_tokens=prev_tokens)
                 self._cached_e_ngram = cues
                 if cues.requires_grad:
-                    def _clear_after_bwd(_grad: torch.Tensor, _ref: torch.Tensor = cues) -> None:
-                        if self._cached_e_ngram is _ref:
+                    cues_ref = weakref.ref(cues)
+
+                    def _clear_after_bwd(
+                        _grad: torch.Tensor, _ref: weakref.ref[torch.Tensor] = cues_ref
+                    ) -> None:
+                        target = _ref()
+                        if target is not None and self._cached_e_ngram is target:
                             self._cached_e_ngram = None
 
                     cues.register_hook(_clear_after_bwd)

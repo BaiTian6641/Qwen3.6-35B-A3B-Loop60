@@ -229,3 +229,510 @@ def test_freeze_all_but_report_and_guards():
         freeze_all_but(model, [r"no_such_param"])
     with pytest.raises(AssertionError, match="unexpected trainable"):
         freeze_all_but(model, [r"shared_expert\."], allowed_groups={"router"})
+
+
+# ============================================================================
+# Activation-checkpoint (`use_reentrant=False`) discrete-routing replay tests
+# ============================================================================
+
+
+def _patch_fixed_shape_base_experts(model: torch.nn.Module) -> None:
+    """Replace `ToyExperts.forward` with mathematically identical dense fixed-shape dispatch.
+
+    Mirrors Blackwell `quant_autograd.py`'s fixed-shape custom autograd Function (zero `.nonzero()`
+    branching in the base experts), isolating `HotExpertDeltas._delta()`'s `.nonzero()` dispatch
+    as the sole routing-dependent control flow under `use_reentrant=False` recomputation.
+    Does not touch any parameters or buffers, preserving `sha256_frozen_experts` verbatim.
+    """
+    import types
+
+    def _dense_forward(self, x, top_idx, top_w):
+        w_dense = x.new_zeros(x.shape[0], self.num_experts)
+        w_dense.scatter_add_(1, top_idx, top_w.to(x.dtype))
+        out = torch.zeros_like(x)
+        for e in range(self.num_experts):
+            out = out + self.expert_forward(x, e) * w_dense[:, e : e + 1]
+        return out
+
+    for layer in model.model.layers:
+        inner = getattr(layer, "inner", layer)
+        exp = inner.mlp.experts
+        exp.forward = types.MethodType(_dense_forward, exp)
+
+
+def _calibrate_tie_router(
+    gate: torch.nn.Module,
+    x_anchor: torch.Tensor,
+    *,
+    hot_expert: int = 0,
+    cold_expert: int = 2,
+    always_expert: int = 1,
+    margin: float = 5e-14,
+) -> None:
+    """Place token 0's `dim 0` logit right above an exact tie between `hot_expert` and `cold_expert`.
+
+    At `x_anchor[0, 0]`, `hot_expert` beats `cold_expert` by `+margin`; a backward recomputation
+    jitter of `-2 * margin` on `dim 0` pushes `hot_expert` below `cold_expert`, flipping `top_idx`.
+    """
+    w = gate.weight
+    with torch.no_grad():
+        w.zero_()
+        # Make `always_expert` clear rank-1 winner via dim 1; put `hot_expert` & `cold_expert` in tie on dim 0.
+        # Choose a non-zero baseline on dim 1 so `always_expert` always wins slot 0 regardless of dim-0 jitter.
+        anchor_d0 = float(x_anchor[0, 0].item())
+        anchor_d1 = float(x_anchor[0, 1].item())
+        sign_d1 = 1.0 if anchor_d1 >= 0.0 else -1.0
+        w[always_expert, 1] = sign_d1 * 4.0
+        # For `hot_expert` vs `cold_expert`:
+        #   logit(hot) - logit(cold) = (w[hot, 0] - w[cold, 0]) * x0 + (w[hot, 2] - w[cold, 2]) * x2
+        # Set w[hot, 0] = +0.5, w[cold, 0] = -0.5 -> diff from dim 0 is +1.0 * x0.
+        # Cancel anchor_d0 using dim 2 so at x_anchor: logit(hot) - logit(cold) == +margin!
+        anchor_d2 = float(x_anchor[0, 2].item())
+        assert abs(anchor_d2) > 1e-3, "dim 2 must be non-zero to set tie offset cleanly"
+        w[hot_expert, 0] = 0.5
+        w[cold_expert, 0] = -0.5
+        offset = (margin - anchor_d0) / anchor_d2
+        w[hot_expert, 2] = 0.5 * offset
+        w[cold_expert, 2] = -0.5 * offset
+        # Push remaining experts strongly negative via dim 1
+        for e in range(w.shape[0]):
+            if e not in (always_expert, hot_expert, cold_expert):
+                w[e, 1] = -sign_d1 * 4.0
+
+
+@pytest.mark.parametrize("rank", [0, 16])
+@pytest.mark.parametrize("trainable_router", [False, True])
+def test_hot_deltas_standalone_checkpoint_replay_jitter_and_float64_grad_parity(
+    rank: int,
+    trainable_router: bool,
+) -> None:
+    from torch.utils.checkpoint import CheckpointError, checkpoint
+
+    from qloop.model.experts import _in_backward
+    from qloop.model.loop import sha256_frozen_experts
+
+    torch.manual_seed(1234)
+    model = build_toy(seed=7).double()
+    _patch_fixed_shape_base_experts(model)
+    for p in model.parameters():
+        p.requires_grad_(False)
+    sha_before = sha256_frozen_experts(model, include_shared=False)
+
+    layer_idx = 5
+    mlp = model.model.layers[layer_idx].mlp
+    if trainable_router:
+        mlp.gate.weight.requires_grad_(True)
+
+    # Construct input with token 0 strictly calibrated on the tie boundary, and remaining tokens away from it.
+    gen = torch.Generator().manual_seed(99)
+    x_base = torch.randn(1, 6, 32, generator=gen, dtype=torch.float64) * 0.25
+    with torch.no_grad():
+        x_base[0, 0, 0] = 0.2
+        x_base[0, 0, 1] = 0.8
+        x_base[0, 0, 2] = 0.5
+        # Non-boundary tokens clearly avoid hot expert 0 (`x[..., 0] < -0.5`) so token 0 is the ONLY token
+        # routed to hot expert 0 -> flipping token 0 changes `tok.numel()` from 1 to 0!
+        x_base[0, 1:, 0] = -0.5
+        x_base[0, 1:, 1] = 0.8
+        x_base[0, 1:, 2] = 0.5
+
+    _calibrate_tie_router(mlp.gate, x_base[0], hot_expert=0, cold_expert=2, always_expert=1, margin=5e-14)
+
+    # Confirm forward routes token 0 to hot expert 0 and jitter flips it to cold expert 2
+    jitter = torch.zeros(32, dtype=torch.float64)
+    jitter[0] = -1e-13
+    with torch.no_grad():
+        r_fwd = parse_router_output(mlp.gate(x_base.reshape(-1, 32)), 8, 2, True)
+        r_jit = parse_router_output(mlp.gate((x_base + jitter).reshape(-1, 32)), 8, 2, True)
+        assert int((r_fwd.top_idx == 0).sum().item()) == 1
+        assert int((r_jit.top_idx == 0).sum().item()) == 0
+        base_out = mlp(x_base).detach().clone()
+
+    # 1. Attach HotExpertDeltas -> verify Step-0 exact bit-identity, SHA invariance, & clean state_dict
+    deltas = attach_hot_expert_deltas(model, {layer_idx: [0, 3]}, rank=rank, dtype=torch.float64)
+    for p in deltas.parameters():
+        p.requires_grad_(True)
+    with torch.no_grad():
+        assert torch.equal(mlp(x_base), base_out)
+    assert sha256_frozen_experts(model, include_shared=False) == sha_before
+    assert not any(k.startswith("_") or "ckpt" in k or "pending" in k for k in deltas.state_dict())
+    assert set(deltas.state_dict_compact()) == {"meta", "deltas"}
+
+    # Perturb deltas so both A/B (or full-rank) carry active signal and router/x gradients depend on deltas
+    _randomize(deltas.parameters(), scale=0.25, seed=17 + rank)
+    assert sha256_frozen_experts(model, include_shared=False) == sha_before
+
+    # 2. Uncheckpointed zero-jitter reference in float64
+    x_ref = x_base.clone().requires_grad_(True)
+    out_ref = mlp(x_ref)
+    assert not deltas._ckpt_route_stack
+    out_ref.square().mean().backward()
+    ref_x_grad = x_ref.grad.detach().clone()
+    ref_gate_grad = mlp.gate.weight.grad.detach().clone() if trainable_router else None
+    ref_delta_grads = {n: p.grad.detach().clone() for n, p in deltas.named_parameters() if p.grad is not None}
+    assert ref_delta_grads, "expected non-empty delta gradients"
+    model.zero_grad(set_to_none=True)
+
+    # 3. Checkpointed replay (zero jitter): exact `< 1e-12` float64 gradient parity on x, gate, AND deltas!
+    x_exact = x_base.clone().requires_grad_(True)
+    out_exact = checkpoint(mlp, x_exact, use_reentrant=False)
+    assert torch.equal(out_exact.detach(), out_ref.detach())
+    assert len(deltas._ckpt_route_stack.get(layer_idx, ())) == 1
+    out_exact.square().mean().backward()
+    assert not deltas._ckpt_route_stack and not deltas._pending
+    assert x_exact.grad is not None
+    assert float((x_exact.grad - ref_x_grad).abs().max().item()) < 1e-12
+    if trainable_router:
+        assert ref_gate_grad is not None and mlp.gate.weight.grad is not None
+        assert float((mlp.gate.weight.grad - ref_gate_grad).abs().max().item()) < 1e-12
+    for name, ref_g in ref_delta_grads.items():
+        got_g = dict(deltas.named_parameters())[name].grad
+        assert got_g is not None, f"missing grad for {name}"
+        assert float((got_g - ref_g).abs().max().item()) < 1e-12, f"grad mismatch on {name}"
+    model.zero_grad(set_to_none=True)
+
+    # 4. Negative control: clearing `_ckpt_route_stack` before backward MUST raise `CheckpointError` under jitter!
+    recompute_hits = {"n": 0}
+
+    def _ckpt_mlp_with_jitter(x_in: torch.Tensor) -> torch.Tensor:
+        if _in_backward():
+            recompute_hits["n"] += 1
+            x_in = x_in + jitter.to(device=x_in.device, dtype=x_in.dtype)
+        return mlp(x_in)
+
+    x_neg = x_base.clone().requires_grad_(True)
+    out_neg = checkpoint(_ckpt_mlp_with_jitter, x_neg, use_reentrant=False)
+    assert len(deltas._ckpt_route_stack.get(layer_idx, ())) == 1
+    deltas.clear_checkpoint_cache()
+    assert not deltas._ckpt_route_stack and not deltas._pending
+    with pytest.raises(CheckpointError):
+        out_neg.square().mean().backward()
+    assert recompute_hits["n"] == 1
+    model.zero_grad(set_to_none=True)
+
+    # 5. Replay enabled under boundary-flipping jitter: ZERO CheckpointError, stack drained, delta grads `< 1e-12`!
+    recompute_hits["n"] = 0
+    x_ckpt = x_base.clone().requires_grad_(True)
+    out_ckpt = checkpoint(_ckpt_mlp_with_jitter, x_ckpt, use_reentrant=False)
+    assert torch.equal(out_ckpt.detach(), out_ref.detach())
+    assert len(deltas._ckpt_route_stack.get(layer_idx, ())) == 1
+
+    out_ckpt.square().mean().backward()
+    assert recompute_hits["n"] == 1
+    assert not deltas._ckpt_route_stack, "_ckpt_route_stack must be empty after backward"
+    assert not deltas._pending, "_pending must be empty after backward"
+
+    assert x_ckpt.grad is not None and torch.isfinite(x_ckpt.grad).all()
+    assert float((x_ckpt.grad[:, 1:] - ref_x_grad[:, 1:]).abs().max().item()) < 1e-12
+    if trainable_router:
+        assert mlp.gate.weight.grad is not None and torch.isfinite(mlp.gate.weight.grad).all()
+    for name, ref_g in ref_delta_grads.items():
+        got_g = dict(deltas.named_parameters())[name].grad
+        assert got_g is not None, f"missing grad for {name}"
+        assert float((got_g - ref_g).abs().max().item()) < 1e-12, f"grad mismatch on {name}"
+
+    # 6. `_load_from_state_dict()` and `detach()` clear cached checkpoint routes cleanly
+    _ = checkpoint(_ckpt_mlp_with_jitter, x_base.clone().requires_grad_(True), use_reentrant=False)
+    assert len(deltas._ckpt_route_stack.get(layer_idx, ())) == 1
+    deltas.load_state_dict(deltas.state_dict())
+    assert not deltas._ckpt_route_stack and not deltas._pending
+
+    _ = checkpoint(_ckpt_mlp_with_jitter, x_base.clone().requires_grad_(True), use_reentrant=False)
+    assert len(deltas._ckpt_route_stack.get(layer_idx, ())) == 1
+    deltas.detach()
+    assert not deltas._ckpt_route_stack and not deltas._pending
+    assert sha256_frozen_experts(model, include_shared=False) == sha_before
+
+
+@pytest.mark.parametrize("return_probs", [False, True])
+@pytest.mark.parametrize("norm_topk", [True, False])
+def test_hot_deltas_tuple_router_checkpoint_replay_float64_grad_parity(
+    return_probs: bool,
+    norm_topk: bool,
+) -> None:
+    """HF>=5 tuple TopKRouter `(logits_or_probs, top_w, top_idx)` replays with `<1e-12` float64 grad parity."""
+    from torch.utils.checkpoint import CheckpointError, checkpoint
+
+    from qloop.model.experts import _in_backward
+
+    class _TupleRouter(torch.nn.Module):
+        def __init__(self, linear: torch.nn.Linear, top_k: int) -> None:
+            super().__init__()
+            self.weight = linear.weight
+            self.top_k = top_k
+
+        def forward(self, flat: torch.Tensor):
+            logits = torch.nn.functional.linear(flat, self.weight)
+            probs = torch.softmax(logits, dim=-1)
+            tw, ti = probs.topk(self.top_k, dim=-1)
+            if norm_topk:
+                tw = tw / tw.sum(-1, keepdim=True)
+            first = probs if return_probs else logits
+            return first, tw, ti
+
+    class _TupleMoe(torch.nn.Module):
+        def __init__(self, orig_mlp: torch.nn.Module) -> None:
+            super().__init__()
+            self.gate = _TupleRouter(orig_mlp.gate, orig_mlp.top_k)
+            self.experts = orig_mlp.experts
+            self.shared_expert = orig_mlp.shared_expert
+            self.shared_expert_gate = orig_mlp.shared_expert_gate
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            b, t, h = x.shape
+            flat = x.reshape(-1, h)
+            _first, top_w, top_idx = self.gate(flat)
+            out = self.experts(flat, top_idx, top_w)
+            out = out + torch.sigmoid(self.shared_expert_gate(flat)) * self.shared_expert(flat)
+            return out.view(b, t, h)
+
+    torch.manual_seed(4321)
+    model = build_toy(seed=9).double()
+    _patch_fixed_shape_base_experts(model)
+    for p in model.parameters():
+        p.requires_grad_(False)
+    layer_idx = 4
+    model.model.layers[layer_idx].mlp = _TupleMoe(model.model.layers[layer_idx].mlp)
+    mlp = model.model.layers[layer_idx].mlp
+    mlp.gate.weight.requires_grad_(True)
+
+    gen = torch.Generator().manual_seed(41)
+    x_base = torch.randn(1, 5, 32, generator=gen, dtype=torch.float64) * 0.25
+    with torch.no_grad():
+        x_base[0, 0, 0] = 0.2
+        x_base[0, 0, 1] = 0.8
+        x_base[0, 0, 2] = 0.5
+        x_base[0, 1:, 0] = -0.5
+        x_base[0, 1:, 1] = 0.8
+        x_base[0, 1:, 2] = 0.5
+    _calibrate_tie_router(mlp.gate, x_base[0], hot_expert=0, cold_expert=2, always_expert=1, margin=5e-14)
+
+    deltas = HotExpertDeltas(
+        model,
+        {layer_idx: [0]},
+        rank=4,
+        dtype=torch.float64,
+        norm_topk_prob=norm_topk,
+    ).attach()
+    _randomize(deltas.parameters(), scale=0.2, seed=29)
+
+    jitter = torch.zeros(32, dtype=torch.float64)
+    jitter[0] = -1e-13
+
+    # Uncheckpointed reference
+    x_ref = x_base.clone().requires_grad_(True)
+    mlp(x_ref).square().mean().backward()
+    ref_x_grad = x_ref.grad.detach().clone()
+    ref_gate_grad = mlp.gate.weight.grad.detach().clone()
+    ref_delta_grads = {n: p.grad.detach().clone() for n, p in deltas.named_parameters() if p.grad is not None}
+    model.zero_grad(set_to_none=True)
+    deltas.zero_grad(set_to_none=True)
+
+    # Zero-jitter checkpointed replay: exact `< 1e-12` float64 parity on x, gate, and deltas
+    x_exact = x_base.clone().requires_grad_(True)
+    checkpoint(mlp, x_exact, use_reentrant=False).square().mean().backward()
+    assert not deltas._ckpt_route_stack
+    assert float((x_exact.grad - ref_x_grad).abs().max().item()) < 1e-12
+    assert float((mlp.gate.weight.grad - ref_gate_grad).abs().max().item()) < 1e-12
+    for name, ref_g in ref_delta_grads.items():
+        got_g = dict(deltas.named_parameters())[name].grad
+        assert got_g is not None
+        assert float((got_g - ref_g).abs().max().item()) < 1e-12
+    model.zero_grad(set_to_none=True)
+    deltas.zero_grad(set_to_none=True)
+
+    def _fn(x_in: torch.Tensor) -> torch.Tensor:
+        if _in_backward():
+            x_in = x_in + jitter.to(device=x_in.device, dtype=x_in.dtype)
+        return mlp(x_in)
+
+    # Negative control
+    out_neg = checkpoint(_fn, x_base.clone().requires_grad_(True), use_reentrant=False)
+    deltas.clear_checkpoint_cache()
+    with pytest.raises(CheckpointError):
+        out_neg.square().mean().backward()
+    model.zero_grad(set_to_none=True)
+    deltas.zero_grad(set_to_none=True)
+
+    # Replay enabled under jitter -> ZERO CheckpointError & `< 1e-12` float64 delta grad parity
+    x_ckpt = x_base.clone().requires_grad_(True)
+    checkpoint(_fn, x_ckpt, use_reentrant=False).square().mean().backward()
+    assert not deltas._ckpt_route_stack
+    assert x_ckpt.grad is not None and torch.isfinite(x_ckpt.grad).all()
+    assert float((x_ckpt.grad[:, 1:] - ref_x_grad[:, 1:]).abs().max().item()) < 1e-12
+    assert mlp.gate.weight.grad is not None and torch.isfinite(mlp.gate.weight.grad).all()
+    for name, ref_g in ref_delta_grads.items():
+        got_g = dict(deltas.named_parameters())[name].grad
+        assert got_g is not None
+        assert float((got_g - ref_g).abs().max().item()) < 1e-12
+    deltas.detach()
+
+
+@pytest.mark.parametrize("rank", [0, 16])
+def test_hot_deltas_looped_d2_checkpoint_replay_jitter_cleanup_and_invariants(rank: int) -> None:
+    """Full `d=2` `LoopController(checkpoint=True, checkpoint_every=1)` + `HotExpertDeltas` under jitter."""
+    from torch.utils.checkpoint import CheckpointError
+
+    from qloop.model.experts import _in_backward
+    from qloop.model.loop import LoopSpec, sha256_frozen_experts
+
+    def _build_looped(checkpoint_on: bool, *, trainable_router: bool):
+        model = build_toy(seed=7).double()
+        _patch_fixed_shape_base_experts(model)
+        for p in model.parameters():
+            p.requires_grad_(False)
+        spec = LoopSpec(
+            prelude_end=4,
+            core_end=12,
+            num_passes=2,
+            target_virtual_layers=24,
+            gate_init=0.25,
+            checkpoint=checkpoint_on,
+            checkpoint_every=1,
+            checkpoint_coda=True,
+            per_pass_router=True,
+            router_adapter_rank=4,
+        )
+        hot = {6: [0, 4], 9: [0, 5]}
+        deltas = attach_hot_expert_deltas(model, hot, rank=rank, dtype=torch.float64)
+        for p in deltas.parameters():
+            p.requires_grad_(True)
+        if trainable_router:
+            for lyr in hot:
+                model.model.layers[lyr].mlp.gate.weight.requires_grad_(True)
+        ctl = apply_loop(model, spec)
+        for p in ctl.trainable_parameters():
+            p.requires_grad_(True)
+        return model, deltas, ctl
+
+    ids = _ids(b=1, t=6, seed=3)
+
+    # 1. Step-0 exact bit-identity + `sha256_frozen_experts(model, include_shared=False)` invariance
+    ref_base = build_toy(seed=7).double()
+    _patch_fixed_shape_base_experts(ref_base)
+    for p in ref_base.parameters():
+        p.requires_grad_(False)
+    ref_ctl = apply_loop(
+        ref_base,
+        LoopSpec(
+            prelude_end=4,
+            core_end=12,
+            num_passes=2,
+            target_virtual_layers=24,
+            gate_init=0.25,
+            checkpoint=False,
+            per_pass_router=True,
+            router_adapter_rank=4,
+        ),
+    )
+    sha_ref = sha256_frozen_experts(ref_base, include_shared=False)
+    with torch.no_grad():
+        base_d2_logits = ref_base(ids).logits.detach().clone()
+    ref_ctl.unwrap()
+
+    model, deltas, ctl = _build_looped(checkpoint_on=True, trainable_router=True)
+    assert sha256_frozen_experts(model, include_shared=False) == sha_ref
+    with torch.no_grad():
+        assert torch.equal(model(ids).logits, base_d2_logits)
+    assert not deltas._ckpt_route_stack  # no_grad never stashes
+
+    # Capture real Pass-1 input to core layer 6's `mlp.gate` so we can calibrate a genuine tie boundary
+    phys_l6 = ctl._orig["layers"][6]
+    captured_mlp_in: list[torch.Tensor] = []
+
+    def _cap_in(_mod, args):
+        captured_mlp_in.append(args[0].detach().clone())
+
+    cap_h = phys_l6.mlp.register_forward_pre_hook(_cap_in)
+    with torch.no_grad():
+        model(ids)
+    cap_h.remove()
+    assert len(captured_mlp_in) == 2  # Pass 1 & Pass 2
+
+    # Calibrate layer 6 router onto Pass-1 token-0 tie boundary so -1e-13 recompute jitter flips hot expert 0!
+    flat_p1 = captured_mlp_in[0].reshape(-1, 32)
+    _calibrate_tie_router(phys_l6.mlp.gate, flat_p1, hot_expert=0, cold_expert=2, always_expert=1, margin=5e-14)
+    _randomize(deltas.parameters(), scale=0.2, seed=53 + rank)
+    assert sha256_frozen_experts(model, include_shared=False) == sha_ref
+
+    # Build matching uncheckpointed float64 reference with identical calibrated weights & deltas
+    model_ref, deltas_ref, ctl_ref = _build_looped(checkpoint_on=False, trainable_router=True)
+    with torch.no_grad():
+        ctl_ref._orig["layers"][6].mlp.gate.weight.copy_(phys_l6.mlp.gate.weight)
+        deltas_ref.load_state_dict(deltas.state_dict())
+    model_ref.train()
+    out_ref = model_ref(ids, labels=ids)
+    out_ref.loss.backward()
+    ref_delta_grads = {n: p.grad.detach().clone() for n, p in deltas_ref.named_parameters() if p.grad is not None}
+    ref_gate6_grad = ctl_ref._orig["layers"][6].mlp.gate.weight.grad.detach().clone()
+    ctl_ref.unwrap()
+
+    # 2. Zero-jitter checkpointed `d=2` replay: exact `< 1e-12` float64 parity on gate & all deltas!
+    model.train()
+    out_exact = model(ids, labels=ids)
+    assert len(deltas._ckpt_route_stack.get(6, ())) == 2  # Pass 1 + Pass 2
+    assert len(deltas._ckpt_route_stack.get(9, ())) == 2
+    out_exact.loss.backward()
+    assert not deltas._ckpt_route_stack and not deltas._pending
+    assert phys_l6.mlp.gate.weight.grad is not None
+    assert float((phys_l6.mlp.gate.weight.grad - ref_gate6_grad).abs().max().item()) < 1e-12
+    for name, ref_g in ref_delta_grads.items():
+        got_g = dict(deltas.named_parameters())[name].grad
+        assert got_g is not None, f"missing grad on {name}"
+        assert float((got_g - ref_g).abs().max().item()) < 1e-12, f"grad mismatch on {name}"
+    model.zero_grad(set_to_none=True)
+
+    # Register backward-only 1-ULP-scale jitter hook on layer 6 `mlp` pre-hook (runs before `mlp.gate`)
+    jitter_fired = {"count": 0}
+    jitter_vec = torch.zeros(32, dtype=torch.float64)
+    jitter_vec[0] = -1e-13
+
+    def _bwd_jitter_pre(_mod, args):
+        if not _in_backward():
+            return None
+        jitter_fired["count"] += 1
+        x = args[0]
+        return (x + jitter_vec.to(device=x.device, dtype=x.dtype), *args[1:])
+
+    jit_h = phys_l6.mlp.register_forward_pre_hook(_bwd_jitter_pre, prepend=True)
+    try:
+        model.train()
+
+        # 3. Negative control: clearing `_ckpt_route_stack` before backward raises `CheckpointError`!
+        out_neg = model(ids, labels=ids)
+        assert len(deltas._ckpt_route_stack.get(6, ())) == 2  # Pass 1 + Pass 2
+        assert len(deltas._ckpt_route_stack.get(9, ())) == 2
+        deltas.clear_checkpoint_cache()
+        with pytest.raises(CheckpointError):
+            out_neg.loss.backward()
+        model.zero_grad(set_to_none=True)
+        jitter_fired["count"] = 0
+
+        # 4. Replay enabled under jitter: ZERO CheckpointError, LIFO drain of both passes, `<1e-12` L6 delta grads!
+        out_ckpt = model(ids, labels=ids)
+        assert len(deltas._ckpt_route_stack.get(6, ())) == 2
+        assert len(deltas._ckpt_route_stack.get(9, ())) == 2
+        out_ckpt.loss.backward()
+        assert jitter_fired["count"] == 2  # recomputed Pass 2 then Pass 1
+        assert not deltas._ckpt_route_stack
+        assert not deltas._pending
+
+        assert phys_l6.mlp.gate.weight.grad is not None and torch.isfinite(phys_l6.mlp.gate.weight.grad).all()
+        for name, ref_g in ref_delta_grads.items():
+            got_g = dict(deltas.named_parameters())[name].grad
+            assert got_g is not None and torch.isfinite(got_g).all(), f"missing/non-finite grad on {name}"
+            if name.startswith("deltas.L6."):
+                assert float((got_g - ref_g).abs().max().item()) < 1e-12, f"grad mismatch on {name}"
+
+        # 5. Skipped-backward cleanup via `text_model` pre-hook: back-to-back forwards never accumulate!
+        _ = model(ids)
+        _ = model(ids)
+        assert len(deltas._ckpt_route_stack.get(6, ())) == 2
+        assert len(deltas._ckpt_route_stack.get(9, ())) == 2
+
+        deltas.detach()
+        assert not deltas._ckpt_route_stack and not deltas._pending
+        assert sha256_frozen_experts(model, include_shared=False) == sha_ref
+    finally:
+        jit_h.remove()
+        ctl.unwrap()

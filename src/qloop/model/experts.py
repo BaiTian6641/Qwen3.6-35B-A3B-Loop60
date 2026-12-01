@@ -53,6 +53,39 @@ log = logging.getLogger("qloop")
 DequantFn = Callable[[nn.Module, int], "tuple[torch.Tensor, torch.Tensor]"]
 
 
+def _in_backward() -> bool:
+    fn = getattr(torch._C, "_current_graph_task_id", None)
+    return fn is not None and fn() != -1
+
+
+def _is_compiling() -> bool:
+    compiler = getattr(torch, "compiler", None)
+    fn = getattr(compiler, "is_compiling", None) if compiler is not None else None
+    return bool(fn()) if callable(fn) else False
+
+
+def _in_checkpoint_region() -> bool:
+    """Return True when inside a `torch.utils.checkpoint(..., use_reentrant=False)` region."""
+    if _is_compiling():
+        return False
+    autograd_c = getattr(torch._C, "_autograd", None)
+    fn = getattr(autograd_c, "_top_saved_tensors_default_hooks", None) if autograd_c is not None else None
+    if not callable(fn):
+        return False
+    try:
+        hooks = fn(False)
+    except Exception:
+        return False
+    if not hooks:
+        return False
+    pack_hook = hooks[0]
+    if pack_hook is None:
+        return False
+    mod = getattr(pack_hook, "__module__", "") or ""
+    qual = getattr(pack_hook, "__qualname__", "") or ""
+    return "checkpoint" in mod or "_checkpoint_hook" in qual or "_recomputation_hook" in qual
+
+
 # ============================================================================ model plumbing
 
 def physical_layers(model: nn.Module) -> tuple[list[tuple[int, nn.Module]], Any, Any]:
@@ -101,13 +134,22 @@ def _looks_like_probs(t: torch.Tensor | None) -> bool:
         return bool((f >= 0).all() and ((f.sum(-1) - 1).abs() < 1e-3).all())
 
 
-def parse_router_output(out: Any, num_experts: int, top_k: int, norm_topk: bool,
-                        is_probs: bool | None = None) -> RouteInfo:
+def parse_router_output(
+    out: Any,
+    num_experts: int,
+    top_k: int,
+    norm_topk: bool,
+    is_probs: bool | None = None,
+    *,
+    saved_top_idx: torch.Tensor | None = None,
+    use_gather: bool = False,
+) -> RouteInfo:
     """Turn whatever the router returned into Qwen's routing decision.
 
     Handles (a) a plain logits tensor `[N, E]` (older HF / toy: `nn.Linear` router) and
     (b) HF>=5 `TopKRouter` tuples `(router_logits_or_probs [N,E], scores [N,k], indices [N,k])`
-    (if present, scores/indices are used verbatim - exactly what the experts consume).
+    (if present, scores/indices are used verbatim - exactly what the experts consume, unless
+    `use_gather=True` or `saved_top_idx` is supplied for checkpoint-safe routing replay).
     Recomputation follows Qwen: softmax over experts in fp32 -> top-k -> renormalise.
     """
     outs = out if isinstance(out, (tuple, list)) else (out,)
@@ -121,6 +163,18 @@ def parse_router_output(out: Any, num_experts: int, top_k: int, norm_topk: bool,
     probs = upcast(full) if is_probs else F.softmax(upcast(full), dim=-1)
     idx = next((o for o in tensors if not o.is_floating_point() and o.shape[-1] == top_k), None)
     sc = next((o for o in tensors if o.is_floating_point() and o.shape[-1] == top_k and o is not full), None)
+    if saved_top_idx is not None or use_gather:
+        if saved_top_idx is not None:
+            top_idx = saved_top_idx.to(device=probs.device, dtype=torch.long)
+        elif idx is not None and sc is not None and top_k != num_experts:
+            top_idx = idx.detach().reshape(-1, top_k).long()
+        else:
+            with torch.no_grad():
+                top_idx = probs.detach().topk(top_k, dim=-1).indices
+        top_w = probs.gather(-1, top_idx)
+        if norm_topk:
+            top_w = top_w / top_w.sum(-1, keepdim=True)
+        return RouteInfo(probs, top_w, top_idx)
     if idx is not None and sc is not None and top_k != num_experts:
         top_w, top_idx = sc.reshape(-1, top_k), idx.reshape(-1, top_k).long()
     else:
@@ -490,10 +544,12 @@ class HotExpertDeltas(nn.Module):
             ddt = dtype or (gu.dtype if _is_plain_float(gu) else torch.float32)
             self.deltas[f"L{layer}"] = _LayerDeltas(experts, info.i2, info.h, info.i, self.rank, ddt, dev)
             self.hot[layer] = experts
+        object.__setattr__(self, "_text_model", find_text_model(model))
         object.__setattr__(self, "_infos", infos)
         object.__setattr__(self, "_handles", [])
         object.__setattr__(self, "_pending", {})
         object.__setattr__(self, "_is_probs", {})
+        object.__setattr__(self, "_ckpt_route_stack", {})
         n = sum(p.numel() for p in self.parameters())
         log.info("hot-expert deltas: %d layers, %d experts, rank=%s, %.2fM trainable params", len(self.hot),
                  sum(len(v) for v in self.hot.values()), self.rank or "full", n / 1e6)
@@ -556,9 +612,53 @@ class HotExpertDeltas(nn.Module):
     def attached(self) -> bool:
         return bool(self._handles)
 
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+        self.clear_checkpoint_cache()
+
+    def clear_checkpoint_cache(self, layer: int | None = None) -> None:
+        """Clear cached checkpoint routing replay decisions and any pending per-call routes."""
+        if layer is None:
+            self._ckpt_route_stack.clear()
+            self._pending.clear()
+        else:
+            self._ckpt_route_stack.pop(int(layer), None)
+            self._pending.pop(int(layer), None)
+
+    def _pop_ckpt_route(self, layer: int, n_tok: int) -> torch.Tensor | None:
+        stack = self._ckpt_route_stack.get(layer)
+        if not stack:
+            return None
+        for idx in range(len(stack) - 1, -1, -1):
+            cand = stack[idx]
+            if cand.ndim == 2 and int(cand.shape[0]) == n_tok and int(cand.shape[1]) == self.top_k:
+                saved = stack.pop(idx)
+                if not stack:
+                    self._ckpt_route_stack.pop(layer, None)
+                return saved
+        return None
+
+    def _text_model_pre_hook(self, _mod: nn.Module, _args: Any) -> None:
+        if not _in_backward():
+            self.clear_checkpoint_cache()
+
     def attach(self) -> HotExpertDeltas:
-        if self.attached:
+        if self.attached or not self._infos:
             return self
+        tm = getattr(self, "_text_model", None)
+        if isinstance(tm, nn.Module):
+            self._handles.append(tm.register_forward_pre_hook(self._text_model_pre_hook))
         for layer, info in self._infos.items():
             self._handles.append(info.mlp.register_forward_pre_hook(self._pre_hook(layer)))
             self._handles.append(info.mlp.gate.register_forward_hook(self._gate_hook(layer)))
@@ -570,7 +670,7 @@ class HotExpertDeltas(nn.Module):
         for h in self._handles:
             h.remove()
         self._handles.clear()
-        self._pending.clear()
+        self.clear_checkpoint_cache()
 
     def _pre_hook(self, layer: int):
         def hook(mod: nn.Module, args: Any) -> None:
@@ -581,8 +681,35 @@ class HotExpertDeltas(nn.Module):
         def hook(mod: nn.Module, inp: Any, out: Any) -> None:
             if layer not in self._is_probs:
                 self._is_probs[layer] = _looks_like_probs(_first_full(out, self.num_experts))
-            self._pending[layer] = parse_router_output(out, self.num_experts, self.top_k, self.norm_topk,
-                                                       self._is_probs[layer])
+            if not _in_backward():
+                in_ckpt = _in_checkpoint_region() and torch.is_grad_enabled()
+                route = parse_router_output(
+                    out,
+                    self.num_experts,
+                    self.top_k,
+                    self.norm_topk,
+                    self._is_probs[layer],
+                    use_gather=in_ckpt,
+                )
+                if in_ckpt:
+                    self._ckpt_route_stack.setdefault(layer, []).append(route.top_idx.detach())
+                self._pending[layer] = route
+                return
+            full = _first_full(out, self.num_experts)
+            saved_top_idx = (
+                self._pop_ckpt_route(layer, int(full.numel() // self.num_experts))
+                if full is not None
+                else None
+            )
+            self._pending[layer] = parse_router_output(
+                out,
+                self.num_experts,
+                self.top_k,
+                self.norm_topk,
+                self._is_probs[layer],
+                saved_top_idx=saved_top_idx,
+                use_gather=True,
+            )
         return hook
 
     def _mlp_hook(self, layer: int):
@@ -694,6 +821,7 @@ class HotExpertDeltas(nn.Module):
                 require(tuple(p.shape) == tuple(t.shape), f"shape mismatch for {key} {name}", saved=t, current=p)
                 p.copy_(t.to(device=p.device, dtype=p.dtype))
             loaded.append(key)
+        self.clear_checkpoint_cache()
         return sorted(loaded)
 
     def extra_repr(self) -> str:
@@ -959,17 +1087,21 @@ def freeze_all_but(model: nn.Module, patterns: Iterable[str], extra_params: Iter
 
 # ============================================================================ frozen expert SHA-256 tripwire
 
-_EXPERT_PATH_PARTS = frozenset({"experts", "shared_expert", "shared_experts"})
+_ROUTED_EXPERT_PATH_PARTS = frozenset({"experts"})
+_SHARED_EXPERT_PATH_PARTS = frozenset({"shared_expert", "shared_experts"})
+_EXPERT_PATH_PARTS = _ROUTED_EXPERT_PATH_PARTS | _SHARED_EXPERT_PATH_PARTS
 
 
-def _is_expert_tensor_path(name: str) -> bool:
+def _is_expert_tensor_path(name: str, *, include_shared: bool = True) -> bool:
     parts = name.split(".")
     if "expert_deltas" in parts:
         return False
+    exact = _EXPERT_PATH_PARTS if include_shared else _ROUTED_EXPERT_PATH_PARTS
+    prefixes = ("experts_", "shared_expert_") if include_shared else ("experts_",)
     for seg in parts:
-        if seg in _EXPERT_PATH_PARTS:
+        if seg in exact:
             return True
-        if seg.startswith(("experts_", "shared_expert_")) and not seg.endswith("_gate"):
+        if seg.startswith(prefixes) and not seg.endswith("_gate"):
             return True
     return False
 
@@ -979,6 +1111,8 @@ def _iter_canonical_expert_tensors(
     prefix: str,
     visited_mods: set[tuple[str, int]],
     seen_names: set[str],
+    *,
+    include_shared: bool = True,
 ) -> list[tuple[str, torch.Tensor]]:
     visit_key = (prefix, id(mod))
     if visit_key in visited_mods:
@@ -990,7 +1124,7 @@ def _iter_canonical_expert_tensors(
         if p is None or p.requires_grad:
             continue
         full = f"{prefix}.{pname}" if prefix else pname
-        if _is_expert_tensor_path(full) and full not in seen_names:
+        if _is_expert_tensor_path(full, include_shared=include_shared) and full not in seen_names:
             seen_names.add(full)
             out.append((full, p))
 
@@ -998,7 +1132,7 @@ def _iter_canonical_expert_tensors(
         if buf is None:
             continue
         full = f"{prefix}.{bname}" if prefix else bname
-        if _is_expert_tensor_path(full) and full not in seen_names:
+        if _is_expert_tensor_path(full, include_shared=include_shared) and full not in seen_names:
             seen_names.add(full)
             out.append((full, buf))
 
@@ -1006,7 +1140,7 @@ def _iter_canonical_expert_tensors(
         if aname.startswith("_") or isinstance(aval, nn.Parameter) or not isinstance(aval, torch.Tensor):
             continue
         full = f"{prefix}.{aname}" if prefix else aname
-        if _is_expert_tensor_path(full) and full not in seen_names:
+        if _is_expert_tensor_path(full, include_shared=include_shared) and full not in seen_names:
             seen_names.add(full)
             out.append((full, aval))
 
@@ -1017,22 +1151,30 @@ def _iter_canonical_expert_tensors(
         inner = getattr(child, "inner", None)
         if slot is not None and isinstance(inner, nn.Module) and hasattr(slot, "phys"):
             c_prefix = f"{prefix}.{slot.phys}" if prefix else str(slot.phys)
-            out.extend(_iter_canonical_expert_tensors(inner, c_prefix, visited_mods, seen_names))
+            out.extend(
+                _iter_canonical_expert_tensors(
+                    inner, c_prefix, visited_mods, seen_names, include_shared=include_shared
+                )
+            )
         else:
             c_prefix = f"{prefix}.{cname}" if prefix else cname
-            out.extend(_iter_canonical_expert_tensors(child, c_prefix, visited_mods, seen_names))
+            out.extend(
+                _iter_canonical_expert_tensors(
+                    child, c_prefix, visited_mods, seen_names, include_shared=include_shared
+                )
+            )
     return out
 
 
-def sha256_frozen_experts(model: nn.Module) -> str:
+def sha256_frozen_experts(model: nn.Module, *, include_shared: bool = True) -> str:
     """Deterministic SHA-256 over frozen MoE expert parameters AND scale/packed buffers.
 
     Hashes raw bytes (`.detach().contiguous().reshape(-1).view(torch.uint8).cpu().numpy().tobytes()`)
-    of all frozen parameters and registered buffers on `mlp.experts` / `shared_expert` (sorted by
-    canonical physical path), working seamlessly across `bfloat16`, `float8_e4m3fn`, and `uint8`
-    packed `NVFP4` tensors.
+    of all frozen parameters and registered buffers on `mlp.experts` (and `shared_expert` when
+    `include_shared=True`), sorted by canonical physical path, working seamlessly across `bfloat16`,
+    `float8_e4m3fn`, and `uint8` packed `NVFP4` tensors.
     """
-    items = _iter_canonical_expert_tensors(model, "", set(), set())
+    items = _iter_canonical_expert_tensors(model, "", set(), set(), include_shared=include_shared)
     items.sort(key=lambda kv: kv[0])
     digest = hashlib.sha256()
     for name, t in items:

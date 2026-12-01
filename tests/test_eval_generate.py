@@ -168,3 +168,96 @@ def test_restores_training_mode():
     gen.model.train()
     gen.generate(["x"], max_new_tokens=2)
     assert gen.model.training
+
+
+def test_has_mounted_hot_deltas_and_disables_cuda_graph(monkeypatch: pytest.MonkeyPatch):
+    from types import SimpleNamespace
+
+    from qloop.eval.generate import _has_mounted_hot_deltas
+    from qloop.model.experts import attach_hot_expert_deltas
+
+    model = build_toy(seed=0, vocab_size=ByteTokenizer.vocab_size)
+    assert _has_mounted_hot_deltas(model) is False
+
+    deltas = attach_hot_expert_deltas(model, {2: [0, 1], 6: [3]}, rank=2)
+    assert _has_mounted_hot_deltas(model) is True
+
+    deltas.detach()
+    assert _has_mounted_hot_deltas(model) is False
+
+    deltas.attach()
+    assert _has_mounted_hot_deltas(model) is True
+
+    # Also recognizes `_StandaloneHotExpertDeltas` and duck-typed `expert_deltas` attributes
+    class _StandaloneHotExpertDeltas(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.deltas = torch.nn.ModuleDict({"L0": torch.nn.Linear(2, 2)})
+            self._handles = [object()]
+
+    standalone_host = torch.nn.Module()
+    standalone_host.expert_deltas = _StandaloneHotExpertDeltas()
+    assert _has_mounted_hot_deltas(standalone_host) is True
+
+    duck_attached = SimpleNamespace(expert_deltas=SimpleNamespace(attached=True))
+    assert _has_mounted_hot_deltas(duck_attached) is True
+
+    duck_md = SimpleNamespace(expert_deltas=SimpleNamespace(deltas=torch.nn.ModuleDict({"L0": torch.nn.Linear(2, 2)})))
+    assert _has_mounted_hot_deltas(duck_md) is True
+
+    # Verify `can_cuda_graph` in `Generator._decode_from_prefill` is disabled when HotExpertDeltas is mounted
+    class _FakeCache:
+        mode = "native"
+        _pending_replay = None
+
+    def _probe_cuda_graph_attempted(mount_hot: bool) -> tuple[bool, bool]:
+        lm = build_toy(seed=0, vocab_size=ByteTokenizer.vocab_size)
+        if mount_hot:
+            attach_hot_expert_deltas(lm, {2: [0, 1]}, rank=2)
+        gen = Generator(lm, ByteTokenizer(), device="cpu", use_cuda_graphs=True)
+        # Simulate CUDA device check for `can_cuda_graph` without touching actual CUDA kernels
+        gen.device = SimpleNamespace(type="cuda")  # type: ignore[assignment]
+        attempted = {"called": False}
+
+        def _fake_forward(self_g, ids, cache, mask, *, prefill=False, position_ids=None):
+            logits = torch.zeros(ids.shape[0], ByteTokenizer.vocab_size)
+            logits[:, 65] = 5.0
+            return logits, cache
+
+        def _fake_get_runner(self_g):
+            attempted["called"] = True
+            raise RuntimeError("cuda graph runner attempted")
+
+        monkeypatch.setattr(Generator, "_forward", _fake_forward)
+        monkeypatch.setattr(Generator, "_get_cuda_graph_runner", _fake_get_runner)
+        monkeypatch.setattr(
+            torch,
+            "tensor",
+            lambda data, dtype=None, device=None, _orig=torch.tensor: _orig(data, dtype=dtype, device="cpu"),
+        )
+        logits0 = torch.zeros(1, ByteTokenizer.vocab_size)
+        logits0[:, 65] = 5.0
+        try:
+            gen._decode_from_prefill(
+                logits0,
+                _FakeCache(),
+                [2],
+                [0],
+                None,
+                None,
+                3,
+                0.0,
+                1.0,
+                0,
+                [],
+                False,
+            )
+        except RuntimeError as exc:
+            assert "cuda graph runner attempted" in str(exc)
+        return attempted["called"], gen._last_cuda_graph_used
+
+    attempted_bare, _ = _probe_cuda_graph_attempted(mount_hot=False)
+    attempted_hot, used_hot = _probe_cuda_graph_attempted(mount_hot=True)
+    assert attempted_bare is True, "control run without HotExpertDeltas should attempt CUDA graph capture"
+    assert attempted_hot is False, "HotExpertDeltas must disable can_cuda_graph before runner capture"
+    assert used_hot is False

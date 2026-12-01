@@ -326,3 +326,195 @@ def test_lmtrainer_warm_start_from_shared_expert_checkpoint_and_fold_deltas(tmp_
         dst.named_all[routed_key].view(-1)[0] += 1e-4
     with pytest.raises(AssertionError, match=r"frozen.*MoE expert parameters mutated"):
         dst.verify_frozen_experts()
+
+
+def test_hot_map_layer_range_and_explicit_layers_filtering(tmp_path: Path) -> None:
+    import json
+
+    from qloop.model.experts import scan_router_affinity
+    from qloop.train.stack import _hot_map
+
+    # 1. Filtering on `hot_map_path` (including dropping empty layers after filtering)
+    raw_map = {
+        "0": [0, 1],
+        "4": [2],
+        "5": [],
+        "8": [3, 4],
+        "11": [5],
+        "12": [6],
+        "15": [7],
+    }
+    hm_path = tmp_path / "hot.json"
+    hm_path.write_text(json.dumps(raw_map), encoding="utf-8")
+
+    # Default (no filter keys): 100% unchanged
+    assert _hot_map({"hot_map_path": str(hm_path)}) == {int(k): v for k, v in raw_map.items()}
+
+    # `[layer_min, layer_max)` half-open interval (matches Python `range(prelude_end, core_end)`)
+    assert _hot_map({"hot_map_path": str(hm_path), "layer_min": 4, "layer_max": 12}) == {
+        4: [2],
+        8: [3, 4],
+        11: [5],
+    }
+    assert _hot_map({"hot_map_path": str(hm_path), "layer_min": 12}) == {12: [6], 15: [7]}
+    assert _hot_map({"hot_map_path": str(hm_path), "layer_max": 5}) == {0: [0, 1], 4: [2]}
+
+    # Explicit `layers` list + combined intersection with `[layer_min, layer_max)`
+    assert _hot_map({"hot_map_path": str(hm_path), "layers": [0, 5, 8, 12]}) == {
+        0: [0, 1],
+        8: [3, 4],
+        12: [6],
+    }
+    assert _hot_map(
+        {"hot_map_path": str(hm_path), "layer_min": 4, "layer_max": 12, "layers": [0, 5, 8, 12]}
+    ) == {8: [3, 4]}
+
+    # 2. Filtering on `stats_path` (`ExpertStats.from_json`)
+    toy = build_toy(seed=7)
+    ids = torch.randint(0, 97, (2, 10), generator=torch.Generator().manual_seed(1))
+    stats = scan_router_affinity(toy, [ids])
+    stats_path = tmp_path / "stats.json"
+    stats.to_json(str(stats_path))
+
+    full_from_stats = _hot_map({"stats_path": str(stats_path), "per_layer_k": 2})
+    assert set(full_from_stats) == set(range(16))
+    core_from_stats = _hot_map(
+        {"stats_path": str(stats_path), "per_layer_k": 2, "layer_min": 4, "layer_max": 12}
+    )
+    assert set(core_from_stats) == set(range(4, 12))
+    for lyr in range(4, 12):
+        assert core_from_stats[lyr] == full_from_stats[lyr]
+    explicit_from_stats = _hot_map({"stats_path": str(stats_path), "per_layer_k": 2, "layers": [2, 7, 14]})
+    assert set(explicit_from_stats) == {2, 7, 14}
+
+    # 3. Clean validation on bad bounds / types
+    for bad_cfg in (
+        {"hot_map_path": str(hm_path), "layer_min": -1},
+        {"hot_map_path": str(hm_path), "layer_max": 0},
+        {"hot_map_path": str(hm_path), "layer_min": 12, "layer_max": 12},
+        {"hot_map_path": str(hm_path), "layer_min": 14, "layer_max": 12},
+        {"hot_map_path": str(hm_path), "layer_min": True},
+        {"hot_map_path": str(hm_path), "layer_max": False},
+        {"hot_map_path": str(hm_path), "layers": []},
+        {"hot_map_path": str(hm_path), "layers": [-1, 4]},
+        {"hot_map_path": str(hm_path), "layers": "4"},
+        {"hot_map_path": str(hm_path), "layers": [True]},
+    ):
+        with pytest.raises(AssertionError):
+            _hot_map(bad_cfg)
+
+
+def test_u6_stack_experts_engram_loop_restores_prior_ckpt_without_expert_deltas(tmp_path: Path) -> None:
+    """Stage U6 (`experts + engram + loop`) restores cleanly from Stage U5 checkpoint lacking `expert_deltas`."""
+    import json
+
+    hm_path = tmp_path / "u6_hot_map.json"
+    hm_path.write_text(
+        json.dumps({"0": [0, 1], "5": [0, 2], "9": [1, 3], "14": [4]}),
+        encoding="utf-8",
+    )
+
+    engram_cfg: dict[str, Any] = {
+        "enabled": True,
+        "anchor_layers": [7, 11],
+        "num_passes": 2,
+        "coda_start": 12,
+        "num_experts": 4,
+        "top_k": 2,
+        "moe_intermediate_size": 16,
+        "shared_intermediate_size": 16,
+        "tier1a_buckets": 64,
+        "tier1b_buckets": 128,
+        "tier1_dim": 16,
+        "gamma_init": 0.0,
+        "module_drop_prob": 0.0,
+        "elastic_training": False,
+    }
+    loop_cfg = dict(TOY_LOOP_CFG, checkpoint=True, checkpoint_every=1)
+
+    # 1. Prior Stage U5 stack: `loop + engram` (NO `experts`)
+    u5_cfg: dict[str, Any] = {
+        "seed": 7,
+        "stage": "u5_toy",
+        "model": {"name": "toy", "dtype": "float32", "device_map": "cpu", "toy": {"seed": 7}},
+        "loop": dict(loop_cfg),
+        "engram": dict(engram_cfg),
+        "experts": {"enabled": False},
+        "train": {
+            "sha256_frozen_experts": True,
+            "trainable": [],
+            "train_loop_adapters": True,
+            "train_engram": True,
+            "allowed_groups": ["loop_adapters", "engram"],
+        },
+    }
+    u5 = build_stack(u5_cfg)
+    assert u5.loop is not None and u5.engram is not None and u5.deltas is None
+    with torch.no_grad():
+        g = torch.Generator().manual_seed(77)
+        for p in u5.named_trainable.values():
+            p.add_(torch.randn(p.shape, generator=g, dtype=p.dtype) * 0.1)
+        for anc_lyr in (7, 11):
+            u5.engram.bank.anchor(anc_lyr).gamma.fill_(0.2)
+    u5_saved = u5.checkpoint_params()
+    assert not any("expert_deltas" in k for k in u5_saved)
+    u5_routed_sha = sha256_frozen_experts(u5.model, include_shared=False)
+
+    probe_ids = torch.randint(4, 90, (2, 10), generator=torch.Generator().manual_seed(3))
+    u5.model.eval()
+    with torch.no_grad():
+        u5_logits = u5.model(probe_ids).logits.detach().clone()
+
+    # 2. Downstream Stage U6 stack: `loop + engram + experts (core-filtered [4, 12))`
+    u6_cfg: dict[str, Any] = {
+        "seed": 7,
+        "stage": "u6_toy",
+        "model": {"name": "toy", "dtype": "float32", "device_map": "cpu", "toy": {"seed": 7}},
+        "loop": dict(loop_cfg),
+        "engram": dict(engram_cfg),
+        "experts": {
+            "enabled": True,
+            "hot_map_path": str(hm_path),
+            "layer_min": 4,
+            "layer_max": 12,
+            "rank": 4,
+        },
+        "train": {
+            "sha256_frozen_experts": True,
+            "trainable": [],
+            "train_loop_adapters": True,
+            "train_engram": True,
+            "train_expert_deltas": True,
+            "allowed_groups": ["expert_deltas", "loop_adapters", "engram"],
+        },
+    }
+    u6 = build_stack(u6_cfg)
+    assert u6.loop is not None and u6.engram is not None and u6.deltas is not None
+    assert u6.hot_map == {5: [0, 2], 9: [1, 3]}
+    assert sha256_frozen_experts(u6.model, include_shared=False) == u5_routed_sha
+
+    counts = u6.restore_checkpoint(u5_saved, strict=False, prior_stack_meta=u5.describe())
+    assert counts["trainable"] > 0
+    assert counts["folded_experts"] == 0
+    assert u6.verify_frozen_experts() == u6.frozen_experts_sha256
+    assert sha256_frozen_experts(u6.model, include_shared=False) == u5_routed_sha
+
+    # Step-0 exact bit-identity vs restored Stage U5 logits (`HotExpertDeltas` B matrices stay exact 0)
+    u6.model.eval()
+    with torch.no_grad():
+        u6_step0_logits = u6.model(probe_ids).logits.detach().clone()
+    assert torch.equal(u6_step0_logits, u5_logits)
+
+    # Grad-enabled checkpointed forward+backward+step updates deltas/engram/loop while keeping frozen experts intact
+    u6.model.train()
+    opt = torch.optim.SGD(list(u6.named_trainable.values()), lr=1e-2)
+    out = u6.model(input_ids=probe_ids, labels=probe_ids)
+    out.loss.backward()
+    assert not u6.deltas._ckpt_route_stack
+    for anc_lyr in (7, 11):
+        assert not u6.engram.bank.anchor(anc_lyr)._ckpt_route_stack
+    assert any(p.grad is not None and float(p.grad.abs().max().item()) > 0.0 for p in u6.deltas.parameters())
+    opt.step()
+    opt.zero_grad(set_to_none=True)
+    assert u6.verify_frozen_experts() == u6.frozen_experts_sha256
+    assert sha256_frozen_experts(u6.model, include_shared=False) == u5_routed_sha

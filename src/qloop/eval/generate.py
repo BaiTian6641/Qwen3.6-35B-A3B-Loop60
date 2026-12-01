@@ -471,6 +471,63 @@ def _has_mounted_engram(model: Any) -> bool:
     return False
 
 
+def _has_mounted_hot_deltas(model: Any) -> bool:
+    """Return True if `model` (or any submodule) has mounted `HotExpertDeltas` hooks.
+
+    `HotExpertDeltas._delta()` dispatches active hot experts via `(route.top_idx == e).nonzero()`,
+    which requires a host-device sync and cannot be captured inside a CUDA graph.
+    """
+    hot_delta_types = ("HotExpertDeltas", "_StandaloneHotExpertDeltas")
+
+    def _is_hot_deltas_obj(obj: Any, *, from_attr: bool = False) -> bool:
+        if obj is None:
+            return False
+        if type(obj).__name__ in hot_delta_types:
+            attached = getattr(obj, "attached", None)
+            if isinstance(attached, bool):
+                return attached
+            handles = getattr(obj, "_handles", None)
+            if isinstance(handles, list):
+                return bool(handles) or bool(getattr(obj, "deltas", None))
+            return True
+        if from_attr:
+            if bool(getattr(obj, "attached", False)):
+                return True
+            if isinstance(getattr(obj, "deltas", None), torch.nn.ModuleDict):
+                return True
+        return False
+
+    seen: set[int] = set()
+    stack: list[Any] = [model]
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if _is_hot_deltas_obj(cur):
+            return True
+        for attr in ("expert_deltas", "hot_deltas"):
+            val = getattr(cur, attr, None)
+            if val is not None and _is_hot_deltas_obj(val, from_attr=True):
+                return True
+        for attr in ("model", "backbone"):
+            nxt = getattr(cur, attr, None)
+            if nxt is not None and id(nxt) not in seen:
+                stack.append(nxt)
+        if isinstance(cur, torch.nn.Module):
+            for mod in cur.modules():
+                if id(mod) in seen:
+                    continue
+                seen.add(id(mod))
+                if _is_hot_deltas_obj(mod):
+                    return True
+                for attr in ("expert_deltas", "hot_deltas"):
+                    val = getattr(mod, attr, None)
+                    if val is not None and _is_hot_deltas_obj(val, from_attr=True):
+                        return True
+    return False
+
+
 def _has_active_sparse_lsa(model: Any) -> bool:
     """Return True if `model` has any active sparse/hybrid D-LSA indexer attached.
 
@@ -984,6 +1041,7 @@ class Generator:
             and getattr(cache, "mode", None) != "hadamard_int4"
             and getattr(cache, "_pending_replay", None) is None
             and not _has_mounted_engram(self.model)
+            and not _has_mounted_hot_deltas(self.model)
             and all(lens[0] == seq_l for seq_l in lens)
         )
         cg_slot: Any = None

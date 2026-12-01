@@ -2096,3 +2096,70 @@ def test_looped_d2_checkpoint_engram_mount_jitter_replay_cleanup_and_invariants(
     finally:
         for h in jitter_hooks:
             h.remove()
+
+
+def test_engram_mount_embed_pre_hook_no_ref_cycle_with_gc_disabled():
+    """Verify `_embed_pre_hook` uses `weakref` so `e_ngram` cues free immediately without cyclic GC."""
+    import gc
+    import weakref
+
+    torch.manual_seed(6060)
+    model = build_toy(seed=7)
+    for p in model.parameters():
+        p.requires_grad_(False)
+
+    mgr = install_engram(
+        model,
+        {
+            "enabled": True,
+            "anchor_layers": [2, 6],
+            "num_passes": 1,
+            "coda_start": 12,
+            "num_experts": 4,
+            "top_k": 2,
+            "moe_intermediate_size": 16,
+            "shared_intermediate_size": 16,
+            "tier1a_buckets": 64,
+            "tier1b_buckets": 128,
+            "tier1_dim": 16,
+            "gamma_init": 0.25,
+            "module_drop_prob": 0.0,
+            "elastic_training": False,
+        },
+    )
+    for p in mgr.bank.parameters():
+        p.requires_grad_(True)
+
+    probe_ids = torch.randint(4, 90, (2, 10))
+    model.train()
+
+    gc.collect()
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        # 1. Normal grad-enabled forward + backward: `cues` must be reclaimed immediately on `del out`
+        out = model(input_ids=probe_ids, labels=probe_ids)
+        cues = mgr._cached_e_ngram
+        assert cues is not None and cues.requires_grad
+        cues_ref = weakref.ref(cues)
+        del cues
+        assert cues_ref() is not None
+
+        out.loss.backward()
+        assert mgr._cached_e_ngram is None
+        del out
+        assert cues_ref() is None, "e_ngram tensor leaked a strong reference cycle (requires cyclic GC!)"
+
+        # 2. Skipped backward + `release_graph()`: also frees immediately without cyclic GC
+        out2 = model(input_ids=probe_ids, labels=probe_ids)
+        cues2 = mgr._cached_e_ngram
+        assert cues2 is not None and cues2.requires_grad
+        cues_ref2 = weakref.ref(cues2)
+        del cues2
+        mgr.release_graph()
+        del out2
+        assert cues_ref2() is None, "e_ngram tensor leaked after release_graph() with GC disabled"
+    finally:
+        if was_enabled:
+            gc.enable()
+        mgr.remove()

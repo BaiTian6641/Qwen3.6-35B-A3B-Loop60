@@ -718,7 +718,13 @@ class HotExpertDeltas(nn.Module):
     def _gate_hook(self, layer: int):
         def hook(mod: nn.Module, inp: Any, out: Any) -> None:
             if layer not in self._is_probs:
-                self._is_probs[layer] = _looks_like_probs(_first_full(out, self.num_experts))
+                full_init = _first_full(out, self.num_experts)
+                if full_init is not None and full_init.is_cuda and torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError(
+                        f"layer {layer}: HotExpertDeltas._is_probs is uninitialized during CUDA Graph capture; "
+                        "run at least one eager warmup forward before capture"
+                    )
+                self._is_probs[layer] = _looks_like_probs(full_init)
             if not _in_backward():
                 in_ckpt = _in_checkpoint_region() and torch.is_grad_enabled()
                 route = parse_router_output(
@@ -783,6 +789,11 @@ class HotExpertDeltas(nn.Module):
         cached = self._static_base_cache.get(key)
         if cached is not None:
             return cached
+        if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"layer {layer}: HotExpertDeltas._static_base_cache miss for (device={device}, dtype={dtype}) "
+                "during CUDA Graph capture; run eager warmup on the exact decode device/dtype before capture"
+            )
         for stale_key in [k for k in self._static_base_cache if k[0] == layer]:
             self._static_base_cache.pop(stale_key, None)
         with torch.no_grad():
@@ -851,11 +862,19 @@ class HotExpertDeltas(nn.Module):
             override is True
             or (override is None and len(self.hot[layer]) <= self._STATIC_DECODE_MAX_HOT)
         )
-        if capturing or (
+        static_ok = (
             not torch.is_grad_enabled()
             and allow_static
             and int(x.shape[0]) <= self._STATIC_DECODE_MAX_TOKENS
-        ):
+        )
+        if capturing and not static_ok:
+            raise RuntimeError(
+                f"layer {layer}: HotExpertDeltas static decode is unavailable during CUDA Graph capture "
+                f"(grad_enabled={torch.is_grad_enabled()}, allow_static={allow_static}, "
+                f"hot={len(self.hot[layer])}/{self._STATIC_DECODE_MAX_HOT}, "
+                f"tokens={int(x.shape[0])}/{self._STATIC_DECODE_MAX_TOKENS})"
+            )
+        if static_ok:
             return self._delta_static(layer, x, route)
         info = self._infos[layer]
         ld = self.deltas[f"L{layer}"]

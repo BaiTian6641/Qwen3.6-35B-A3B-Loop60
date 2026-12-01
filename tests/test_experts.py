@@ -1184,3 +1184,144 @@ def test_delta_static_zero_host_sync_ops_on_cache_hit(rank: int, alpha: float | 
 
     assert forbidden == [], f"host-sync ops detected inside _delta_static: {forbidden}"
     assert out.shape == x.shape and torch.isfinite(out).all()
+
+
+def test_delta_static_cudagraph_capture_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CUDA Graph capture refuses unsafe `_delta()`, cold `_get_static_base()`, and cold `_gate_hook()`."""
+    from qloop.model.experts import RouteInfo
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    def _fake_cuda(t: torch.Tensor) -> torch.Tensor:
+        return t.as_subclass(_FakeCudaTensor)
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+
+    layer = 5
+    model = build_toy(seed=31)
+    deltas = HotExpertDeltas(model, {layer: [0, 2, 5]}, rank=4, alpha=8.0)
+
+    def _make_route(n: int) -> RouteInfo:
+        probs = torch.softmax(torch.randn(n, 8), dim=-1)
+        top_w, top_idx = probs.topk(2, dim=-1)
+        return RouteInfo(probs, top_w, top_idx)
+
+    # 1. `_delta()` refuses capture when `cudagraph_safe_decode=False` (explicit override)
+    deltas.cudagraph_safe_decode = False
+    x4 = _fake_cuda(torch.randn(4, 32))
+    with torch.no_grad(), pytest.raises(RuntimeError, match="unavailable during CUDA Graph capture"):
+        deltas._delta(layer, x4, _make_route(4))
+    deltas.cudagraph_safe_decode = None
+
+    # 2. `_delta()` refuses capture when `K > _STATIC_DECODE_MAX_HOT` (K=33)
+    wide_model = build_toy(seed=32, num_experts=40)
+    wide_deltas = HotExpertDeltas(wide_model, {layer: list(range(33))}, rank=4, alpha=8.0)
+    assert wide_deltas.cudagraph_safe_decode is False
+    wide_probs = torch.softmax(torch.randn(4, 40), dim=-1)
+    wide_tw, wide_ti = wide_probs.topk(2, dim=-1)
+    with torch.no_grad(), pytest.raises(RuntimeError, match="unavailable during CUDA Graph capture"):
+        wide_deltas._delta(layer, x4, RouteInfo(wide_probs, wide_tw, wide_ti))
+
+    # 3. `_delta()` refuses capture when `N > _STATIC_DECODE_MAX_TOKENS` (N=17)
+    n_over = HotExpertDeltas._STATIC_DECODE_MAX_TOKENS + 1
+    x_over = _fake_cuda(torch.randn(n_over, 32))
+    with torch.no_grad(), pytest.raises(RuntimeError, match="unavailable during CUDA Graph capture"):
+        deltas._delta(layer, x_over, _make_route(n_over))
+
+    # 4. `_delta()` refuses capture when `torch.is_grad_enabled()` is True
+    with torch.enable_grad(), pytest.raises(RuntimeError, match="unavailable during CUDA Graph capture"):
+        deltas._delta(layer, x4, _make_route(4))
+
+    # 5. `_get_static_base()` refuses cold cache miss during capture WITHOUT evicting existing cache entries
+    warm_entry = deltas._get_static_base(layer, torch.device("cpu"), torch.float32)
+    existing_key = (layer, torch.device("cpu"), torch.float32)
+    assert deltas._static_base_cache[existing_key] is warm_entry
+
+    base_weight_calls = 0
+    orig_base_weights = deltas.base_weights
+
+    def _spy_base_weights(lyr: int, e: int) -> tuple[torch.Tensor, torch.Tensor]:
+        nonlocal base_weight_calls
+        base_weight_calls += 1
+        return orig_base_weights(lyr, e)
+
+    monkeypatch.setattr(deltas, "base_weights", _spy_base_weights)
+    with pytest.raises(RuntimeError, match="_static_base_cache miss"):
+        deltas._get_static_base(layer, torch.device("cuda"), torch.bfloat16)
+    assert base_weight_calls == 0, "capture miss must fail before touching base_weights/dequant"
+    assert list(deltas._static_base_cache.keys()) == [existing_key]
+    assert deltas._static_base_cache[existing_key] is warm_entry
+
+    # 6. `_gate_hook()` refuses cold `_is_probs` during capture before calling `_looks_like_probs`
+    assert layer not in deltas._is_probs
+    looks_called = False
+
+    def _boom_looks(_t: torch.Tensor | None) -> bool:
+        nonlocal looks_called
+        looks_called = True
+        return False
+
+    monkeypatch.setattr("qloop.model.experts._looks_like_probs", _boom_looks)
+    gate_hook = deltas._gate_hook(layer)
+    fake_router_out = _fake_cuda(torch.randn(4, 8))
+    with pytest.raises(RuntimeError, match="_is_probs is uninitialized during CUDA Graph capture"):
+        gate_hook(model.model.layers[layer].mlp.gate, (), fake_router_out)
+    assert looks_called is False
+    assert layer not in deltas._is_probs
+
+
+@pytest.mark.parametrize("rank,alpha", [(0, None), (8, 16.0)])
+def test_delta_static_mixed_bf16_fp32_parity_and_empty_tokens(
+    rank: int,
+    alpha: float | None,
+) -> None:
+    """Mixed `bf16` hidden `x` + `fp32` `HotExpertDeltas` + `fp32` `route.top_w` parity, plus `N=0` & empty hot."""
+    from qloop.model.experts import RouteInfo
+
+    layer = 5
+    hot_experts = [0, 2, 5]
+    model = build_toy(seed=37).to(dtype=torch.bfloat16)
+    deltas = HotExpertDeltas(model, {layer: hot_experts}, rank=rank, alpha=alpha, dtype=torch.float32)
+    _randomize(deltas.parameters(), scale=0.25, seed=61)
+    assert all(p.dtype == torch.float32 for p in deltas.parameters())
+
+    gen = torch.Generator().manual_seed(77)
+    x_bf16 = torch.randn(4, 32, generator=gen, dtype=torch.bfloat16)
+    probs_fp32 = torch.softmax(torch.randn(4, 8, generator=gen, dtype=torch.float32), dim=-1)
+    top_w_fp32 = torch.tensor([[0.6, 0.4], [0.7, 0.3], [0.55, 0.45], [0.8, 0.2]], dtype=torch.float32)
+    top_idx = torch.tensor([[1, 3], [2, 4], [0, 5], [5, 0]], dtype=torch.long)
+    route = RouteInfo(probs_fp32, top_w_fp32, top_idx)
+
+    with torch.no_grad():
+        got_static = deltas._delta_static(layer, x_bf16, route)
+    assert got_static.dtype == torch.bfloat16
+    assert got_static.shape == x_bf16.shape
+
+    with torch.enable_grad():
+        got_sparse = deltas._delta(layer, x_bf16.detach(), route)
+    assert got_sparse is not None
+    got_sparse = got_sparse.detach()
+    assert got_sparse.dtype == torch.bfloat16
+    max_diff = float((got_static.float() - got_sparse.float()).abs().max().item())
+    assert max_diff < 1e-4, f"mixed bf16/fp32 parity mismatch (rank={rank}): max_diff={max_diff:.3e}"
+
+    # N == 0 empty token batch
+    x_empty = torch.empty(0, 32, dtype=torch.bfloat16)
+    empty_route = RouteInfo(
+        torch.empty(0, 8, dtype=torch.float32),
+        torch.empty(0, 2, dtype=torch.float32),
+        torch.empty(0, 2, dtype=torch.long),
+    )
+    with torch.no_grad():
+        out_empty = deltas._delta_static(layer, x_empty, empty_route)
+    assert out_empty.shape == (0, 32)
+    assert out_empty.dtype == torch.bfloat16
+
+    # Empty hot expert list for a layer returns exact zero
+    deltas.hot[layer] = []
+    with torch.no_grad():
+        out_no_hot = deltas._delta_static(layer, x_bf16, route)
+    assert torch.equal(out_no_hot, torch.zeros_like(x_bf16))

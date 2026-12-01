@@ -2304,6 +2304,11 @@ def test_cuda_graph_decode_with_hot_expert_deltas_and_live_inplace_updates() -> 
         with torch.no_grad():
             pre_cg = model(input_ids=prompt_ids, use_cache=True)
             pre_eager = model(input_ids=prompt_ids, use_cache=True)
+            # Clear both caches right before prepare_prefill so _capture_slot proves cold-start warmup
+            deltas.clear_static_cache()
+            deltas._is_probs.clear()
+            assert deltas._static_base_cache == {}
+            assert deltas._is_probs == {}
             slot = runner.prepare_prefill(
                 pre_cg.past_key_values,
                 prompt_len,
@@ -2316,6 +2321,7 @@ def test_cuda_graph_decode_with_hot_expert_deltas_and_live_inplace_updates() -> 
             assert slot is not None, "CUDAGraph capture must succeed with HotExpertDeltas mounted"
             assert runner.capture_count == 1
             assert len(deltas._static_base_cache) == len(hot)
+            assert len(deltas._is_probs) == len(hot)
 
             eager_cache = pre_eager.past_key_values
             cg_logits_before: list[torch.Tensor] = []

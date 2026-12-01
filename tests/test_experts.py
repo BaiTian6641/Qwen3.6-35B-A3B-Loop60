@@ -736,3 +736,125 @@ def test_hot_deltas_looped_d2_checkpoint_replay_jitter_cleanup_and_invariants(ra
     finally:
         jit_h.remove()
         ctl.unwrap()
+
+
+def test_infer_expert_deltas_spec_low_rank_full_rank_skip_and_errors() -> None:
+    from qloop.model.experts import infer_expert_deltas_spec
+
+    # Empty / unrelated tensors
+    assert infer_expert_deltas_spec({}) == ({}, 0, {})
+    assert infer_expert_deltas_spec({"loop_adapters.gates": torch.zeros(2)}) == ({}, 0, {})
+
+    # Low-rank inference with unsorted layers/experts + multiple key prefixes + skip filtering
+    t_gu_a_12_3 = torch.randn(8, 32)
+    t_gu_b_12_3 = torch.randn(64, 8)
+    t_dn_a_12_3 = torch.randn(8, 32)
+    t_dn_b_12_3 = torch.randn(32, 8)
+    t_gu_a_5_7 = torch.randn(8, 32)
+    t_gu_a_5_1 = torch.randn(8, 32)
+    params_lr = {
+        "loop_adapters.gates": torch.zeros(2),
+        "model.language_model.expert_deltas.deltas.L12.gate_up_A.3": t_gu_a_12_3,
+        "model.language_model.expert_deltas.deltas.L12.gate_up_B.3": t_gu_b_12_3,
+        "model.language_model.expert_deltas.deltas.L12.down_A.3": t_dn_a_12_3,
+        "model.language_model.expert_deltas.deltas.L12.down_B.3": t_dn_b_12_3,
+        "model.expert_deltas.deltas.L5.gate_up_A.7": t_gu_a_5_7,
+        "expert_deltas.deltas.L5.gate_up_A.1": t_gu_a_5_1,
+    }
+    hot_map, rank, grouped = infer_expert_deltas_spec(params_lr)
+    assert list(hot_map.keys()) == [5, 12]
+    assert hot_map == {5: [1, 7], 12: [3]}
+    assert rank == 8
+    assert list(grouped.keys()) == [(5, 1), (5, 7), (12, 3)]
+    assert grouped[(12, 3)]["gate_up_A"] == (
+        "model.language_model.expert_deltas.deltas.L12.gate_up_A.3",
+        t_gu_a_12_3,
+    )
+    assert grouped[(12, 3)]["down_B"] == (
+        "model.language_model.expert_deltas.deltas.L12.down_B.3",
+        t_dn_b_12_3,
+    )
+
+    # Skip filtering removes both individual experts and emptied layers
+    hot_skip, rank_skip, grouped_skip = infer_expert_deltas_spec(params_lr, skip={(12, 3), (5, 1)})
+    assert hot_skip == {5: [7]}
+    assert rank_skip == 8
+    assert list(grouped_skip.keys()) == [(5, 7)]
+
+    # Full-rank inference -> rank == 0
+    params_full = {
+        "model.expert_deltas.deltas.L9.gate_up.2": torch.randn(64, 32),
+        "model.expert_deltas.deltas.L9.down.2": torch.randn(32, 32),
+        "model.expert_deltas.deltas.L2.gate_up.0": torch.randn(64, 32),
+        "model.expert_deltas.deltas.L2.down.0": torch.randn(32, 32),
+    }
+    hot_full, rank_full, grouped_full = infer_expert_deltas_spec(params_full)
+    assert hot_full == {2: [0], 9: [2]}
+    assert rank_full == 0
+    assert list(grouped_full.keys()) == [(2, 0), (9, 2)]
+
+    # Mixed low ranks raise ValueError
+    with pytest.raises(ValueError, match="mixed expert_deltas ranks"):
+        infer_expert_deltas_spec(
+            {
+                "model.expert_deltas.deltas.L5.gate_up_A.0": torch.randn(8, 32),
+                "model.expert_deltas.deltas.L5.down_A.0": torch.randn(4, 32),
+            }
+        )
+    with pytest.raises(ValueError, match="mixed expert_deltas ranks"):
+        infer_expert_deltas_spec(
+            {
+                "model.expert_deltas.deltas.L5.gate_up_A.0": torch.randn(8, 32),
+                "model.expert_deltas.deltas.L5.gate_up_B.0": torch.randn(64, 4),
+            }
+        )
+    # Mixed full-rank + low-rank raises ValueError
+    with pytest.raises(ValueError, match="mixed expert_deltas ranks"):
+        infer_expert_deltas_spec(
+            {
+                "model.expert_deltas.deltas.L5.gate_up.0": torch.randn(64, 32),
+                "model.expert_deltas.deltas.L5.down_A.0": torch.randn(8, 32),
+            }
+        )
+    # Malformed non-2D or zero-rank tensor raises ValueError
+    with pytest.raises(ValueError, match="expected 2D"):
+        infer_expert_deltas_spec({"model.expert_deltas.deltas.L5.gate_up_A.0": torch.randn(8)})
+    with pytest.raises(ValueError, match="invalid low-rank"):
+        infer_expert_deltas_spec({"model.expert_deltas.deltas.L5.gate_up_A.0": torch.empty(0, 32)})
+
+
+def test_fold_expert_deltas_warn_non_float_toggle(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import logging
+
+    from qloop.model.experts import fold_expert_deltas_state_into_base_
+
+    monkeypatch.setattr(logging.getLogger("qloop"), "propagate", True)
+    model = build_toy(seed=7)
+    # Replace layer 0 experts with non-float placeholder (no plain float gate_up_proj/down_proj)
+    orig_exp = model.model.layers[0].mlp.experts
+    orig_exp.gate_up_proj = torch.nn.Parameter(
+        torch.zeros_like(orig_exp.gate_up_proj, dtype=torch.uint8),
+        requires_grad=False,
+    )
+    orig_exp.down_proj = torch.nn.Parameter(
+        torch.zeros_like(orig_exp.down_proj, dtype=torch.uint8),
+        requires_grad=False,
+    )
+    saved = {
+        "model.expert_deltas.deltas.L0.gate_up.0": torch.randn(128, 32),
+        "model.expert_deltas.deltas.L0.down.0": torch.randn(32, 64),
+    }
+
+    with caplog.at_level(logging.WARNING, logger="qloop"):
+        folded_silent = fold_expert_deltas_state_into_base_(model, saved, warn_non_float=False)
+    assert folded_silent == set()
+    assert not any("skipping fold of expert" in rec.message for rec in caplog.records)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="qloop"):
+        folded_warn = fold_expert_deltas_state_into_base_(model, saved, warn_non_float=True)
+    assert folded_warn == set()
+    assert any("skipping fold of expert 0 into non-float base weights" in rec.message for rec in caplog.records)

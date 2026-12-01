@@ -25,6 +25,7 @@ from ..model.experts import (
     attach_hot_expert_deltas,
     fold_expert_deltas_state_into_base_,
     freeze_all_but,
+    infer_expert_deltas_spec,
 )
 from ..model.gdn2 import GDN2Manager, install_gdn2
 from ..model.hssd import HSSDConfig, HSSDHandle, apply_hssd
@@ -284,8 +285,70 @@ class Stack:
             self.passthrough_tensors,
             scale=expert_delta_scale,
             skip=self._folded_experts,
+            warn_non_float=(self.deltas is not None),
         )
         self._folded_experts |= folded
+
+        n_attached_experts = 0
+        remaining_hot, inferred_rank, grouped = infer_expert_deltas_spec(
+            self.passthrough_tensors,
+            skip=self._folded_experts,
+        )
+        if remaining_hot and self.deltas is None:
+            alpha = (float(inferred_rank) * float(expert_delta_scale)) if inferred_rank > 0 else None
+            deltas = attach_hot_expert_deltas(
+                self.model,
+                remaining_hot,
+                rank=inferred_rank,
+                alpha=alpha,
+            )
+            try:
+                ref = self.parts.text_model.embed_tokens.weight
+                ddt = torch.float32 if ref.dtype != torch.float64 else ref.dtype
+                deltas.to(device=ref.device, dtype=ddt)
+                to_restore: list[tuple[str, nn.Parameter, torch.Tensor]] = []
+                for (layer, e), parts in grouped.items():
+                    ld = deltas.deltas[f"L{layer}"]
+                    ekey = str(e)
+                    for part, (orig_key, tensor) in parts.items():
+                        pd = getattr(ld, part, None)
+                        require(
+                            isinstance(pd, nn.ParameterDict) and ekey in pd,
+                            f"unexpected expert_deltas part {part!r} for layer {layer} expert {e}",
+                            key=orig_key,
+                        )
+                        p = pd[ekey]
+                        if p.shape != tensor.shape:
+                            raise RuntimeError(
+                                f"shape mismatch for {orig_key}: model {tuple(p.shape)} vs ckpt {tuple(tensor.shape)}"
+                            )
+                        to_restore.append((orig_key, p, tensor))
+                with torch.no_grad():
+                    for p in deltas.parameters():
+                        p.requires_grad_(False)
+                    for orig_key, p, tensor in to_restore:
+                        p.copy_(tensor.to(device=p.device, dtype=p.dtype))
+                        self.carried_params[orig_key] = p
+                        self.named_all[orig_key] = p
+                        self.passthrough_tensors.pop(orig_key, None)
+            except Exception:
+                deltas.detach()
+                if getattr(self.parts.text_model, "expert_deltas", None) is deltas:
+                    delattr(self.parts.text_model, "expert_deltas")
+                raise
+            self.deltas = deltas
+            self.hot_map = remaining_hot
+            n_attached_experts = sum(len(v) for v in remaining_hot.values())
+            log.info(
+                "attached %d carried hot-expert deltas across %d quantized layer(s) (rank=%s, scale=%g)",
+                n_attached_experts,
+                len(remaining_hot),
+                inferred_rank or "full",
+                deltas.scale,
+            )
+        if self.deltas is not None:
+            self.deltas.clear_checkpoint_cache()
+
         if self.frozen_experts_sha256 is not None or self.frozen_routed_experts_sha256 is not None:
             if folded:
                 if self.frozen_experts_sha256 is not None:
@@ -309,6 +372,7 @@ class Stack:
             "carried": len(self.carried_params),
             "passthrough": len(self.passthrough_tensors),
             "folded_experts": len(folded),
+            "attached_experts": n_attached_experts,
             "buffers": n_buffers,
         }
 

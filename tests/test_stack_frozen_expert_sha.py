@@ -518,3 +518,415 @@ def test_u6_stack_experts_engram_loop_restores_prior_ckpt_without_expert_deltas(
     opt.zero_grad(set_to_none=True)
     assert u6.verify_frozen_experts() == u6.frozen_experts_sha256
     assert sha256_frozen_experts(u6.model, include_shared=False) == u5_routed_sha
+
+
+class _ToyNVFP4FusedExperts(torch.nn.Module):
+    """Real buffer-backed NVFP4 fused experts (`uint8` packed + `float8_e4m3fn` group-16 scales)."""
+
+    def __init__(self, gate_up: torch.Tensor, down: torch.Tensor, *, group_size: int = 16) -> None:
+        super().__init__()
+        from qloop.model.quant_autograd import quantize_nvfp4_tensor
+
+        self.num_experts = int(gate_up.shape[0])
+        self.intermediate_size = int(down.shape[2])
+        self.hidden_size = int(down.shape[1])
+        self.group_size = int(group_size)
+        self.global_scale_mode = "divisor"
+
+        gu_p, gu_s, gu_gs = quantize_nvfp4_tensor(
+            gate_up.detach(),
+            group_size=self.group_size,
+            global_scale_mode=self.global_scale_mode,
+        )
+        dn_p, dn_s, dn_gs = quantize_nvfp4_tensor(
+            down.detach(),
+            group_size=self.group_size,
+            global_scale_mode=self.global_scale_mode,
+        )
+        self.register_buffer("gate_up_proj_packed", gu_p)
+        self.register_buffer("gate_up_proj_scale", gu_s)
+        self.register_buffer("gate_up_proj_global_scale", gu_gs)
+        self.register_buffer("down_proj_packed", dn_p)
+        self.register_buffer("down_proj_scale", dn_s)
+        self.register_buffer("down_proj_global_scale", dn_gs)
+
+    @torch.no_grad()
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        import torch.nn.functional as F
+
+        from qloop.model.quant_autograd import dequantize_nvfp4_tensor
+
+        out = torch.zeros_like(hidden_states)
+        for e in torch.unique(top_k_index).tolist():
+            eid = int(e)
+            tok, slot = (top_k_index == eid).nonzero(as_tuple=True)
+            if tok.numel() == 0:
+                continue
+            gu = dequantize_nvfp4_tensor(
+                self.gate_up_proj_packed[eid],
+                self.gate_up_proj_scale[eid],
+                self.gate_up_proj_global_scale,
+                dtype=hidden_states.dtype,
+                group_size=self.group_size,
+                global_scale_mode=self.global_scale_mode,
+            )
+            dn = dequantize_nvfp4_tensor(
+                self.down_proj_packed[eid],
+                self.down_proj_scale[eid],
+                self.down_proj_global_scale,
+                dtype=hidden_states.dtype,
+                group_size=self.group_size,
+                global_scale_mode=self.global_scale_mode,
+            )
+            gate, up = F.linear(hidden_states[tok], gu).chunk(2, dim=-1)
+            y = F.linear(F.silu(gate) * up, dn)
+            out.index_add_(0, tok, y * top_k_weights[tok, slot, None].to(hidden_states.dtype))
+        return out
+
+
+def _quantize_toy_experts_nvfp4(model: torch.nn.Module) -> None:
+    for layer in model.model.layers:
+        inner = getattr(layer, "inner", layer)
+        exp = inner.mlp.experts
+        inner.mlp.experts = _ToyNVFP4FusedExperts(exp.gate_up_proj, exp.down_proj, group_size=16)
+
+
+@pytest.mark.parametrize(("rank", "alpha", "expected_scale"), [(8, 16.0, 2.0), (0, None, 1.0)])
+def test_quantized_nvfp4_hot_expert_deltas_auto_attach_restore_and_eval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    rank: int,
+    alpha: float | None,
+    expected_scale: float,
+) -> None:
+    """Quantized NVFP4 checkpoints auto-attach `HotExpertDeltas` across restore, `_load_arm_stack`, and Hub."""
+    import json
+    import logging
+
+    import yaml
+
+    import qloop.train.stack as stack_mod
+    from qloop.eval.generate import _has_mounted_hot_deltas
+    from qloop.eval.sprint2_audit import _load_arm_stack
+    from qloop.hub import HubSyncManager, load_qloop_from_hub
+
+    orig_load_model = stack_mod.load_model
+
+    def _load_nvfp4_toy(mcfg: dict[str, Any]):
+        model, tok, info = orig_load_model(mcfg)
+        _quantize_toy_experts_nvfp4(model)
+        return model, tok, info
+
+    monkeypatch.setattr(stack_mod, "load_model", _load_nvfp4_toy)
+    monkeypatch.setattr(logging.getLogger("qloop"), "propagate", True)
+
+    expected_hot = {4: [0, 1, 2, 3], 6: [0, 2, 4, 6], 9: [1, 3, 5, 7], 11: [0, 5, 7]}
+    n_hot = sum(len(v) for v in expected_hot.values())
+    hm_path = tmp_path / f"hot_r{rank}.json"
+    hm_path.write_text(json.dumps({str(k): v for k, v in expected_hot.items()}), encoding="utf-8")
+
+    experts_cfg: dict[str, Any] = {"enabled": True, "hot_map_path": str(hm_path), "rank": rank}
+    if alpha is not None:
+        experts_cfg["alpha"] = alpha
+
+    train_stack_cfg: dict[str, Any] = {
+        "seed": 7,
+        "stage": f"s6a_nvfp4_r{rank}",
+        "model": {"name": "toy", "dtype": "float32", "device_map": "cpu", "toy": {"seed": 7}},
+        "loop": dict(TOY_LOOP_CFG),
+        "gdn2": {"enabled": False},
+        "hssd": {"enabled": False},
+        "lsa": {"enabled": False},
+        "experts": experts_cfg,
+        "train": {
+            "sha256_frozen_experts": True,
+            "trainable": [],
+            "train_loop_adapters": True,
+            "train_expert_deltas": True,
+            "allowed_groups": ["loop_adapters", "expert_deltas"],
+        },
+    }
+
+    # 1. Build trained NVFP4 stack (`per_pass_router=True` + non-zero `loop_adapters` + non-zero `HotExpertDeltas`)
+    trained = build_stack(train_stack_cfg)
+    assert trained.loop is not None and trained.deltas is not None
+    assert trained.deltas.rank == rank
+    assert trained.deltas.scale == pytest.approx(expected_scale)
+    assert _has_mounted_hot_deltas(trained.model) is True
+    sha_all_ref = trained.verify_frozen_experts()
+    sha_routed_ref = sha256_frozen_experts(trained.model, include_shared=False)
+
+    probe_ids = torch.randint(4, 90, (2, 10), generator=torch.Generator().manual_seed(13))
+    gen = torch.Generator().manual_seed(41 + rank)
+    with torch.no_grad():
+        for name, p in trained.named_trainable.items():
+            if name.startswith("loop_adapters."):
+                p.add_(torch.randn(p.shape, generator=gen, dtype=p.dtype) * 0.4)
+        trained.loop.adapters.gates.fill_(0.35)
+
+    # Capture unmodified (zero-delta) loop-only baseline logits at d=1 and d=2
+    trained.model.eval()
+    with torch.no_grad():
+        trained.loop.set_active_passes(1)
+        base_loop_d1 = trained.model(probe_ids).logits.detach().clone()
+        trained.loop.set_active_passes(2)
+        base_loop_d2 = trained.model(probe_ids).logits.detach().clone()
+
+    # Now set strong non-zero hot-expert deltas so outputs move substantially at BOTH d=1 and d=2
+    with torch.no_grad():
+        for p in trained.deltas.parameters():
+            p.copy_(torch.randn(p.shape, generator=gen, dtype=p.dtype) * 0.35)
+
+    with torch.no_grad():
+        trained.loop.set_active_passes(1)
+        trained_d1 = trained.model(probe_ids).logits.detach().clone()
+        trained.loop.set_active_passes(2)
+        trained_d2 = trained.model(probe_ids).logits.detach().clone()
+
+    assert not torch.allclose(trained_d1, base_loop_d1, atol=1e-3)
+    assert not torch.allclose(trained_d2, base_loop_d2, atol=1e-3)
+    assert not torch.allclose(trained_d1, trained_d2, atol=1e-3)
+    assert trained.verify_frozen_experts() == sha_all_ref
+    assert sha256_frozen_experts(trained.model, include_shared=False) == sha_routed_ref
+
+    trained_saved = trained.checkpoint_params()
+    ed_keys = sorted(k for k in trained_saved if "expert_deltas.deltas." in k)
+    assert ed_keys, "checkpoint must contain expert_deltas keys"
+    ckpt_dir = tmp_path / f"s6a_nvfp4_ckpt_r{rank}"
+    CheckpointManager(str(ckpt_dir), keep_last=1).save(
+        step=100,
+        params=trained_saved,
+        optim_state=None,
+        state={"stage": f"s6a_nvfp4_r{rank}", "stack": trained.describe()},
+    )
+
+    # 2. Path A: Direct `Stack.restore_checkpoint(..., strict=False)` with `experts.enabled = False`
+    eval_cfg = {
+        **train_stack_cfg,
+        "experts": {"enabled": False},
+        "train": {
+            "sha256_frozen_experts": True,
+            "trainable": [],
+            "train_loop_adapters": False,
+            "train_expert_deltas": False,
+        },
+    }
+    restored = build_stack(eval_cfg)
+    assert restored.deltas is None
+    assert _has_mounted_hot_deltas(restored.model) is False
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="qloop"):
+        counts = restored.restore_checkpoint(
+            trained_saved,
+            strict=False,
+            prior_stack_meta=trained.describe(),
+        )
+    assert not any("skipping fold of expert" in rec.message for rec in caplog.records)
+    assert counts["folded_experts"] == 0
+    assert counts["attached_experts"] == n_hot
+    assert counts["passthrough"] == 0
+
+    assert restored.deltas is not None and restored.deltas.attached
+    assert restored.hot_map == expected_hot
+    assert restored.deltas.rank == rank
+    assert restored.deltas.scale == pytest.approx(expected_scale)
+    assert all(not p.requires_grad for p in restored.deltas.parameters())
+    assert _has_mounted_hot_deltas(restored.model) is True
+    assert restored.verify_frozen_experts() == sha_all_ref
+    assert sha256_frozen_experts(restored.model, include_shared=False) == sha_routed_ref
+
+    desc = restored.describe()
+    assert desc["hot_experts"] == {str(k): v for k, v in expected_hot.items()}
+    assert desc["expert_delta_scale"] == pytest.approx(expected_scale)
+
+    restored.model.eval()
+    with torch.no_grad():
+        restored.loop.set_active_passes(1)
+        got_d1 = restored.model(probe_ids).logits.detach().clone()
+        restored.loop.set_active_passes(2)
+        got_d2 = restored.model(probe_ids).logits.detach().clone()
+    torch.testing.assert_close(got_d1, trained_d1, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(got_d2, trained_d2, rtol=1e-6, atol=1e-6)
+    assert not torch.allclose(got_d1, base_loop_d1, atol=1e-3)
+    assert not torch.allclose(got_d2, base_loop_d2, atol=1e-3)
+
+    # Re-save preserves all carried expert_deltas keys cleanly and idempotent re-restore works
+    resaved = restored.checkpoint_params()
+    for k in ed_keys:
+        assert k in resaved
+        assert torch.equal(resaved[k].cpu(), trained_saved[k].cpu())
+    counts_again = restored.restore_checkpoint(resaved, strict=False, prior_stack_meta=restored.describe())
+    assert counts_again["attached_experts"] == 0
+    assert counts_again["folded_experts"] == 0
+    assert counts_again["passthrough"] == 0
+    with torch.no_grad():
+        restored.loop.set_active_passes(2)
+        torch.testing.assert_close(restored.model(probe_ids).logits, trained_d2, rtol=1e-6, atol=1e-6)
+
+    # 3. Path B: `sprint2_audit._load_arm_stack(...)` (forces `cfg_dict["experts"]["enabled"] = False`)
+    yaml_path = tmp_path / f"s6a_nvfp4_r{rank}.yaml"
+    yaml_path.write_text(yaml.safe_dump(train_stack_cfg, sort_keys=False), encoding="utf-8")
+    eval_stack, _label = _load_arm_stack(
+        {"name": f"s6a_nvfp4_r{rank}", "config": str(yaml_path), "checkpoint": str(ckpt_dir)}
+    )
+    assert eval_stack.deltas is not None and eval_stack.deltas.attached
+    assert eval_stack.hot_map == expected_hot
+    assert eval_stack.deltas.rank == rank
+    assert eval_stack.deltas.scale == pytest.approx(expected_scale)
+    assert _has_mounted_hot_deltas(eval_stack.model) is True
+    assert sha256_frozen_experts(eval_stack.model, include_shared=False) == sha_routed_ref
+    with torch.no_grad():
+        eval_stack.loop.set_active_passes(1)
+        arm_d1 = eval_stack.model(probe_ids).logits.detach().clone()
+        eval_stack.loop.set_active_passes(2)
+        arm_d2 = eval_stack.model(probe_ids).logits.detach().clone()
+    torch.testing.assert_close(arm_d1, trained_d1, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(arm_d2, trained_d2, rtol=1e-6, atol=1e-6)
+    assert not torch.allclose(arm_d2, base_loop_d2, atol=1e-3)
+    arm_resaved = eval_stack.checkpoint_params()
+    assert all(k in arm_resaved for k in ed_keys)
+
+    # 4. Path C: `hub.load_qloop_from_hub(...)` (also forces `raw_cfg["experts"] = {"enabled": False}`)
+    class _MemHubApi:
+        def __init__(self) -> None:
+            self.files: dict[tuple[str, str], bytes] = {}
+
+        def create_repo(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+        def list_repo_files(self, repo_id: str, repo_type: str = "model") -> list[str]:
+            return sorted(p for (rid, p) in self.files if rid == repo_id)
+
+        def commit_bundle(self, repo_id: str, additions: list[tuple[str, str | bytes]], commit_message: str) -> str:
+            for repo_path, src in additions:
+                if isinstance(src, (bytes, bytearray)):
+                    self.files[(repo_id, repo_path)] = bytes(src)
+                else:
+                    self.files[(repo_id, repo_path)] = Path(src).read_bytes()
+            return "deadbeef0001"
+
+        def download_file(self, repo_id: str, path_in_repo: str, dst_path: str) -> bool:
+            key = (repo_id, path_in_repo)
+            if key not in self.files:
+                return False
+            Path(dst_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(dst_path).write_bytes(self.files[key])
+            return True
+
+    hub_api = _MemHubApi()
+    repo_id = "org/toy-nvfp4-esft"
+    hub = HubSyncManager(repo_id=repo_id, private=False, api=hub_api)
+    step_dir = ckpt_dir / "checkpoints" / "step_0000100"
+    hub.push_checkpoint(
+        stage_name=f"s6a_nvfp4_r{rank}",
+        ckpt_dir=str(step_dir),
+        completed=True,
+        target_steps=100,
+        config_dict=train_stack_cfg,
+    )
+    hub_stack = load_qloop_from_hub(repo_id, stage_name=f"s6a_nvfp4_r{rank}", strict=False, api=hub_api)
+    assert hub_stack.deltas is not None and hub_stack.deltas.attached
+    assert hub_stack.hot_map == expected_hot
+    assert hub_stack.deltas.rank == rank
+    assert hub_stack.deltas.scale == pytest.approx(expected_scale)
+    assert _has_mounted_hot_deltas(hub_stack.model) is True
+    assert sha256_frozen_experts(hub_stack.model, include_shared=False) == sha_routed_ref
+    with torch.no_grad():
+        hub_stack.loop.set_active_passes(1)
+        hub_d1 = hub_stack.model(probe_ids).logits.detach().clone()
+        hub_stack.loop.set_active_passes(2)
+        hub_d2 = hub_stack.model(probe_ids).logits.detach().clone()
+    torch.testing.assert_close(hub_d1, trained_d1, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(hub_d2, trained_d2, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize(("rank", "alpha"), [(8, 16.0), (0, None)])
+def test_float_base_hot_expert_deltas_still_fold_without_attaching(
+    tmp_path: Path,
+    rank: int,
+    alpha: float | None,
+) -> None:
+    """Float base models continue to fold `expert_deltas` zero-overhead in-place (`deltas` stays `None`)."""
+    import json
+
+    from qloop.eval.generate import _has_mounted_hot_deltas
+
+    hot = {4: [0, 2], 9: [1, 5]}
+    n_hot = sum(len(v) for v in hot.values())
+    hm_path = tmp_path / f"float_hot_r{rank}.json"
+    hm_path.write_text(json.dumps({str(k): v for k, v in hot.items()}), encoding="utf-8")
+
+    experts_cfg: dict[str, Any] = {"enabled": True, "hot_map_path": str(hm_path), "rank": rank}
+    if alpha is not None:
+        experts_cfg["alpha"] = alpha
+
+    base_cfg: dict[str, Any] = {
+        "seed": 7,
+        "stage": f"float_esft_r{rank}",
+        "model": {"name": "toy", "dtype": "float32", "device_map": "cpu", "toy": {"seed": 7}},
+        "loop": dict(TOY_LOOP_CFG),
+        "gdn2": {"enabled": False},
+        "hssd": {"enabled": False},
+        "lsa": {"enabled": False},
+        "experts": experts_cfg,
+        "train": {
+            "sha256_frozen_experts": True,
+            "trainable": [],
+            "train_loop_adapters": True,
+            "train_expert_deltas": True,
+            "allowed_groups": ["loop_adapters", "expert_deltas"],
+        },
+    }
+    trained = build_stack(base_cfg)
+    assert trained.loop is not None and trained.deltas is not None
+    gen = torch.Generator().manual_seed(73 + rank)
+    with torch.no_grad():
+        for p in trained.named_trainable.values():
+            p.add_(torch.randn(p.shape, generator=gen, dtype=p.dtype) * 0.25)
+        trained.loop.adapters.gates.fill_(0.3)
+
+    probe_ids = torch.randint(4, 90, (2, 10), generator=torch.Generator().manual_seed(19))
+    trained.model.eval()
+    with torch.no_grad():
+        trained.loop.set_active_passes(1)
+        ref_d1 = trained.model(probe_ids).logits.detach().clone()
+        trained.loop.set_active_passes(2)
+        ref_d2 = trained.model(probe_ids).logits.detach().clone()
+
+    saved = trained.checkpoint_params()
+    folded_stack = build_stack(
+        {
+            **base_cfg,
+            "experts": {"enabled": False},
+            "train": {
+                "sha256_frozen_experts": True,
+                "trainable": [],
+                "train_loop_adapters": False,
+                "train_expert_deltas": False,
+            },
+        }
+    )
+    routed_before = folded_stack.frozen_routed_experts_sha256
+    counts = folded_stack.restore_checkpoint(saved, strict=False, prior_stack_meta=trained.describe())
+    assert counts["folded_experts"] == n_hot
+    assert counts["attached_experts"] == 0
+    assert folded_stack.deltas is None
+    assert _has_mounted_hot_deltas(folded_stack.model) is False
+    assert folded_stack.frozen_routed_experts_sha256 != routed_before
+    assert folded_stack.verify_frozen_experts() == folded_stack.frozen_experts_sha256
+
+    folded_stack.model.eval()
+    with torch.no_grad():
+        folded_stack.loop.set_active_passes(1)
+        got_d1 = folded_stack.model(probe_ids).logits.detach().clone()
+        folded_stack.loop.set_active_passes(2)
+        got_d2 = folded_stack.model(probe_ids).logits.detach().clone()
+    torch.testing.assert_close(got_d1, ref_d1, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(got_d2, ref_d2, rtol=1e-5, atol=1e-5)

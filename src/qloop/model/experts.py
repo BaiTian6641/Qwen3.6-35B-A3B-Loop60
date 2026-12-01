@@ -34,7 +34,7 @@ import json
 import logging
 import math
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -846,6 +846,64 @@ _EXPERT_DELTA_KEY_RE = re.compile(
 )
 
 
+def infer_expert_deltas_spec(
+    params: Mapping[str, torch.Tensor],
+    *,
+    skip: set[tuple[int, int]] | None = None,
+) -> tuple[dict[int, list[int]], int, dict[tuple[int, int], dict[str, tuple[str, torch.Tensor]]]]:
+    """Infer `(hot_map, rank, grouped_keys)` from `expert_deltas` tensors in `params`.
+
+    Scans keys matching `_EXPERT_DELTA_KEY_RE` whose `(layer, expert)` pair is not in `skip`.
+    Returns:
+      * `hot_map`: sorted `{layer: sorted_unique_experts}`
+      * `rank`: `0` for full-rank (`gate_up`/`down`), or positive `int` inferred from low-rank
+        factors (`gate_up_A`/`down_A` dim 0 and `gate_up_B`/`down_B` dim 1); raises `ValueError`
+        if mixed ranks or malformed shapes are encountered.
+      * `grouped_keys`: sorted `{(layer, expert): {part_name: (orig_key, tensor)}}`.
+    """
+    grouped_raw: dict[tuple[int, int], dict[str, tuple[str, torch.Tensor]]] = {}
+    inferred_rank: int | None = None
+
+    for k, t in params.items():
+        m = _EXPERT_DELTA_KEY_RE.search(k)
+        if m is None:
+            continue
+        pair = (int(m.group(1)), int(m.group(3)))
+        if skip and pair in skip:
+            continue
+        part = m.group(2)
+        if t.ndim != 2:
+            raise ValueError(f"invalid expert_deltas tensor rank {t.ndim} (expected 2D) for key {k!r}")
+        if part in ("gate_up", "down"):
+            entry_rank = 0
+        elif part in ("gate_up_A", "down_A"):
+            entry_rank = int(t.shape[0])
+            if entry_rank <= 0:
+                raise ValueError(f"invalid low-rank expert_deltas shape {tuple(t.shape)} for key {k!r}")
+        else:  # gate_up_B, down_B
+            entry_rank = int(t.shape[1])
+            if entry_rank <= 0:
+                raise ValueError(f"invalid low-rank expert_deltas shape {tuple(t.shape)} for key {k!r}")
+        if inferred_rank is None:
+            inferred_rank = entry_rank
+        elif entry_rank != inferred_rank:
+            raise ValueError(
+                f"mixed expert_deltas ranks in checkpoint: expected rank={inferred_rank}, "
+                f"got rank={entry_rank} for key {k!r}"
+            )
+        grouped_raw.setdefault(pair, {})[part] = (k, t)
+
+    if not grouped_raw:
+        return {}, 0, {}
+
+    layers_map: dict[int, set[int]] = {}
+    for layer, e in grouped_raw:
+        layers_map.setdefault(layer, set()).add(e)
+    hot_map = {layer: sorted(es) for layer, es in sorted(layers_map.items())}
+    grouped = {pair: grouped_raw[pair] for pair in sorted(grouped_raw)}
+    return hot_map, int(inferred_rank or 0), grouped
+
+
 @torch.no_grad()
 def fold_expert_deltas_state_into_base_(
     model: nn.Module,
@@ -853,6 +911,7 @@ def fold_expert_deltas_state_into_base_(
     *,
     scale: float = 1.0,
     skip: set[tuple[int, int]] | None = None,
+    warn_non_float: bool = True,
 ) -> set[tuple[int, int]]:
     """Fold unattached `expert_deltas` tensors from a prior stage directly into float base experts.
 
@@ -883,7 +942,8 @@ def fold_expert_deltas_state_into_base_(
         gu = getattr(mlp.experts, "gate_up_proj", None)
         dn = getattr(mlp.experts, "down_proj", None)
         if not (_is_plain_float(gu) and _is_plain_float(dn)):
-            log.warning("layer %d: skipping fold of expert %d into non-float base weights", layer, e)
+            if warn_non_float:
+                log.warning("layer %d: skipping fold of expert %d into non-float base weights", layer, e)
             continue
         assert gu is not None and dn is not None
         if "gate_up" in parts and "down" in parts:

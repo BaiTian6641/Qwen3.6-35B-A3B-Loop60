@@ -1647,3 +1647,452 @@ def test_install_engram_use_conv_cache_chunked_decode_and_rollback_parity(dtype:
     cues_ref = mgr.bank.export_ngram_cues(ids_accepted)[:, 6:]
     assert torch.equal(cues_rb, cues_ref)
     assert torch.isfinite(ref_logits).all()
+
+
+# ==============================================================================
+# 12. Activation-Checkpoint (`use_reentrant=False`) Discrete-Routing Replay
+# ==============================================================================
+def _configure_boundary_router(mod: ZipfianTieredMoEEngram, *, top_k: int) -> torch.Tensor:
+    """Configure `mod.router` + construct a recomputation jitter vector that flips BOTH:
+      - a top-k tie-break boundary on dim 0 (expert `top_k - 1` vs `top_k`), and
+      - a `router_threshold` boundary on dim 1 (expert `n_exp - 1` crossing `tau` when dim 2 suppresses tie pair).
+    """
+    tau = float(mod.config.router_threshold)
+    tau_logit = math.log(tau / (1.0 - tau))
+    d_model = mod.config.d_model
+    n_exp = mod.config.num_experts
+
+    with torch.no_grad():
+        mod.router.weight.zero_()
+        mod.router.bias.fill_(-6.0)
+        # Experts 0..top_k-2 active cleanly; expert `top_k - 1` and expert `top_k` sit right on a tie boundary
+        # controlled by feature dim 0 (and suppressible via feature dim 2) so tiny jitter swaps top-k winners.
+        for e in range(top_k - 1):
+            mod.router.bias[e] = 1.5
+        mod.router.bias[top_k - 1] = 0.5
+        mod.router.bias[top_k] = 0.5
+        mod.router.weight[top_k - 1, 0] = 1.0
+        mod.router.weight[top_k, 0] = -1.0
+        mod.router.weight[top_k - 1, 2] = -6.0
+        mod.router.weight[top_k, 2] = -6.0
+
+        # Feature dim 1 controls expert `n_exp - 1` right on `router_threshold` (`sigmoid(tau_logit) == tau`)
+        mod.router.bias[n_exp - 1] = tau_logit
+        mod.router.weight[n_exp - 1, 1] = 1.0
+
+        if mod.config.use_aux_free_balance:
+            mod.router_load_bias.zero_()
+
+    # Jitter flips sign on dim 0 (swapping top-k tie-break) and pushes dim 1 across `tau`
+    jitter = torch.zeros(d_model, dtype=torch.float32)
+    jitter[0] = -2e-5
+    jitter[1] = -2e-5
+    return jitter
+
+
+@pytest.mark.parametrize("use_aux_free_balance", [False, True])
+def test_standalone_engram_checkpoint_replay_survives_recompute_jitter(use_aux_free_balance: bool):
+    from torch.utils.checkpoint import CheckpointError, checkpoint
+
+    from qloop.memory.engram import _in_backward
+
+    torch.manual_seed(2026)
+    cfg = _toy_config(
+        d_model=32,
+        num_experts=8,
+        top_k=2,
+        moe_intermediate_size=16,
+        shared_intermediate_size=16,
+        router_threshold=0.25,
+        use_aux_free_balance=use_aux_free_balance,
+        module_drop_prob=0.0,
+        elastic_training=False,
+        gamma_init=0.35,
+    )
+    mod = ZipfianTieredMoEEngram(cfg, anchor_layer=15, own_tier1=True)
+    with torch.no_grad():
+        gen = torch.Generator(device="cpu").manual_seed(101)
+        assert mod.tier1 is not None
+        mod.tier1.tier1a_embed.weight.normal_(0.0, 0.01, generator=gen)
+        mod.tier1.tier1b_embed.weight.normal_(0.0, 0.01, generator=gen)
+        mod.conv1d.weight.normal_(0.0, 0.01, generator=gen)
+    jitter_vec = _configure_boundary_router(mod, top_k=cfg.top_k)
+
+    # Confirm `_ckpt_route_stack` is non-persistent and excluded from `state_dict()`
+    assert all("_ckpt_route_stack" not in k for k in mod.state_dict())
+
+    bsz, seq_len = 2, 8
+    gen_in = torch.Generator(device="cpu").manual_seed(202)
+    h_base = torch.randn((bsz, seq_len, cfg.d_model), generator=gen_in) * 0.25
+    ids = torch.randint(0, 64, (bsz, seq_len), generator=gen_in)
+    e_ngram = mod.export_ngram_cues(ids).detach()
+
+    # Align `moe_in = h + lex_feat(h)` precisely onto BOTH the top-k tie-break (token 0) and `tau` threshold (token 1)
+    with torch.no_grad():
+        h_base[:, 2:, 0] = 0.5
+        h_base[:, 2:, 1] = -0.5
+        h_base[:, 2:, 2] = 0.0
+        for _ in range(4):
+            _, gated_v = mod.compute_qk_gate(h_base, e_ngram)
+            lex_est = mod._apply_causal_conv1d(
+                gated_v,
+                pass_idx=0,
+                use_conv_cache=False,
+                conv_state=None,
+                token_window=None,
+                pos_start=0,
+                cache_dtype=h_base.dtype,
+            )
+            # Token 0: dim 2 = 0 so experts 1 & 2 tie at dim 0 == 0; put moe_in[:, 0, 0] = +1e-5
+            h_base[:, 0, 0] = -lex_est[:, 0, 0] + 1e-5
+            h_base[:, 0, 2] = -lex_est[:, 0, 2]
+            # Token 1: dim 2 = +1 suppresses experts 1 & 2 below tau; put moe_in[:, 1, 1] = +1e-5 right above tau
+            h_base[:, 1, 1] = -lex_est[:, 1, 1] + 1e-5
+            h_base[:, 1, 2] = -lex_est[:, 1, 2] + 1.0
+
+        # Confirm our jitter actually flips both top-k selection AND active threshold mask on true `h + lex_feat(h)`
+        _, gv_fwd = mod.compute_qk_gate(h_base, e_ngram)
+        lex_fwd = mod._apply_causal_conv1d(
+            gv_fwd,
+            pass_idx=0,
+            use_conv_cache=False,
+            conv_state=None,
+            token_window=None,
+            pos_start=0,
+            cache_dtype=h_base.dtype,
+        )
+        _, gv_jit = mod.compute_qk_gate(h_base + jitter_vec, e_ngram)
+        lex_jit = mod._apply_causal_conv1d(
+            gv_jit,
+            pass_idx=0,
+            use_conv_cache=False,
+            conv_state=None,
+            token_window=None,
+            pos_start=0,
+            cache_dtype=h_base.dtype,
+        )
+        ro_fwd = mod.route(h_base + lex_fwd)
+        ro_jit = mod.route(h_base + jitter_vec + lex_jit)
+        assert not torch.equal(ro_fwd.top_indices, ro_jit.top_indices)
+        assert not torch.equal(ro_fwd.top_weights > 0.0, ro_jit.top_weights > 0.0)
+
+    # 1. Negative control: prove that WITHOUT cached replay decisions, recomputation jitter raises `CheckpointError`!
+    mod.train()
+    h_neg = h_base.clone().requires_grad_(True)
+    recompute_seen = {"count": 0}
+
+    def _ckpt_fn_with_jitter(x: torch.Tensor) -> torch.Tensor:
+        if _in_backward():
+            recompute_seen["count"] += 1
+            x = x + jitter_vec.to(device=x.device, dtype=x.dtype)
+        return mod(x, e_ngram=e_ngram, pass_idx=0)
+
+    out_neg = checkpoint(_ckpt_fn_with_jitter, h_neg, use_reentrant=False)
+    assert len(mod._ckpt_route_stack.get(0, ())) == 1
+    mod.clear_checkpoint_cache()
+    assert not mod._ckpt_route_stack
+    with pytest.raises(CheckpointError):
+        out_neg.square().sum().backward()
+    assert recompute_seen["count"] == 1
+    mod.zero_grad(set_to_none=True)
+
+    # 2. Exact uncheckpointed reference (zero jitter) for gradient parity verification
+    h_ref = h_base.clone().requires_grad_(True)
+    out_ref = mod(h_ref, e_ngram=e_ngram, pass_idx=0)
+    assert not mod._ckpt_route_stack  # plain forward never stashes checkpoint decisions
+    out_ref.square().sum().backward()
+    ref_h_grad = h_ref.grad.detach().clone()
+    ref_param_grads = {
+        name: p.grad.detach().clone()
+        for name, p in mod.named_parameters()
+        if p.grad is not None
+    }
+    mod.zero_grad(set_to_none=True)
+
+    # 3. Checkpointed forward+backward WITH recomputation jitter -> ZERO `CheckpointError` + exact gradient parity!
+    recompute_seen["count"] = 0
+    h_ckpt = h_base.clone().requires_grad_(True)
+    out_ckpt = checkpoint(_ckpt_fn_with_jitter, h_ckpt, use_reentrant=False)
+    assert torch.equal(out_ckpt.detach(), out_ref.detach())
+    assert len(mod._ckpt_route_stack.get(0, ())) == 1
+    fwd_last_route = mod._last_route
+    assert fwd_last_route is not None
+
+    out_ckpt.square().sum().backward()
+    assert recompute_seen["count"] == 1
+    assert not mod._ckpt_route_stack, "_ckpt_route_stack must be empty after backward"
+    assert mod._last_route is fwd_last_route, "backward recomputation must not overwrite _last_route"
+
+    assert h_ckpt.grad is not None and torch.isfinite(h_ckpt.grad).all()
+    assert torch.allclose(h_ckpt.grad, ref_h_grad, atol=1e-4, rtol=1e-3)
+    for name, ref_g in ref_param_grads.items():
+        p = dict(mod.named_parameters())[name]
+        assert p.grad is not None and torch.isfinite(p.grad).all(), f"missing/non-finite grad on {name}"
+        assert torch.allclose(p.grad, ref_g, atol=1e-4, rtol=1e-3), f"grad mismatch on {name}"
+
+
+@pytest.mark.parametrize("module_drop_prob", [0.0, 0.15])
+def test_elastic_training_checkpoint_replay_survives_recompute_jitter(module_drop_prob: float):
+    from torch.utils.checkpoint import checkpoint
+
+    from qloop.memory.engram import _in_backward
+
+    torch.manual_seed(3030)
+    cfg = _toy_config(
+        d_model=32,
+        num_experts=8,
+        top_k=4,
+        moe_intermediate_size=16,
+        shared_intermediate_size=16,
+        router_threshold=0.25,
+        use_aux_free_balance=True,
+        module_drop_prob=module_drop_prob,
+        elastic_training=True,
+        matryoshka_expert_tiers=(0, 2, 4, 8),
+        gamma_init=0.35,
+    )
+    mod = ZipfianTieredMoEEngram(cfg, anchor_layer=15, own_tier1=True)
+    jitter_vec = _configure_boundary_router(mod, top_k=2)
+    mod.train()
+
+    bsz, seq_len = 2, 8
+    e_ngram = torch.zeros((bsz, seq_len, cfg.tier1_dim), dtype=torch.float32)
+
+    # Exercise multiple random Matryoshka `(N_user, K_eff)` draws (including 0, 2, 4, 8) under recompute jitter
+    seen_pairs: set[tuple[int, int]] = set()
+    for step in range(16):
+        torch.manual_seed(4000 + step)
+        h = torch.randn((bsz, seq_len, cfg.d_model)) * 0.25
+        h[:, 0, 0] = 1e-5
+        h[:, 0, 2] = 0.0
+        h[:, 1, 1] = 1e-5
+        h[:, 1, 2] = 1.0
+        h[:, 2:, 2] = 0.0
+        h.requires_grad_(True)
+
+        def _fn(x: torch.Tensor) -> torch.Tensor:
+            if _in_backward():
+                x = x + jitter_vec.to(device=x.device, dtype=x.dtype)
+            return mod(x, e_ngram=e_ngram, pass_idx=0)
+
+        out = checkpoint(_fn, h, use_reentrant=False)
+        assert mod._last_route is not None
+        seen_pairs.add((mod._last_route.active_experts, mod._last_route.active_top_k))
+        assert len(mod._ckpt_route_stack.get(0, ())) == 1
+
+        out.square().sum().backward()
+        assert not mod._ckpt_route_stack
+        assert h.grad is not None and torch.isfinite(h.grad).all()
+        for p in mod.parameters():
+            if p.grad is not None:
+                assert torch.isfinite(p.grad).all()
+        mod.zero_grad(set_to_none=True)
+
+    assert len(seen_pairs) >= 3, f"expected diverse elastic Matryoshka slices, saw {seen_pairs}"
+
+
+def test_looped_d2_checkpoint_engram_mount_jitter_replay_cleanup_and_invariants():
+    from torch.utils.checkpoint import CheckpointError
+
+    from qloop.memory.engram import _in_backward
+
+    torch.manual_seed(5050)
+    model = build_toy(seed=7)
+    spec = LoopSpec(
+        prelude_end=4,
+        core_end=12,
+        num_passes=2,
+        target_virtual_layers=24,
+        gate_init=0.25,
+        checkpoint=True,
+        checkpoint_every=1,
+        checkpoint_coda=True,
+    )
+    ctl = apply_loop(model, spec)
+    for p in model.parameters():
+        p.requires_grad_(False)
+    sha_before = sha256_frozen_experts(model, include_shared=False)
+
+    probe_ids = torch.randint(4, 90, (2, 12))
+    model.eval()
+    anchor_layers = (2, 7, 11)  # prelude L2 + core L7, L11
+    captured_h: dict[int, torch.Tensor] = {}
+    cap_hooks = []
+    for lyr in anchor_layers:
+        def _cap(_m: torch.nn.Module, _i: tuple[object, ...], out: object, _lyr: int = lyr) -> None:
+            t = out[0] if isinstance(out, tuple) else out
+            assert isinstance(t, torch.Tensor)
+            captured_h[_lyr] = t.detach().clone()
+
+        cap_hooks.append(ctl._orig["layers"][lyr].register_forward_hook(_cap))
+    with torch.no_grad():
+        base_logits_d2 = model(input_ids=probe_ids).logits.detach().clone()
+    for ch in cap_hooks:
+        ch.remove()
+
+    # Register a 1-ULP-style backward-only jitter hook BEFORE `install_engram` on anchor physical layers
+    # (simulating CUDA `Qwen3_5MoeExperts` `index_add_` nondeterminism immediately before Engram's hook).
+    jitter_fired: dict[int, int] = {lyr: 0 for lyr in anchor_layers}
+    jitter_hooks = []
+
+    def _make_bwd_jitter_hook(lyr: int):
+        def _hook(_mod: torch.nn.Module, _inp: tuple[object, ...], out: object) -> object:
+            if not _in_backward():
+                return None
+            jitter_fired[lyr] += 1
+            is_tuple = isinstance(out, tuple)
+            h = out[0] if is_tuple else out
+            assert isinstance(h, torch.Tensor)
+            delta = torch.zeros_like(h)
+            delta[..., 0] = -2e-4
+            h_jit = h + delta
+            return (h_jit, *out[1:]) if is_tuple else h_jit
+
+        return _hook
+
+    for lyr in anchor_layers:
+        jitter_hooks.append(ctl._orig["layers"][lyr].register_forward_hook(_make_bwd_jitter_hook(lyr)))
+
+    try:
+        mgr = install_engram(
+            model,
+            {
+                "enabled": True,
+                "preset": "lora_matched",
+                "anchor_layers": list(anchor_layers),
+                "num_passes": 2,
+                "coda_start": spec.core_end,
+                "num_experts": 8,
+                "top_k": 2,
+                "moe_intermediate_size": 16,
+                "shared_intermediate_size": 16,
+                "tier1a_buckets": 64,
+                "tier1b_buckets": 128,
+                "tier1_dim": 16,
+                "router_threshold": 0.25,
+                "use_aux_free_balance": True,
+                "module_drop_prob": 0.0,
+                "elastic_training": False,
+                "gamma_init": 0.0,
+            },
+            loop_spec=spec,
+            loop_controller=ctl,
+        )
+        for p in mgr.bank.parameters():
+            p.requires_grad_(True)
+
+        # Calibrate each anchor's router right onto token 0's real dim-0 activation so `-2e-4` jitter flips
+        # a real top-k routing boundary on the looped `d=2` backbone!
+        with torch.no_grad():
+            for lyr in anchor_layers:
+                anc = mgr.bank.anchor(lyr)
+                h0_val = float(captured_h[lyr][0, 0, 0].item())
+                anc.router.weight.zero_()
+                anc.router.bias.fill_(-6.0)
+                anc.router.bias[0] = 1.5
+                # Tie between expert 1 (`+(x - (h0_val - 1e-4))`) and expert 2 (`-(x - (h0_val - 1e-4))`):
+                # At forward `x = h0_val`, expert 1 wins by `+2e-4`; after `-2e-4` jitter, expert 2 wins by `+2e-4`!
+                pivot = h0_val - 1e-4
+                anc.router.weight[1, 0] = 1.0
+                anc.router.bias[1] = 0.5 - pivot
+                anc.router.weight[2, 0] = -1.0
+                anc.router.bias[2] = 0.5 + pivot
+                anc.router_load_bias.zero_()
+
+        # 1. Step-0 exact bit-identity (`gamma == 0.0` -> `torch.equal`) + `sha256_frozen_experts` invariance
+        model.eval()
+        with torch.no_grad():
+            step0_logits = model(input_ids=probe_ids).logits
+        assert torch.equal(step0_logits, base_logits_d2)
+        assert sha256_frozen_experts(model, include_shared=False) == sha_before
+        for lyr in anchor_layers:
+            assert not mgr.bank.anchor(lyr)._ckpt_route_stack
+
+        # 2. Negative control: prove clearing replay cache on looped `d=2` triggers `CheckpointError` under jitter!
+        model.train()
+        out_neg = model(input_ids=probe_ids, labels=probe_ids)
+        mgr.bank.clear_checkpoint_cache()
+        with pytest.raises(CheckpointError):
+            out_neg.loss.backward()
+        model.zero_grad(set_to_none=True)
+        for lyr in anchor_layers:
+            jitter_fired[lyr] = 0
+
+        # 3. Full Step-0 (`gamma == 0.0`) train forward+backward under d=2 checkpointing + backward jitter
+        out0 = model(input_ids=probe_ids, labels=probe_ids)
+        # Forward stashed 1 entry on prelude L2 (`pass_idx=0`), and 1 entry each on core L7/L11 (`pass_idx=0, 1`)
+        assert len(mgr.bank.anchor(2)._ckpt_route_stack.get(0, ())) == 1
+        for core_lyr in (7, 11):
+            assert len(mgr.bank.anchor(core_lyr)._ckpt_route_stack.get(0, ())) == 1
+            assert len(mgr.bank.anchor(core_lyr)._ckpt_route_stack.get(1, ())) == 1
+
+        # Snapshot forward `_last_route` to verify backward recomputation does NOT clobber it!
+        fwd_routes_before_bwd = {
+            lyr: (
+                mgr.bank.anchor(lyr)._last_route.top_indices.clone(),
+                mgr.bank.anchor(lyr)._last_route.top_weights.clone(),
+            )
+            for lyr in anchor_layers
+            if mgr.bank.anchor(lyr)._last_route is not None
+        }
+        assert len(fwd_routes_before_bwd) == len(anchor_layers)
+
+        out0.loss.backward()
+
+        # Backward jitter hook ran on prelude L2 (1x) and core L7/L11 (2x each: Pass 2 + Pass 1)
+        assert jitter_fired[2] == 1
+        assert jitter_fired[7] == 2
+        assert jitter_fired[11] == 2
+
+        # All checkpoint route stacks completely drained after backward
+        for lyr in anchor_layers:
+            assert not mgr.bank.anchor(lyr)._ckpt_route_stack, f"L{lyr} stack leaked after backward"
+
+        # Forward `_last_route` preserved bit-exact (not clobbered by Pass 1 recomputation!)
+        for lyr, (exp_idx, exp_w) in fwd_routes_before_bwd.items():
+            cur_ro = mgr.bank.anchor(lyr)._last_route
+            assert cur_ro is not None
+            assert torch.equal(cur_ro.top_indices, exp_idx)
+            assert torch.equal(cur_ro.top_weights, exp_w)
+
+        # Finite non-zero gradients on Step-0 `gamma` across prelude (pass 0) and core (pass 0 & pass 1)
+        for core_lyr in (7, 11):
+            g = mgr.bank.anchor(core_lyr).gamma.grad
+            assert g is not None and torch.isfinite(g).all()
+            assert abs(float(g[0].item())) > 0.0 and abs(float(g[1].item())) > 0.0
+        g2 = mgr.bank.anchor(2).gamma.grad
+        assert g2 is not None and torch.isfinite(g2).all() and abs(float(g2[0].item())) > 0.0
+
+        # 4. Active non-zero `gamma` forward+backward also succeeds cleanly with jitter
+        model.zero_grad(set_to_none=True)
+        with torch.no_grad():
+            for lyr in anchor_layers:
+                mgr.bank.anchor(lyr).gamma.fill_(0.25)
+        out1 = model(input_ids=probe_ids, labels=probe_ids)
+        out1.loss.backward()
+        for lyr in anchor_layers:
+            assert not mgr.bank.anchor(lyr)._ckpt_route_stack
+        assert sha256_frozen_experts(model, include_shared=False) == sha_before
+
+        # 5. Skipped backward cleanup: `release_graph()`, next-forward `_text_model_pre_hook`, and `remove()`
+        _ = model(input_ids=probe_ids)
+        assert any(mgr.bank.anchor(lyr)._ckpt_route_stack for lyr in anchor_layers)
+        mgr.release_graph()
+        for lyr in anchor_layers:
+            assert not mgr.bank.anchor(lyr)._ckpt_route_stack
+
+        # Skipped backward without `release_graph()` is also cleaned before the next forward (no stale accumulation)
+        _ = model(input_ids=probe_ids)
+        _ = model(input_ids=probe_ids)
+        assert len(mgr.bank.anchor(2)._ckpt_route_stack.get(0, ())) == 1
+        assert len(mgr.bank.anchor(7)._ckpt_route_stack.get(0, ())) == 1
+        assert len(mgr.bank.anchor(7)._ckpt_route_stack.get(1, ())) == 1
+
+        # `remove()` clears checkpoint cache cleanly
+        mgr.remove()
+        for lyr in anchor_layers:
+            assert not mgr.bank.anchor(lyr)._ckpt_route_stack
+        assert sha256_frozen_experts(model, include_shared=False) == sha_before
+    finally:
+        for h in jitter_hooks:
+            h.remove()

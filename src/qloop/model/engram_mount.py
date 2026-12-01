@@ -266,6 +266,7 @@ class EngramMountManager:
         self._visit_counts.clear()
         self._last_pass_by_layer.clear()
         self._pass_stack_by_layer.clear()
+        self.bank.clear_checkpoint_cache()
 
     def _text_model_post_hook(self, _mod: nn.Module, _args: tuple[Any, ...], _out: Any) -> None:
         if _in_backward():
@@ -306,6 +307,7 @@ class EngramMountManager:
     def release_graph(self) -> None:
         """Drop any cached autograd-connected `e_ngram` reference (e.g. if backward is skipped)."""
         self._cached_e_ngram = None
+        self.bank.clear_checkpoint_cache()
 
     def _resolve_pass_idx(self, layer_idx: int) -> int:
         ctl = self._loop_controller
@@ -420,6 +422,7 @@ class EngramMountManager:
         self._visit_counts.clear()
         self._last_pass_by_layer.clear()
         self._pass_stack_by_layer.clear()
+        self.bank.clear_checkpoint_cache()
         tm = self.parts.text_model
         if getattr(tm, "engram", None) is self.bank:
             delattr(tm, "engram")

@@ -83,6 +83,39 @@ NVFP4_EFFECTIVE_BYTES_PER_PARAM = 0.5625  # 4-bit weights + FP8/FP16 micro-block
 BF16_DTYPE_BYTES = 2
 
 
+def _in_backward() -> bool:
+    fn = getattr(torch._C, "_current_graph_task_id", None)
+    return fn is not None and fn() != -1
+
+
+def _is_compiling() -> bool:
+    compiler = getattr(torch, "compiler", None)
+    fn = getattr(compiler, "is_compiling", None) if compiler is not None else None
+    return bool(fn()) if callable(fn) else False
+
+
+def _in_checkpoint_region() -> bool:
+    """Return True when inside a `torch.utils.checkpoint(..., use_reentrant=False)` region."""
+    if _is_compiling():
+        return False
+    autograd_c = getattr(torch._C, "_autograd", None)
+    fn = getattr(autograd_c, "_top_saved_tensors_default_hooks", None) if autograd_c is not None else None
+    if not callable(fn):
+        return False
+    try:
+        hooks = fn(False)
+    except Exception:
+        return False
+    if not hooks:
+        return False
+    pack_hook = hooks[0]
+    if pack_hook is None:
+        return False
+    mod = getattr(pack_hook, "__module__", "") or ""
+    qual = getattr(pack_hook, "__qualname__", "") or ""
+    return "checkpoint" in mod or "_checkpoint_hook" in qual or "_recomputation_hook" in qual
+
+
 def signed_sqrt(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     """Smooth odd-symmetric signed square-root `x / (x^2 + eps^2)^(1/4) ~ sign(x) * sqrt(|x|)`.
 
@@ -835,6 +868,19 @@ class EngramRouteOutput:
 
 
 @dataclass
+class _CkptRouteDecision:
+    """Detached discrete routing decisions captured during checkpoint forward for exact backward replay."""
+
+    shape: tuple[int, int]
+    n_user: int
+    k_eff: int
+    active_thresh_mask: torch.Tensor  # [B, T, n_user] bool, detached
+    top_idx: torch.Tensor             # [B, T, k_eff] long, detached
+    dispatch_mask: torch.Tensor       # [B, T, k_eff] bool, detached
+    module_keep_mask: torch.Tensor | None = None  # [B, 1, 1] bool, detached
+
+
+@dataclass
 class EngramForwardAux:
     """Optional auxiliary diagnostics returned when `forward(..., return_aux=True)`."""
 
@@ -958,6 +1004,7 @@ class ZipfianTieredMoEEngram(nn.Module):
         # Per-pass rolling conv1d / N-gram streaming caches & detached last-route telemetry (non-persistent)
         self._conv_states: dict[int, EngramConvState] = {}
         self._last_route: EngramRouteOutput | None = None
+        self._ckpt_route_stack: dict[int, list[_CkptRouteDecision]] = {}
 
         self._init_weights()
 
@@ -1006,6 +1053,26 @@ class ZipfianTieredMoEEngram(nn.Module):
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
         self._conv_states.clear()
+        self._ckpt_route_stack.clear()
+
+    def clear_checkpoint_cache(self, pass_idx: int | None = None) -> None:
+        """Clear cached checkpoint routing replay decisions."""
+        if pass_idx is None:
+            self._ckpt_route_stack.clear()
+        else:
+            self._ckpt_route_stack.pop(int(pass_idx), None)
+
+    def _pop_ckpt_route_decision(self, pass_idx: int, shape: tuple[int, int]) -> _CkptRouteDecision | None:
+        stack = self._ckpt_route_stack.get(pass_idx)
+        if not stack:
+            return None
+        for idx in range(len(stack) - 1, -1, -1):
+            if stack[idx].shape == shape:
+                dec = stack.pop(idx)
+                if not stack:
+                    self._ckpt_route_stack.pop(pass_idx, None)
+                return dec
+        return None
 
     def conv_state_bytes(self, batch_size: int = 1, dtype_bytes: int = BF16_DTYPE_BYTES) -> int:
         """Exact `conv1d(k=4)` rolling state footprint (`12 KiB/anchor` at `d_model=2048, bf16`)."""
@@ -1273,25 +1340,21 @@ class ZipfianTieredMoEEngram(nn.Module):
             raise ValueError(f"active_top_k must be in [0, {self.config.num_experts}], got {k_req}")
         return n_user, min(k_req, n_user)
 
-    def route(
+    def _route_with_masks(
         self,
         x_route: torch.Tensor,
         *,
         active_experts: int | None = None,
         active_top_k: int | None = None,
-    ) -> EngramRouteOutput:
-        """Shield 5 — Independent Sigmoid + Positive Null Sink (`s_null > 0`) + Matryoshka Prefix Slice.
-
-        For `i in [0, N_user)`:
-          `s_i = sigmoid(w_i^T x_route + b_i) * I(s_i > tau)`
-          `s_null = softplus(s_null_raw) + eps > 0`
-          `g_hat_j = s_j / (sum_{i in top_k(active)} s_i + s_null)`
-        Guarantees `0 <= sum_j g_hat_j < 1` for every `(N_user, active_top_k)` and exact `0.0`
-        when `N_user == 0`, `active_top_k == 0`, or all `s_i <= tau` (zero NaN/div-by-zero).
-        """
+        _replay_decision: _CkptRouteDecision | None = None,
+    ) -> tuple[EngramRouteOutput, torch.Tensor]:
         xw = upcast(x_route)
         bsz, seq_len, _ = xw.shape
-        n_user, k_eff = self._resolve_elastic_slice(active_experts, active_top_k)
+        if _replay_decision is not None:
+            n_user = int(_replay_decision.n_user)
+            k_eff = int(_replay_decision.k_eff)
+        else:
+            n_user, k_eff = self._resolve_elastic_slice(active_experts, active_top_k)
 
         s_null = F.softplus(self.s_null_raw.to(device=xw.device, dtype=xw.dtype)) + self.config.null_sink_eps
 
@@ -1300,6 +1363,7 @@ class ZipfianTieredMoEEngram(nn.Module):
             empty_w = torch.empty((bsz, seq_len, 0), dtype=xw.dtype, device=xw.device)
             full_w = torch.zeros((bsz, seq_len, n_user), dtype=xw.dtype, device=xw.device)
             total_gate = torch.zeros((bsz, seq_len, 1), dtype=xw.dtype, device=xw.device)
+            active_thresh_mask = torch.zeros((bsz, seq_len, n_user), dtype=torch.bool, device=xw.device)
             out = EngramRouteOutput(
                 top_indices=empty_idx,
                 top_weights=empty_w,
@@ -1309,36 +1373,41 @@ class ZipfianTieredMoEEngram(nn.Module):
                 active_experts=n_user,
                 active_top_k=k_eff,
             )
-            self._last_route = EngramRouteOutput(
-                top_indices=empty_idx.detach(),
-                top_weights=empty_w.detach(),
-                full_weights=full_w.detach(),
-                total_gate=total_gate.detach(),
-                s_null=s_null.detach(),
-                active_experts=n_user,
-                active_top_k=k_eff,
-            )
-            return out
+            if not _in_backward():
+                self._last_route = EngramRouteOutput(
+                    top_indices=empty_idx.detach(),
+                    top_weights=empty_w.detach(),
+                    full_weights=full_w.detach(),
+                    total_gate=total_gate.detach(),
+                    s_null=s_null.detach(),
+                    active_experts=n_user,
+                    active_top_k=k_eff,
+                )
+            return out, active_thresh_mask
 
         w_r = self.router.weight[:n_user].to(device=xw.device, dtype=xw.dtype)
         b_r = self.router.bias[:n_user].to(device=xw.device, dtype=xw.dtype)
         probs = torch.sigmoid(F.linear(xw, w_r, b_r))  # [B, T, N_user]
-        s_thresh = torch.where(probs > self.config.router_threshold, probs, torch.zeros_like(probs))
-
-        if self.config.use_aux_free_balance:
-            with torch.no_grad():
-                bias_slice = self.router_load_bias[:n_user].to(device=xw.device, dtype=xw.dtype)
-                active_mask = s_thresh > 0.0
-                # Ensure strictly active entries (`s_thresh > 0`) always outrank inactive zeroed entries
-                # even when `bias_slice < 0`, while NEVER adding bias to zeroed `s_i <= tau` entries.
-                inactive_floor = (
-                    torch.minimum(torch.zeros((), device=xw.device, dtype=xw.dtype), bias_slice.min()) - 1.0
-                )
-                sel_scores = torch.where(active_mask, s_thresh.detach() + bias_slice, inactive_floor)
-                top_idx = torch.topk(sel_scores, k=k_eff, dim=-1).indices
-            top_vals = s_thresh.gather(-1, top_idx)
+        if _replay_decision is not None:
+            active_thresh_mask = _replay_decision.active_thresh_mask.to(device=xw.device, dtype=torch.bool)
+            s_thresh = torch.where(active_thresh_mask, probs, torch.zeros_like(probs))
+            top_idx = _replay_decision.top_idx.to(device=xw.device, dtype=torch.long)
         else:
-            top_vals, top_idx = torch.topk(s_thresh, k=k_eff, dim=-1)  # [B, T, k_eff]
+            active_thresh_mask = (probs > self.config.router_threshold).detach()
+            s_thresh = torch.where(active_thresh_mask, probs, torch.zeros_like(probs))
+            with torch.no_grad():
+                if self.config.use_aux_free_balance:
+                    bias_slice = self.router_load_bias[:n_user].to(device=xw.device, dtype=xw.dtype)
+                    # Ensure strictly active entries (`s_thresh > 0`) always outrank inactive zeroed entries
+                    # even when `bias_slice < 0`, while NEVER adding bias to zeroed `s_i <= tau` entries.
+                    inactive_floor = (
+                        torch.minimum(torch.zeros((), device=xw.device, dtype=xw.dtype), bias_slice.min()) - 1.0
+                    )
+                    sel_scores = torch.where(active_thresh_mask, s_thresh.detach() + bias_slice, inactive_floor)
+                    top_idx = torch.topk(sel_scores, k=k_eff, dim=-1).indices
+                else:
+                    top_idx = torch.topk(s_thresh.detach(), k=k_eff, dim=-1).indices
+        top_vals = s_thresh.gather(-1, top_idx)
 
         active_sum = top_vals.sum(dim=-1, keepdim=True)
         denom = active_sum + s_null  # strictly >= s_null > 0
@@ -1357,14 +1426,40 @@ class ZipfianTieredMoEEngram(nn.Module):
             active_experts=n_user,
             active_top_k=k_eff,
         )
-        self._last_route = EngramRouteOutput(
-            top_indices=top_idx.detach(),
-            top_weights=top_weights.detach(),
-            full_weights=full_weights.detach(),
-            total_gate=total_gate.detach(),
-            s_null=s_null.detach(),
-            active_experts=n_user,
-            active_top_k=k_eff,
+        if not _in_backward():
+            self._last_route = EngramRouteOutput(
+                top_indices=top_idx.detach(),
+                top_weights=top_weights.detach(),
+                full_weights=full_weights.detach(),
+                total_gate=total_gate.detach(),
+                s_null=s_null.detach(),
+                active_experts=n_user,
+                active_top_k=k_eff,
+            )
+        return out, active_thresh_mask
+
+    def route(
+        self,
+        x_route: torch.Tensor,
+        *,
+        active_experts: int | None = None,
+        active_top_k: int | None = None,
+        _replay_decision: _CkptRouteDecision | None = None,
+    ) -> EngramRouteOutput:
+        """Shield 5 — Independent Sigmoid + Positive Null Sink (`s_null > 0`) + Matryoshka Prefix Slice.
+
+        For `i in [0, N_user)`:
+          `s_i = sigmoid(w_i^T x_route + b_i) * I(s_i > tau)`
+          `s_null = softplus(s_null_raw) + eps > 0`
+          `g_hat_j = s_j / (sum_{i in top_k(active)} s_i + s_null)`
+        Guarantees `0 <= sum_j g_hat_j < 1` for every `(N_user, active_top_k)` and exact `0.0`
+        when `N_user == 0`, `active_top_k == 0`, or all `s_i <= tau` (zero NaN/div-by-zero).
+        """
+        out, _ = self._route_with_masks(
+            x_route,
+            active_experts=active_experts,
+            active_top_k=active_top_k,
+            _replay_decision=_replay_decision,
         )
         return out
 
@@ -1408,6 +1503,8 @@ class ZipfianTieredMoEEngram(nn.Module):
         x_in: torch.Tensor,
         top_idx: torch.Tensor,
         top_weights: torch.Tensor,
+        *,
+        dispatch_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Sparse active-only SwiGLU dispatch touching strictly experts selected with `weight > 0`."""
         bsz, seq_len, d_model = x_in.shape
@@ -1419,7 +1516,10 @@ class ZipfianTieredMoEEngram(nn.Module):
 
         idx_flat = top_idx.reshape(bsz * seq_len, -1)
         w_flat = top_weights.reshape(bsz * seq_len, -1)
-        active_mask = w_flat > 0.0
+        if dispatch_mask is not None:
+            active_mask = dispatch_mask.to(device=w_flat.device, dtype=torch.bool).reshape(bsz * seq_len, -1)
+        else:
+            active_mask = w_flat > 0.0
         if not bool(active_mask.any()):
             return out_flat.view(bsz, seq_len, d_model)
 
@@ -1646,11 +1746,30 @@ class ZipfianTieredMoEEngram(nn.Module):
         )
 
         # Shield 5: Independent Sigmoid + Positive Null Sink + Matryoshka Prefix Slicing
-        moe_in = h_work + lex_feat
-        route_out = self.route(moe_in, active_experts=active_experts, active_top_k=active_top_k)
+        in_bwd = _in_backward()
+        in_ckpt = _in_checkpoint_region()
+        replay_dec = self._pop_ckpt_route_decision(p_idx, (bsz, seq_len)) if in_bwd else None
 
-        routed_out = self._run_routed_experts(moe_in, route_out.top_indices, route_out.top_weights)
-        if route_out.active_experts > 0 and bool((route_out.total_gate > 0.0).any()):
+        moe_in = h_work + lex_feat
+        route_out, active_thresh_mask = self._route_with_masks(
+            moe_in,
+            active_experts=active_experts,
+            active_top_k=active_top_k,
+            _replay_decision=replay_dec,
+        )
+        dispatch_mask = (
+            replay_dec.dispatch_mask.to(device=h_work.device, dtype=torch.bool)
+            if replay_dec is not None
+            else (route_out.top_weights > 0.0).detach()
+        )
+
+        routed_out = self._run_routed_experts(
+            moe_in,
+            route_out.top_indices,
+            route_out.top_weights,
+            dispatch_mask=dispatch_mask,
+        )
+        if route_out.active_experts > 0 and bool(dispatch_mask.any()):
             shared_out = self._run_shared_expert(moe_in)
             moe_out = routed_out + route_out.total_gate * (shared_out + lex_feat)
         else:
@@ -1696,7 +1815,9 @@ class ZipfianTieredMoEEngram(nn.Module):
         delta = torch.where(active_pos_mask.unsqueeze(-1), delta, torch.zeros_like(delta))
 
         # Shield 5 (CE_off guard): Whole-module dropout during training (or forced drop for ablation)
-        if force_module_drop is True:
+        if replay_dec is not None and replay_dec.module_keep_mask is not None:
+            module_keep_mask = replay_dec.module_keep_mask.to(device=h_work.device, dtype=torch.bool)
+        elif force_module_drop is True:
             module_keep_mask = torch.zeros((bsz, 1, 1), dtype=torch.bool, device=h_work.device)
         elif force_module_drop is False or not self.training or self.config.module_drop_prob <= 0.0:
             module_keep_mask = torch.ones((bsz, 1, 1), dtype=torch.bool, device=h_work.device)
@@ -1705,6 +1826,19 @@ class ZipfianTieredMoEEngram(nn.Module):
         else:
             module_keep_mask = torch.rand((bsz, 1, 1), device=h_work.device) >= self.config.module_drop_prob
         delta = torch.where(module_keep_mask, delta, torch.zeros_like(delta))
+
+        if not in_bwd and in_ckpt and torch.is_grad_enabled():
+            self._ckpt_route_stack.setdefault(p_idx, []).append(
+                _CkptRouteDecision(
+                    shape=(bsz, seq_len),
+                    n_user=route_out.active_experts,
+                    k_eff=route_out.active_top_k,
+                    active_thresh_mask=active_thresh_mask.detach(),
+                    top_idx=route_out.top_indices.detach(),
+                    dispatch_mask=dispatch_mask.detach(),
+                    module_keep_mask=module_keep_mask.detach(),
+                )
+            )
 
         # Normalize `-0.0` to `+0.0` so `torch.equal` and bit-exact checks are clean
         delta = delta + 0.0
@@ -1850,6 +1984,15 @@ class AnchoredMoEEngramBank(nn.Module):
         for mod in self.anchors.values():
             anchor: ZipfianTieredMoEEngram = mod  # type: ignore[assignment]
             anchor.reset_conv_state(pass_idx=pass_idx)
+
+    def clear_checkpoint_cache(self, layer_idx: int | None = None, *, pass_idx: int | None = None) -> None:
+        """Clear cached checkpoint routing replay decisions across one or all anchors."""
+        if layer_idx is not None:
+            self.anchor(layer_idx).clear_checkpoint_cache(pass_idx=pass_idx)
+            return
+        for mod in self.anchors.values():
+            anchor: ZipfianTieredMoEEngram = mod  # type: ignore[assignment]
+            anchor.clear_checkpoint_cache(pass_idx=pass_idx)
 
     @torch.no_grad()
     def rollback_conv_state(

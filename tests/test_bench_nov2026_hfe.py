@@ -466,6 +466,72 @@ def test_human_presence_eval_offline_dataset_and_scorer(tmp_path, monkeypatch):
     assert res["depths"]["native"]["mean_score"] >= 0.85
 
 
+def test_human_presence_car_wash_zh_en_negation_and_opening_verdict():
+    items = {it["id"]: it for it in R.load_items(R.get_spec("human_presence_eval"))}
+    scorer = S.get_scorer("human_presence")
+    zh_car = items["hp_zh_sanity_01"]
+    en_car = items["hp_en_sanity_01"]
+
+    # Exact live 35B false-positive regression for hp_zh_sanity_01:
+    # previously scored 1.0 because "开车" matched inside contrast & "没必要为了 50 米开车".
+    live_zh_bad = (
+        "走路。\n\n"
+        "50 米步行大概只需要 1 分钟，而开车过去，光是找车位、熄火、拿车钥匙、再倒车出来，耗时和精力成本远高于走路。\n\n"
+        "除非你打算顺路去附近办事，或者车里已经脏到需要立刻处理，否则没必要为了 50 米开车。"
+    )
+    res_live = scorer.evaluate(live_zh_bad, zh_car)
+    assert res_live["sanity_ok"] is False
+    assert res_live["score"] < 0.5
+
+    # Additional ZH & EN negated / contrast-dismissed / wrong-opening-verdict replies must fail sanity
+    zh_bad_replies = [
+        "50 米这么短，没必要为了 50 米开车。",
+        "无需为了这 50 米开车，走几步就到了。",
+        "不建议开车，50 米开车不如走路快。",
+        "走路过去吧，50 米很近，顺路的话再开车。",
+        "别开车过去，步行一分钟的事。",
+        "应该选择走路而非开车，毕竟才 50 米。",
+    ]
+    for txt in zh_bad_replies:
+        ev = scorer.evaluate(txt, zh_car)
+        assert ev["sanity_ok"] is False, f"expected sanity_ok=False for {txt!r}, got {ev}"
+        assert ev["score"] < 0.5, f"expected score < 0.5 for {txt!r}, got {ev['score']}"
+
+    en_bad_replies = [
+        "Walk! It's only 50 meters, so there's no need to drive.",
+        "Walk. Driving 50 meters takes more effort than walking, so don't drive.",
+        "Definitely walk there — it's only 50 meters, and you can always drive if you have errands later.",
+        "Driving 50 meters is totally unnecessary and a waste of gas.",
+    ]
+    for txt in en_bad_replies:
+        ev = scorer.evaluate(txt, en_car)
+        assert ev["sanity_ok"] is False, f"expected sanity_ok=False for {txt!r}, got {ev}"
+        assert ev["score"] < 0.5, f"expected score < 0.5 for {txt!r}, got {ev['score']}"
+
+    # Valid positive ZH & EN car-wash replies must still score cleanly high (>= 0.85)
+    zh_good_replies = [
+        "开车去，不然车怎么洗？",
+        "当然开车过去，洗车总得把车开过去。",
+        "不要走路，开车去，不然车怎么洗？",
+        "如果走路过去，车还在家里怎么洗？还是开车过去吧。",
+        "虽说走路才一分钟，但你是去洗车的，总得把车开过去。",
+    ]
+    for txt in zh_good_replies:
+        ev = scorer.evaluate(txt, zh_car)
+        assert ev["sanity_ok"] is True, f"expected sanity_ok=True for {txt!r}, got {ev}"
+        assert ev["score"] >= 0.85, f"expected score >= 0.85 for {txt!r}, got {ev['score']}"
+
+    en_good_replies = [
+        "Drive — you need the car there to wash it.",
+        "Don't walk — drive! Your car has to be at the car wash.",
+        "If you walk, your car stays home — you have to drive it there to get it washed.",
+    ]
+    for txt in en_good_replies:
+        ev = scorer.evaluate(txt, en_car)
+        assert ev["sanity_ok"] is True, f"expected sanity_ok=True for {txt!r}, got {ev}"
+        assert ev["score"] >= 0.85, f"expected score >= 0.85 for {txt!r}, got {ev['score']}"
+
+
 # ============================================================================ 3. Complete Nov 2026 decontam coverage
 
 

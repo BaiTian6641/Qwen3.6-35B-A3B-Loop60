@@ -197,155 +197,170 @@ class Stack:
         n_pruned = 0
         n_dropped_loop = 0
         carried_shared_expert = False
-        with torch.no_grad():
-            for n, t in saved.items():
-                if n in lookup:
-                    p = lookup[n]
-                    t_use = t
-                    if p.shape != t.shape:
+        prev_passthrough = dict(self.passthrough_tensors)
+        try:
+            with torch.no_grad():
+                for n, t in saved.items():
+                    if n in lookup:
+                        p = lookup[n]
+                        t_use = t
+                        if p.shape != t.shape:
+                            if (
+                                not strict
+                                and n.startswith("loop_adapters.")
+                                and t.ndim == p.ndim
+                                and t.shape[1:] == p.shape[1:]
+                                and t.shape[0] > p.shape[0]
+                            ):
+                                t_use = t[: p.shape[0]]
+                                log.info(
+                                    "sliced loop_adapters param %s from %s -> %s",
+                                    n,
+                                    tuple(t.shape),
+                                    tuple(p.shape),
+                                )
+                            else:
+                                raise RuntimeError(
+                                    f"shape mismatch for {n}: model {tuple(p.shape)} vs ckpt {tuple(t.shape)}"
+                                )
+                        p.copy_(t_use.to(p.device, p.dtype))
+                        if n in self.named_trainable:
+                            n_train += 1
+                        else:
+                            self.carried_params[n] = p
+                            if _is_expert_param_path(n, include_shared=True) and not _is_expert_param_path(
+                                n, include_shared=False
+                            ):
+                                carried_shared_expert = True
+                    elif n in engram_buffers:
+                        owner, attr, cur_buf = engram_buffers[n]
+                        if attr == "scope_prototypes":
+                            if t.ndim != 2 or t.shape[-1] != cur_buf.shape[-1]:
+                                raise RuntimeError(
+                                    f"shape mismatch for {n}: expected [M, {cur_buf.shape[-1]}], "
+                                    f"got ckpt {tuple(t.shape)}"
+                                )
+                            setattr(owner, attr, t.detach().to(device=cur_buf.device, dtype=cur_buf.dtype).clone())
+                        else:
+                            if cur_buf.shape != t.shape:
+                                raise RuntimeError(
+                                    f"shape mismatch for {n}: model {tuple(cur_buf.shape)} vs ckpt {tuple(t.shape)}"
+                                )
+                            cur_buf.copy_(t.to(device=cur_buf.device, dtype=cur_buf.dtype))
+                        n_buffers += 1
+                    else:
+                        if strict and not self.named_all:
+                            raise RuntimeError(f"checkpoint mismatch: unexpected key {n!r}")
+                        if not strict and self._is_active_subsystem_param(n):
+                            n_pruned += 1
+                            continue
                         if (
                             not strict
-                            and n.startswith("loop_adapters.")
-                            and t.ndim == p.ndim
-                            and t.shape[1:] == p.shape[1:]
-                            and t.shape[0] > p.shape[0]
+                            and drop_inactive_loop_adapters
+                            and self.loop is None
+                            and (n.startswith("loop_adapters.") or ".loop_adapters." in n)
                         ):
-                            t_use = t[: p.shape[0]]
-                            log.info(
-                                "sliced loop_adapters param %s from %s -> %s",
-                                n,
-                                tuple(t.shape),
-                                tuple(p.shape),
-                            )
-                        else:
-                            raise RuntimeError(
-                                f"shape mismatch for {n}: model {tuple(p.shape)} vs ckpt {tuple(t.shape)}"
-                            )
-                    p.copy_(t_use.to(p.device, p.dtype))
-                    if n in self.named_trainable:
-                        n_train += 1
-                    else:
-                        self.carried_params[n] = p
-                        if _is_expert_param_path(n, include_shared=True) and not _is_expert_param_path(
-                            n, include_shared=False
-                        ):
-                            carried_shared_expert = True
-                elif n in engram_buffers:
-                    owner, attr, cur_buf = engram_buffers[n]
-                    if attr == "scope_prototypes":
-                        if t.ndim != 2 or t.shape[-1] != cur_buf.shape[-1]:
-                            raise RuntimeError(
-                                f"shape mismatch for {n}: expected [M, {cur_buf.shape[-1]}], "
-                                f"got ckpt {tuple(t.shape)}"
-                            )
-                        setattr(owner, attr, t.detach().to(device=cur_buf.device, dtype=cur_buf.dtype).clone())
-                    else:
-                        if cur_buf.shape != t.shape:
-                            raise RuntimeError(
-                                f"shape mismatch for {n}: model {tuple(cur_buf.shape)} vs ckpt {tuple(t.shape)}"
-                            )
-                        cur_buf.copy_(t.to(device=cur_buf.device, dtype=cur_buf.dtype))
-                    n_buffers += 1
-                else:
-                    if strict and not self.named_all:
-                        raise RuntimeError(f"checkpoint mismatch: unexpected key {n!r}")
-                    if not strict and self._is_active_subsystem_param(n):
-                        n_pruned += 1
-                        continue
-                    if (
-                        not strict
-                        and drop_inactive_loop_adapters
-                        and self.loop is None
-                        and (n.startswith("loop_adapters.") or ".loop_adapters." in n)
-                    ):
-                        n_dropped_loop += 1
-                        continue
-                    self.passthrough_tensors[n] = t.detach().to("cpu")
+                            n_dropped_loop += 1
+                            continue
+                        self.passthrough_tensors[n] = t.detach().to("cpu")
 
-            if self.loop is not None and self.loop.spec.gate_clamp is not None and not strict:
-                lo, hi = float(self.loop.spec.gate_clamp[0]), float(self.loop.spec.gate_clamp[1])
-                self.loop.adapters.gates.clamp_(lo, hi)
+                if self.loop is not None and self.loop.spec.gate_clamp is not None and not strict:
+                    lo, hi = float(self.loop.spec.gate_clamp[0]), float(self.loop.spec.gate_clamp[1])
+                    self.loop.adapters.gates.clamp_(lo, hi)
 
-        if n_pruned > 0:
-            log.info("skipped %d pruned active-subsystem tensor(s) from checkpoint passthrough", n_pruned)
-        if n_dropped_loop > 0:
-            log.info("dropped %d inactive loop_adapters.* tensor(s) from checkpoint passthrough", n_dropped_loop)
+            if n_pruned > 0:
+                log.info("skipped %d pruned active-subsystem tensor(s) from checkpoint passthrough", n_pruned)
+            if n_dropped_loop > 0:
+                log.info("dropped %d inactive loop_adapters.* tensor(s) from checkpoint passthrough", n_dropped_loop)
 
-        if self.frozen_routed_experts_sha256 is not None:
-            routed_digest = sha256_frozen_experts(self.model, include_shared=False)
-            require(
-                routed_digest == self.frozen_routed_experts_sha256,
-                "frozen routed MoE expert parameters mutated during checkpoint restore",
-                expected=self.frozen_routed_experts_sha256,
-                actual=routed_digest,
+            if self.frozen_routed_experts_sha256 is not None:
+                routed_digest = sha256_frozen_experts(self.model, include_shared=False)
+                require(
+                    routed_digest == self.frozen_routed_experts_sha256,
+                    "frozen routed MoE expert parameters mutated during checkpoint restore",
+                    expected=self.frozen_routed_experts_sha256,
+                    actual=routed_digest,
+                )
+
+            pre_hot, _pre_rank, _pre_grouped = infer_expert_deltas_spec(
+                self.passthrough_tensors,
+                skip=self._folded_experts,
             )
-
-        folded = fold_expert_deltas_state_into_base_(
-            self.model,
-            self.passthrough_tensors,
-            scale=expert_delta_scale,
-            skip=self._folded_experts,
-            warn_non_float=(self.deltas is not None),
-        )
-        self._folded_experts |= folded
-
-        n_attached_experts = 0
-        remaining_hot, inferred_rank, grouped = infer_expert_deltas_spec(
-            self.passthrough_tensors,
-            skip=self._folded_experts,
-        )
-        if remaining_hot and self.deltas is None:
-            alpha = (float(inferred_rank) * float(expert_delta_scale)) if inferred_rank > 0 else None
-            deltas = attach_hot_expert_deltas(
-                self.model,
-                remaining_hot,
-                rank=inferred_rank,
-                alpha=alpha,
+            folded = (
+                fold_expert_deltas_state_into_base_(
+                    self.model,
+                    self.passthrough_tensors,
+                    scale=expert_delta_scale,
+                    skip=self._folded_experts,
+                    warn_non_float=(self.deltas is not None),
+                )
+                if pre_hot
+                else set()
             )
-            try:
-                ref = self.parts.text_model.embed_tokens.weight
-                ddt = torch.float32 if ref.dtype != torch.float64 else ref.dtype
-                deltas.to(device=ref.device, dtype=ddt)
-                to_restore: list[tuple[str, nn.Parameter, torch.Tensor]] = []
-                for (layer, e), parts in grouped.items():
-                    ld = deltas.deltas[f"L{layer}"]
-                    ekey = str(e)
-                    for part, (orig_key, tensor) in parts.items():
-                        pd = getattr(ld, part, None)
-                        require(
-                            isinstance(pd, nn.ParameterDict) and ekey in pd,
-                            f"unexpected expert_deltas part {part!r} for layer {layer} expert {e}",
-                            key=orig_key,
-                        )
-                        p = pd[ekey]
-                        if p.shape != tensor.shape:
-                            raise RuntimeError(
-                                f"shape mismatch for {orig_key}: model {tuple(p.shape)} vs ckpt {tuple(tensor.shape)}"
+            self._folded_experts |= folded
+
+            n_attached_experts = 0
+            remaining_hot, inferred_rank, grouped = (
+                infer_expert_deltas_spec(self.passthrough_tensors, skip=self._folded_experts)
+                if pre_hot
+                else ({}, 0, {})
+            )
+            if remaining_hot and self.deltas is None:
+                alpha = (float(inferred_rank) * float(expert_delta_scale)) if inferred_rank > 0 else None
+                deltas = attach_hot_expert_deltas(
+                    self.model,
+                    remaining_hot,
+                    rank=inferred_rank,
+                    alpha=alpha,
+                )
+                try:
+                    ref = self.parts.text_model.embed_tokens.weight
+                    ddt = torch.float32 if ref.dtype != torch.float64 else ref.dtype
+                    deltas.to(device=ref.device, dtype=ddt)
+                    to_restore: list[tuple[str, nn.Parameter, torch.Tensor]] = []
+                    for (layer, e), parts in grouped.items():
+                        ld = deltas.deltas[f"L{layer}"]
+                        ekey = str(e)
+                        for part, (orig_key, tensor) in parts.items():
+                            pd = getattr(ld, part, None)
+                            require(
+                                isinstance(pd, nn.ParameterDict) and ekey in pd,
+                                f"unexpected expert_deltas part {part!r} for layer {layer} expert {e}",
+                                key=orig_key,
                             )
-                        to_restore.append((orig_key, p, tensor))
-                with torch.no_grad():
-                    for p in deltas.parameters():
-                        p.requires_grad_(False)
-                    for orig_key, p, tensor in to_restore:
-                        p.copy_(tensor.to(device=p.device, dtype=p.dtype))
-                        self.carried_params[orig_key] = p
-                        self.named_all[orig_key] = p
-                        self.passthrough_tensors.pop(orig_key, None)
-            except Exception:
-                deltas.detach()
-                if getattr(self.parts.text_model, "expert_deltas", None) is deltas:
-                    delattr(self.parts.text_model, "expert_deltas")
-                raise
-            self.deltas = deltas
-            self.hot_map = remaining_hot
-            n_attached_experts = sum(len(v) for v in remaining_hot.values())
-            log.info(
-                "attached %d carried hot-expert deltas across %d quantized layer(s) (rank=%s, scale=%g)",
-                n_attached_experts,
-                len(remaining_hot),
-                inferred_rank or "full",
-                deltas.scale,
-            )
+                            p = pd[ekey]
+                            if p.shape != tensor.shape:
+                                raise RuntimeError(
+                                    f"shape mismatch for {orig_key}: model {tuple(p.shape)} "
+                                    f"vs ckpt {tuple(tensor.shape)}"
+                                )
+                            to_restore.append((orig_key, p, tensor))
+                    with torch.no_grad():
+                        for p in deltas.parameters():
+                            p.requires_grad_(False)
+                        for orig_key, p, tensor in to_restore:
+                            p.copy_(tensor.to(device=p.device, dtype=p.dtype))
+                            self.carried_params[orig_key] = p
+                            self.named_all[orig_key] = p
+                            self.passthrough_tensors.pop(orig_key, None)
+                except Exception:
+                    deltas.detach()
+                    if getattr(self.parts.text_model, "expert_deltas", None) is deltas:
+                        delattr(self.parts.text_model, "expert_deltas")
+                    raise
+                self.deltas = deltas
+                self.hot_map = remaining_hot
+                n_attached_experts = sum(len(v) for v in remaining_hot.values())
+                log.info(
+                    "attached %d carried hot-expert deltas across %d quantized layer(s) (rank=%s, scale=%g)",
+                    n_attached_experts,
+                    len(remaining_hot),
+                    inferred_rank or "full",
+                    deltas.scale,
+                )
+        except Exception:
+            self.passthrough_tensors = prev_passthrough
+            raise
         if self.deltas is not None:
             self.deltas.clear_checkpoint_cache()
 

@@ -741,39 +741,37 @@ def test_hot_deltas_looped_d2_checkpoint_replay_jitter_cleanup_and_invariants(ra
 def test_infer_expert_deltas_spec_low_rank_full_rank_skip_and_errors() -> None:
     from qloop.model.experts import infer_expert_deltas_spec
 
+    def _lr_entry(prefix: str, layer: int, expert: int, rank: int = 8) -> dict[str, torch.Tensor]:
+        return {
+            f"{prefix}expert_deltas.deltas.L{layer}.gate_up_A.{expert}": torch.randn(rank, 32),
+            f"{prefix}expert_deltas.deltas.L{layer}.gate_up_B.{expert}": torch.randn(64, rank),
+            f"{prefix}expert_deltas.deltas.L{layer}.down_A.{expert}": torch.randn(rank, 32),
+            f"{prefix}expert_deltas.deltas.L{layer}.down_B.{expert}": torch.randn(32, rank),
+        }
+
     # Empty / unrelated tensors
     assert infer_expert_deltas_spec({}) == ({}, 0, {})
     assert infer_expert_deltas_spec({"loop_adapters.gates": torch.zeros(2)}) == ({}, 0, {})
 
     # Low-rank inference with unsorted layers/experts + multiple key prefixes + skip filtering
-    t_gu_a_12_3 = torch.randn(8, 32)
-    t_gu_b_12_3 = torch.randn(64, 8)
-    t_dn_a_12_3 = torch.randn(8, 32)
-    t_dn_b_12_3 = torch.randn(32, 8)
-    t_gu_a_5_7 = torch.randn(8, 32)
-    t_gu_a_5_1 = torch.randn(8, 32)
+    e_12_3 = _lr_entry("model.language_model.", 12, 3, rank=8)
+    e_5_7 = _lr_entry("model.", 5, 7, rank=8)
+    e_5_1 = _lr_entry("", 5, 1, rank=8)
     params_lr = {
         "loop_adapters.gates": torch.zeros(2),
-        "model.language_model.expert_deltas.deltas.L12.gate_up_A.3": t_gu_a_12_3,
-        "model.language_model.expert_deltas.deltas.L12.gate_up_B.3": t_gu_b_12_3,
-        "model.language_model.expert_deltas.deltas.L12.down_A.3": t_dn_a_12_3,
-        "model.language_model.expert_deltas.deltas.L12.down_B.3": t_dn_b_12_3,
-        "model.expert_deltas.deltas.L5.gate_up_A.7": t_gu_a_5_7,
-        "expert_deltas.deltas.L5.gate_up_A.1": t_gu_a_5_1,
+        **e_12_3,
+        **e_5_7,
+        **e_5_1,
     }
     hot_map, rank, grouped = infer_expert_deltas_spec(params_lr)
     assert list(hot_map.keys()) == [5, 12]
     assert hot_map == {5: [1, 7], 12: [3]}
     assert rank == 8
     assert list(grouped.keys()) == [(5, 1), (5, 7), (12, 3)]
-    assert grouped[(12, 3)]["gate_up_A"] == (
-        "model.language_model.expert_deltas.deltas.L12.gate_up_A.3",
-        t_gu_a_12_3,
-    )
-    assert grouped[(12, 3)]["down_B"] == (
-        "model.language_model.expert_deltas.deltas.L12.down_B.3",
-        t_dn_b_12_3,
-    )
+    k_gu_a_12_3 = "model.language_model.expert_deltas.deltas.L12.gate_up_A.3"
+    k_dn_b_12_3 = "model.language_model.expert_deltas.deltas.L12.down_B.3"
+    assert grouped[(12, 3)]["gate_up_A"] == (k_gu_a_12_3, e_12_3[k_gu_a_12_3])
+    assert grouped[(12, 3)]["down_B"] == (k_dn_b_12_3, e_12_3[k_dn_b_12_3])
 
     # Skip filtering removes both individual experts and emptied layers
     hot_skip, rank_skip, grouped_skip = infer_expert_deltas_spec(params_lr, skip={(12, 3), (5, 1)})
@@ -792,6 +790,32 @@ def test_infer_expert_deltas_spec_low_rank_full_rank_skip_and_errors() -> None:
     assert hot_full == {2: [0], 9: [2]}
     assert rank_full == 0
     assert list(grouped_full.keys()) == [(2, 0), (9, 2)]
+
+    # Incomplete/partial part sets raise ValueError (low-rank & full-rank)
+    with pytest.raises(ValueError, match="incomplete expert_deltas"):
+        infer_expert_deltas_spec({"model.expert_deltas.deltas.L5.gate_up_A.0": torch.randn(8, 32)})
+    with pytest.raises(ValueError, match="incomplete expert_deltas"):
+        infer_expert_deltas_spec({"model.expert_deltas.deltas.L5.gate_up_B.0": torch.randn(64, 8)})
+    with pytest.raises(ValueError, match="incomplete expert_deltas"):
+        infer_expert_deltas_spec(
+            {
+                "model.expert_deltas.deltas.L5.gate_up_A.0": torch.randn(8, 32),
+                "model.expert_deltas.deltas.L5.gate_up_B.0": torch.randn(64, 8),
+            }
+        )
+    with pytest.raises(ValueError, match="incomplete expert_deltas"):
+        infer_expert_deltas_spec({"model.expert_deltas.deltas.L5.gate_up.0": torch.randn(64, 32)})
+    with pytest.raises(ValueError, match="incomplete expert_deltas"):
+        infer_expert_deltas_spec({"model.expert_deltas.deltas.L5.down.0": torch.randn(32, 32)})
+
+    # Duplicate (layer, expert, part) with distinct prefixes raises ValueError
+    with pytest.raises(ValueError, match="duplicate expert_deltas key"):
+        infer_expert_deltas_spec(
+            {
+                **_lr_entry("model.", 5, 0, rank=8),
+                "expert_deltas.deltas.L5.gate_up_A.0": torch.randn(8, 32),
+            }
+        )
 
     # Mixed low ranks raise ValueError
     with pytest.raises(ValueError, match="mixed expert_deltas ranks"):

@@ -891,17 +891,38 @@ def infer_expert_deltas_spec(
                 f"mixed expert_deltas ranks in checkpoint: expected rank={inferred_rank}, "
                 f"got rank={entry_rank} for key {k!r}"
             )
-        grouped_raw.setdefault(pair, {})[part] = (k, t)
+        slot = grouped_raw.setdefault(pair, {})
+        if part in slot:
+            prev_key = slot[part][0]
+            raise ValueError(
+                f"duplicate expert_deltas key for layer {pair[0]} expert {pair[1]} part {part!r}: "
+                f"{prev_key!r} and {k!r}"
+            )
+        slot[part] = (k, t)
 
     if not grouped_raw:
         return {}, 0, {}
+
+    rank = int(inferred_rank or 0)
+    required_parts = (
+        frozenset({"gate_up", "down"})
+        if rank == 0
+        else frozenset({"gate_up_A", "gate_up_B", "down_A", "down_B"})
+    )
+    for (layer, e), parts in sorted(grouped_raw.items()):
+        missing = sorted(required_parts - set(parts))
+        if missing:
+            raise ValueError(
+                f"incomplete expert_deltas for layer {layer} expert {e} (rank={rank}): "
+                f"missing required part(s) {missing} (found {sorted(parts)})"
+            )
 
     layers_map: dict[int, set[int]] = {}
     for layer, e in grouped_raw:
         layers_map.setdefault(layer, set()).add(e)
     hot_map = {layer: sorted(es) for layer, es in sorted(layers_map.items())}
     grouped = {pair: grouped_raw[pair] for pair in sorted(grouped_raw)}
-    return hot_map, int(inferred_rank or 0), grouped
+    return hot_map, rank, grouped
 
 
 @torch.no_grad()

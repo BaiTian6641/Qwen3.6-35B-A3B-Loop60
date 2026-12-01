@@ -930,3 +930,177 @@ def test_float_base_hot_expert_deltas_still_fold_without_attaching(
         got_d2 = folded_stack.model(probe_ids).logits.detach().clone()
     torch.testing.assert_close(got_d1, ref_d1, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(got_d2, ref_d2, rtol=1e-5, atol=1e-5)
+
+
+def test_restore_checkpoint_expert_deltas_error_atomicity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failed `expert_deltas` restores leave zero leaked hooks, `deltas is None`, and unpolluted `passthrough`."""
+    import json
+
+    import qloop.train.stack as stack_mod
+    from qloop.eval.generate import _has_mounted_hot_deltas
+    from qloop.model.experts import physical_layers
+
+    def _hook_snapshot(model: torch.nn.Module, text_model: torch.nn.Module) -> dict[str, Any]:
+        phys, _, _ = physical_layers(model)
+        return {
+            "tm_pre": len(text_model._forward_pre_hooks),
+            "gate_fwd": {idx: len(lyr.mlp.gate._forward_hooks) for idx, lyr in phys},
+            "mlp_pre": {idx: len(lyr.mlp._forward_pre_hooks) for idx, lyr in phys},
+            "mlp_fwd": {idx: len(lyr.mlp._forward_hooks) for idx, lyr in phys},
+        }
+
+    hot = {4: [0, 2], 9: [1]}
+    n_hot = sum(len(v) for v in hot.values())
+    hm_path = tmp_path / "atomicity_hot.json"
+    hm_path.write_text(json.dumps({str(k): v for k, v in hot.items()}), encoding="utf-8")
+
+    train_cfg: dict[str, Any] = {
+        "seed": 7,
+        "stage": "atomicity_esft",
+        "model": {"name": "toy", "dtype": "float32", "device_map": "cpu", "toy": {"seed": 7}},
+        "loop": dict(TOY_LOOP_CFG),
+        "gdn2": {"enabled": False},
+        "hssd": {"enabled": False},
+        "lsa": {"enabled": False},
+        "experts": {"enabled": True, "hot_map_path": str(hm_path), "rank": 8, "alpha": 16.0},
+        "train": {
+            "sha256_frozen_experts": True,
+            "trainable": [],
+            "train_loop_adapters": True,
+            "train_expert_deltas": True,
+            "allowed_groups": ["loop_adapters", "expert_deltas"],
+        },
+    }
+    eval_cfg: dict[str, Any] = {
+        **train_cfg,
+        "experts": {"enabled": False},
+        "train": {
+            "sha256_frozen_experts": True,
+            "trainable": [],
+            "train_loop_adapters": False,
+            "train_expert_deltas": False,
+        },
+    }
+
+    # 1. Float base model: partial expert_deltas must raise and NOT attach or mutate base experts
+    float_trained = build_stack(train_cfg)
+    with torch.no_grad():
+        g_fl = torch.Generator().manual_seed(101)
+        for p in float_trained.named_trainable.values():
+            p.add_(torch.randn(p.shape, generator=g_fl, dtype=p.dtype) * 0.2)
+    float_good = float_trained.checkpoint_params()
+    float_meta = float_trained.describe()
+
+    float_dst = build_stack(eval_cfg)
+    float_sha_before = float_dst.verify_frozen_experts()
+    float_hooks_before = _hook_snapshot(float_dst.model, float_dst.parts.text_model)
+    sentinel = torch.tensor([1.0, 2.0])
+    float_dst.passthrough_tensors["unrelated.sentinel"] = sentinel
+
+    with pytest.raises(ValueError, match="incomplete expert_deltas"):
+        float_dst.restore_checkpoint(
+            {"model.expert_deltas.deltas.L4.gate_up_B.0": torch.randn(32, 8)},
+            strict=False,
+        )
+    assert float_dst.deltas is None
+    assert not hasattr(float_dst.parts.text_model, "expert_deltas")
+    assert _has_mounted_hot_deltas(float_dst.model) is False
+    assert _hook_snapshot(float_dst.model, float_dst.parts.text_model) == float_hooks_before
+    assert list(float_dst.passthrough_tensors.keys()) == ["unrelated.sentinel"]
+    assert float_dst.verify_frozen_experts() == float_sha_before
+
+    # Subsequent valid restore on the same float stack folds cleanly without attaching
+    fl_counts = float_dst.restore_checkpoint(float_good, strict=False, prior_stack_meta=float_meta)
+    assert fl_counts["folded_experts"] == n_hot
+    assert fl_counts["attached_experts"] == 0
+    assert float_dst.deltas is None
+
+    # 2. Quantized NVFP4 stack: partial, duplicate, mixed-rank, and shape-mismatch restores roll back cleanly
+    orig_load_model = stack_mod.load_model
+
+    def _load_nvfp4_toy(mcfg: dict[str, Any]):
+        model, tok, info = orig_load_model(mcfg)
+        _quantize_toy_experts_nvfp4(model)
+        return model, tok, info
+
+    monkeypatch.setattr(stack_mod, "load_model", _load_nvfp4_toy)
+
+    q_trained = build_stack(train_cfg)
+    gen = torch.Generator().manual_seed(202)
+    with torch.no_grad():
+        for p in q_trained.named_trainable.values():
+            p.copy_(torch.randn(p.shape, generator=gen, dtype=p.dtype) * 0.25)
+        q_trained.loop.adapters.gates.fill_(0.3)
+    q_good = q_trained.checkpoint_params()
+    q_meta = q_trained.describe()
+    probe_ids = torch.randint(4, 90, (2, 10), generator=torch.Generator().manual_seed(23))
+    q_trained.model.eval()
+    with torch.no_grad():
+        q_trained.loop.set_active_passes(1)
+        ref_d1 = q_trained.model(probe_ids).logits.detach().clone()
+        q_trained.loop.set_active_passes(2)
+        ref_d2 = q_trained.model(probe_ids).logits.detach().clone()
+
+    q_dst = build_stack(eval_cfg)
+    q_sha_before = q_dst.verify_frozen_experts()
+    q_hooks_before = _hook_snapshot(q_dst.model, q_dst.parts.text_model)
+    q_dst.passthrough_tensors["unrelated.sentinel"] = sentinel
+
+    # (a) Partial low-rank (`gate_up_B` without `gate_up_A`, and `gate_up_A` without `gate_up_B`)
+    bad_partial_b = {k: v for k, v in q_good.items() if not k.endswith("L4.gate_up_A.0")}
+    bad_partial_a = {k: v for k, v in q_good.items() if not k.endswith("L4.gate_up_B.0")}
+    # (b) Partial full-rank (`gate_up` without `down`)
+    bad_partial_full = {"model.expert_deltas.deltas.L4.gate_up.0": torch.randn(32, 32)}
+    # (c) Duplicate `(layer, expert, part)` with distinct prefix
+    bad_dup = {**q_good, "expert_deltas.deltas.L4.gate_up_A.0": torch.randn(8, 32)}
+    # (d) Mixed ranks (add rank-4 entry alongside rank-8)
+    bad_mixed = {
+        **q_good,
+        "model.expert_deltas.deltas.L6.gate_up_A.0": torch.randn(4, 32),
+        "model.expert_deltas.deltas.L6.gate_up_B.0": torch.randn(32, 4),
+        "model.expert_deltas.deltas.L6.down_A.0": torch.randn(4, 16),
+        "model.expert_deltas.deltas.L6.down_B.0": torch.randn(32, 4),
+    }
+    # (e) Shape mismatch on a complete rank-8 checkpoint (wrong hidden dim)
+    bad_shape = dict(q_good)
+    bad_key = next(k for k in q_good if k.endswith("L4.gate_up_A.0"))
+    bad_shape[bad_key] = torch.randn(8, 99)
+
+    for payload, exc_cls, match in (
+        (bad_partial_b, ValueError, "incomplete expert_deltas"),
+        (bad_partial_a, ValueError, "incomplete expert_deltas"),
+        (bad_partial_full, ValueError, "incomplete expert_deltas"),
+        (bad_dup, ValueError, "duplicate expert_deltas key"),
+        (bad_mixed, ValueError, "mixed expert_deltas ranks"),
+        (bad_shape, RuntimeError, "shape mismatch"),
+    ):
+        with pytest.raises(exc_cls, match=match):
+            q_dst.restore_checkpoint(payload, strict=False, prior_stack_meta=q_meta)
+        assert q_dst.deltas is None
+        assert not hasattr(q_dst.parts.text_model, "expert_deltas")
+        assert _has_mounted_hot_deltas(q_dst.model) is False
+        assert _hook_snapshot(q_dst.model, q_dst.parts.text_model) == q_hooks_before
+        assert list(q_dst.passthrough_tensors.keys()) == ["unrelated.sentinel"]
+        assert q_dst.verify_frozen_experts() == q_sha_before
+
+    # After all failed restores, a valid restore on the EXACT SAME Stack succeeds cleanly!
+    ok_counts = q_dst.restore_checkpoint(q_good, strict=False, prior_stack_meta=q_meta)
+    assert ok_counts["folded_experts"] == 0
+    assert ok_counts["attached_experts"] == n_hot
+    assert ok_counts["passthrough"] == 1
+    assert list(q_dst.passthrough_tensors.keys()) == ["unrelated.sentinel"]
+    assert q_dst.deltas is not None and q_dst.deltas.attached
+    assert q_dst.hot_map == hot
+    assert q_dst.deltas.rank == 8
+    assert q_dst.deltas.scale == pytest.approx(2.0)
+    assert _has_mounted_hot_deltas(q_dst.model) is True
+    assert q_dst.verify_frozen_experts() == q_sha_before
+    q_dst.model.eval()
+    with torch.no_grad():
+        q_dst.loop.set_active_passes(1)
+        torch.testing.assert_close(q_dst.model(probe_ids).logits, ref_d1, rtol=1e-6, atol=1e-6)
+        q_dst.loop.set_active_passes(2)
+        torch.testing.assert_close(q_dst.model(probe_ids).logits, ref_d2, rtol=1e-6, atol=1e-6)

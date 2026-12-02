@@ -44,7 +44,7 @@ An accurate post-training modification requires an exact parameter ledger of the
 
 ### 3.1 Why Naive Weight-Tied Looping Fails on Pre-LN Sparse MoEs
 
-Following the Encode–Think–Decode (`ETD`) decomposition [bae et al. / ETD, 2025; Csordás et al., 2024], we partition the 10 macro-blocks into a single-pass **Prelude** ($B_0, B_1$, layers `0..7`), a recurrent **Core** ($B_2 \dots B_7$, layers `8..31`, executed $R$ times), and a single-pass **Coda** ($B_8, B_9$, layers `32..39`), yielding $8 + 24R + 8$ virtual layers (`64L` at $R=2$; `88L` at $R=3$).
+Following the Encode–Think–Decode (`ETD`) decomposition [Koishekenov et al., 2025; Bae et al., 2025; Csordás et al., 2024], we partition the 10 macro-blocks into a single-pass **Prelude** ($B_0, B_1$, layers `0..7`), a recurrent **Core** ($B_2 \dots B_7$, layers `8..31`, executed $R$ times), and a single-pass **Coda** ($B_8, B_9$, layers `32..39`), yielding $8 + 24R + 8$ virtual layers (`64L` at $R=2$; `88L` at $R=3$).
 
 Feeding Layer 31's output $h_{31}^{(1)}$ directly back into Layer 8 fails due to **orthogonal basis drift**, not merely norm growth:
 
@@ -180,11 +180,11 @@ Rather than treating long-horizon capabilities as pre-proven guarantees, we test
 2. **Kubicek, A., et al.** *Latent Sparse Attention: Towards Subquadratic Ultra-Long Context Attention (`D-LSA`).* 2026 (`arXiv:2610.42147`). *(Evaluated on GLM-5.3-Flash & Qwen-3.8-27B; adapted here to Qwen3.6's 192-d NoPE GQA subspace with per-pass query re-indexing.)*
 3. **Wang, S., Zhang, G., Luo, K., Wu, Y., Liu, J., et al.** *SMELT: Scaling Laws for Compute-Matched MoE Looped Transformers.* 2026 (`arXiv:2609.01343`).
 4. **Wang, S., et al.** *How to Loop MoE: Flatten the Experts, Untie the Attention (`Foil`).* 2026 (`arXiv:2609.35751`).
-5. **Loop the Loopies Authors.** *Loop the Loopies: Scaling Laws and $R=2$ Depth Optimality for Looped Mixture-of-Experts Models.* 2026 (`arXiv:2607.16051`).
-6. **Towards Looped Models Done Right Authors.** *Towards Looped Models Done Right, Part I: Input Anchor Injection and Recurrent State Design.* 2026 (`arXiv:2610.23036`).
-7. **Closing the Loop Authors.** *Closing the Loop: Practical Training Recipes for Retrofitting Looping into Pretrained Language Models.* 2026 (`arXiv:2610.00673`).
+5. **Gao, Z., Chen, Y., Xiao, Y., Yang, X., Tao, R., Zhou, J., & Dai, B.** *Loop the Loopies!* July 2026 (`arXiv:2607.16051`).
+6. **Huang, B., Shi, C., Chen, J., Wen, S., Liu, Z., Xing, E., & Ma, X.** *Towards Looped Models Done Right, Part I: Topology, Input Injection, Recurrent-State Design.* October 2026 (`arXiv:2610.23036`). *(See also Part II: Rethinking at Fixed Points, `arXiv:2610.06833`.)*
+7. **Marchenko, A., Bezrukov, V., Kashurin, O., Fedorova, I., Bocharov, D., Shakhvalieva, Y., Tikhonova, M., & Ternovskii, V.** *Closing the Loop: Practical Training Recipes for Looped Language Models.* October 2026 (`arXiv:2610.00673`).
 8. **Bae, S., Kim, Y., et al.** *Mixture-of-Recursions (`MoR`): Learning Dynamic Recursive Depths for Adaptive Token-Level Computation.* NeurIPS 2025 (`arXiv:2507.10524`).
-9. **Encode-Think-Decode (`ETD`) Authors.** *Scaling Latent Reasoning via Looped Language Models (`Encode-Think-Decode`).* 2025 (`arXiv:2510.07358`).
+9. **Koishekenov, Y., Lipani, A., & Cancedda, N.** *Encode, Think, Decode: Scaling Test-Time Reasoning with Recursive Latent Thoughts (`ETD`).* October 2025 (`arXiv:2510.07358`); distinct from **Zhu, R.-J., Wang, Z., Hua, K., Zhang, T., Bengio, Y., Eshraghian, J., et al.** *Scaling Latent Reasoning via Looped Language Models (`Ouro`).* October 2025 (`arXiv:2510.25741`).
 10. **Xie, Z., Hu, S., Wei, Y., Cao, H., et al. (DeepSeek-AI).** *mHC: Manifold-Constrained Hyper-Connections.* 2026 (`arXiv:2512.24880`).
 11. **Yang, S., Kautz, J., & Hatamizadeh, A.** *Gated Delta Networks: Improving Mamba2 with Delta Rule.* ICLR 2025 (`arXiv:2412.06464`).
 12. **Hatamizadeh, A., Choi, Y., & Kautz, J.** *Gated DeltaNet-2: Decoupling Erase and Write in Linear Attention.* NeurIPS 2026 (`arXiv:2605.22791`).

@@ -37,6 +37,7 @@ import torch
 
 from ..debug import require, stage
 from .checkpoint import CheckpointManager
+from .guard_playbook import CandidateEval, GUARDHarnessPlaybook, GuardPlaybookConfig
 from .loss import token_entropy, token_logprobs
 from .optim import FusedStepOptimizer
 from .sirsi import (
@@ -137,21 +138,79 @@ def _normalize_hf_prompt(raw: Any) -> Any:
     return str(raw)
 
 
+class _SafeFormatDict(dict):
+    """Leave unknown `{placeholders}` intact when formatting optional `prompt_template` strings."""
+
+    def __missing__(self, key: str) -> str:
+        return "{" + key + "}"
+
+
+def _apply_prompt_template(prompt: Any, template: str, row: Mapping[str, Any]) -> Any:
+    if isinstance(prompt, str):
+        ctx: dict[str, Any] = {str(k): v for k, v in row.items()}
+        ctx["prompt"] = prompt
+        ctx.setdefault("question", prompt)
+        return template.format_map(_SafeFormatDict(ctx))
+    if (
+        isinstance(prompt, list)
+        and prompt
+        and isinstance(prompt[-1], dict)
+        and isinstance(prompt[-1].get("content"), str)
+    ):
+        msgs = [dict(m) if isinstance(m, dict) else m for m in prompt]
+        last_txt = msgs[-1]["content"]
+        ctx = {str(k): v for k, v in row.items()}
+        ctx["prompt"] = last_txt
+        ctx.setdefault("question", last_txt)
+        msgs[-1]["content"] = template.format_map(_SafeFormatDict(ctx))
+        return msgs
+    return prompt
+
+
 def _hf_tasks(src: dict[str, Any], seed: int) -> list[dict[str, Any]]:
     from datasets import load_dataset
 
-    ds = load_dataset(src["hf_id"], src.get("config"), split=src.get("split", "train"),
-                      token=os.environ.get("HF_TOKEN"))
-    if src.get("shuffle", True):
-        ds = ds.shuffle(seed=seed)
-    if src.get("max_rows"):
-        ds = ds.select(range(min(len(ds), int(src["max_rows"]))))
+    streaming = bool(src.get("streaming", False))
+    max_rows = int(src["max_rows"]) if src.get("max_rows") else None
+    filter_field = src.get("filter_field")
+    raw_filter_vals = src.get("filter_values")
+    filter_set: set[str] | None = None
+    if filter_field and raw_filter_vals is not None:
+        if isinstance(raw_filter_vals, (str, int, float, bool)):
+            filter_set = {str(raw_filter_vals)}
+        else:
+            filter_set = {str(v) for v in raw_filter_vals}
+    prompt_template = src.get("prompt_template")
+
+    load_kw: dict[str, Any] = {
+        "split": src.get("split", "train"),
+        "token": os.environ.get("HF_TOKEN"),
+    }
+    if streaming:
+        load_kw["streaming"] = True
+    ds = load_dataset(src["hf_id"], src.get("config"), **load_kw)
+    if streaming:
+        if src.get("shuffle", True):
+            buf = min(max_rows, 2000) if max_rows else 2000
+            ds = ds.shuffle(seed=seed, buffer_size=max(1, buf))
+    else:
+        if src.get("shuffle", True):
+            ds = ds.shuffle(seed=seed)
+        if max_rows is not None and filter_set is None:
+            ds = ds.select(range(min(len(ds), max_rows)))
+
     pf, af = src.get("prompt_field", "problem"), src.get("answer_field", "answer")
-    rows = []
+    rows: list[dict[str, Any]] = []
     for i, row in enumerate(ds):
+        if filter_field and filter_set is not None:
+            fval = _extract_nested_field(row, str(filter_field))
+            if fval is None or str(fval) not in filter_set:
+                continue
         raw_prompt = _extract_nested_field(row, pf)
         require(raw_prompt is not None, f"rl source {src['hf_id']}: prompt_field '{pf}' missing", keys=sorted(row))
         prompt = _normalize_hf_prompt(raw_prompt)
+        if prompt_template:
+            prompt = _apply_prompt_template(prompt, str(prompt_template), row)
         ans = _extract_nested_field(row, af)
         if ans is None:
             for fallback_key in ("reward_model.ground_truth", "solution", "answer", "ground_truth"):
@@ -164,6 +223,8 @@ def _hf_tasks(src: dict[str, Any], seed: int) -> list[dict[str, Any]]:
             ans = ans["ground_truth"]
         rows.append({"id": str(row.get("id", f"{src['hf_id']}-{i}")), "prompt": prompt,
                      "answer": ans, **{k: row[k] for k in src.get("keep_fields", []) if k in row}})
+        if max_rows is not None and len(rows) >= max_rows:
+            break
     return rows
 
 
@@ -234,6 +295,69 @@ def load_rl_tasks(rl_cfg: dict[str, Any], seed: int) -> list[tuple[str, float, l
     groups = []
     for k, src in enumerate(rl_cfg.get("tasks") or []):
         kind = src.get("source", "inline")
+        if kind == "harness":
+            from ..env.agent_harness import load_harness_tasks
+
+            hcfg = dict(src)
+            if "harness_sources" in hcfg and not hcfg.get("sources"):
+                hcfg["sources"] = hcfg.pop("harness_sources")
+            if not hcfg.get("sources"):
+                if hcfg.get("harness_source"):
+                    hcfg["source"] = hcfg["harness_source"]
+                elif hcfg.get("builtin_split"):
+                    split_s = str(hcfg["builtin_split"]).strip().lower()
+                    hcfg["source"] = split_s if split_s.startswith("builtin_") else f"builtin_{split_s}"
+                elif str(hcfg.get("source", "")).strip() == "harness":
+                    hcfg["source"] = "builtin_train"
+            name = src.get("name", f"harness{k}")
+            htasks = load_harness_tasks(hcfg, seed=seed + k)
+            tasks = [
+                RLTask(
+                    ht.task_id,
+                    ht.description,
+                    f"harness:{ht.harness_mode}",
+                    {"harness_task": ht, "harness_mode": ht.harness_mode, "source": ht.source},
+                    name,
+                )
+                for ht in htasks
+            ]
+            require(bool(tasks), f"rl task source '{name}' produced no tasks", src=src)
+            groups.append((name, float(src.get("weight", 1.0)), tasks))
+            log.info("[rl] task source %-14s %6d tasks verifier=harness:* weight=%.2f", name, len(tasks),
+                     float(src.get("weight", 1.0)))
+            continue
+        if kind == "hfe_consistency":
+            from ..eval.hfe_suite import generate_hfe_consistency_families
+
+            name = src.get("name", f"hfe_consistency{k}")
+            items = generate_hfe_consistency_families(
+                n_families=int(src.get("n_families", 120)),
+                seed=seed + k,
+            )
+            by_fam: dict[str, list[dict[str, Any]]] = {}
+            fam_order: list[str] = []
+            for it in items:
+                fid = str(it["family_id"])
+                if fid not in by_fam:
+                    by_fam[fid] = []
+                    fam_order.append(fid)
+                by_fam[fid].append(dict(it))
+            tasks = [
+                RLTask(
+                    f"{name}::{fid}",
+                    by_fam[fid][0]["question"],
+                    "hfe_family",
+                    {"family_id": fid, "variants": by_fam[fid]},
+                    name,
+                )
+                for fid in fam_order
+                if by_fam[fid]
+            ]
+            require(bool(tasks), f"rl task source '{name}' produced no tasks", src=src)
+            groups.append((name, float(src.get("weight", 1.0)), tasks))
+            log.info("[rl] task source %-14s %6d tasks verifier=hfe_family weight=%.2f", name, len(tasks),
+                     float(src.get("weight", 1.0)))
+            continue
         if kind == "toy_arith":
             rows = _toy_arith_tasks(int(src.get("n", 256)), seed + k)
         elif kind == "inline":
@@ -243,7 +367,9 @@ def load_rl_tasks(rl_cfg: dict[str, Any], seed: int) -> list[tuple[str, float, l
         elif kind == "registry":
             rows = _registry_tasks(src, seed + k)
         else:
-            raise ValueError(f"unknown rl task source {kind!r} (toy_arith|inline|hf|registry)")
+            raise ValueError(
+                f"unknown rl task source {kind!r} (toy_arith|inline|hf|registry|harness|hfe_consistency)"
+            )
         verifier = src.get("verifier", "scorer:math")
         name = src.get("name", f"{kind}{k}")
         extra = {kk: src[kk] for kk in ("pattern", "url", "timeout", "speedup_bonus", "device") if kk in src}
@@ -258,11 +384,19 @@ def load_rl_tasks(rl_cfg: dict[str, Any], seed: int) -> list[tuple[str, float, l
 
 
 class TaskSampler:
-    """Weighted over sources, without replacement inside a source per epoch; resumable."""
+    """Weighted over sources with Vitter Algorithm R stratified continual reservoir replay; resumable."""
 
-    def __init__(self, groups: list[tuple[str, float, list[RLTask]]], seed: int):
+    def __init__(
+        self,
+        groups: list[tuple[str, float, list[RLTask]]],
+        seed: int,
+        *,
+        reservoir_per_source: int = 64,
+    ):
         self.groups, self.seed = groups, seed
         self.rng = random.Random(seed)
+        self._reservoir_rng = random.Random(int(seed) ^ 0x5A5A5A5A)
+        self.reservoir_per_source = max(1, int(reservoir_per_source))
         self.cursor = {name: 0 for name, _, _ in groups}
         self.epoch = {name: 0 for name, _, _ in groups}
         self.order: dict[str, list[int]] = {}
@@ -272,6 +406,8 @@ class TaskSampler:
             for t in tasks:
                 self._by_id[t.task_id] = t
         self.hurt_queue: deque[RLTask] = deque(maxlen=64)
+        self.reservoirs: dict[str, list[RLTask]] = {}
+        self.seen_passed: dict[str, int] = {}
         self.pinned_anchor_pool: list[RLTask] = []
         self._pinned_ids: set[str] = set()
 
@@ -280,6 +416,17 @@ class TaskSampler:
         random.Random(f"{self.seed}-{name}-{self.epoch[name]}").shuffle(idx)
         self.order[name] = idx
 
+    def _sync_pinned_anchor_pool(self) -> None:
+        pool: list[RLTask] = []
+        ids: set[str] = set()
+        for items in self.reservoirs.values():
+            for t in items:
+                if t.task_id not in ids:
+                    pool.append(t)
+                    ids.add(t.task_id)
+        self.pinned_anchor_pool = pool
+        self._pinned_ids = ids
+
     def record_hurt(self, task: RLTask) -> None:
         self._by_id.setdefault(task.task_id, task)
         self.hurt_queue = deque((t for t in self.hurt_queue if t.task_id != task.task_id), maxlen=64)
@@ -287,13 +434,20 @@ class TaskSampler:
 
     def record_pinned(self, task: RLTask) -> None:
         self._by_id.setdefault(task.task_id, task)
-        if task.task_id in self._pinned_ids:
+        src_key = str(task.source or "default")
+        res = self.reservoirs.setdefault(src_key, [])
+        if any(t.task_id == task.task_id for t in res):
             return
-        if len(self.pinned_anchor_pool) >= 256:
-            evicted = self.pinned_anchor_pool.pop(0)
-            self._pinned_ids.discard(evicted.task_id)
-        self.pinned_anchor_pool.append(task)
-        self._pinned_ids.add(task.task_id)
+        seen = self.seen_passed.get(src_key, 0) + 1
+        self.seen_passed[src_key] = seen
+        cap = self.reservoir_per_source
+        if len(res) < cap:
+            res.append(task)
+        else:
+            j = self._reservoir_rng.randrange(seen)
+            if j < cap:
+                res[j] = task
+        self._sync_pinned_anchor_pool()
 
     def next(self, k: int, *, hurt_prob: float = 0.0, pinned_prob: float = 0.0) -> list[RLTask]:
         names = [g[0] for g in self.groups]
@@ -309,7 +463,12 @@ class TaskSampler:
                     out.append(self.hurt_queue.popleft())
                     continue
                 if hp <= u < hp + pp and self.pinned_anchor_pool:
-                    out.append(self.rng.choice(self.pinned_anchor_pool))
+                    non_empty = [src_k for src_k, items in self.reservoirs.items() if items]
+                    if non_empty:
+                        chosen_src = self.rng.choice(non_empty)
+                        out.append(self.rng.choice(self.reservoirs[chosen_src]))
+                    else:
+                        out.append(self.rng.choice(self.pinned_anchor_pool))
                     continue
             gi = self.rng.choices(range(len(names)), weights=weights)[0]
             name, _, tasks = self.groups[gi]
@@ -325,15 +484,24 @@ class TaskSampler:
     def state_dict(self) -> dict[str, Any]:
         return {
             "rng": self.rng.getstate(),
+            "reservoir_rng": self._reservoir_rng.getstate(),
             "cursor": dict(self.cursor),
             "epoch": dict(self.epoch),
             "hurt_queue": [t.task_id for t in self.hurt_queue],
             "pinned_anchor_pool": [t.task_id for t in self.pinned_anchor_pool],
+            "reservoirs": {k: [t.task_id for t in v] for k, v in self.reservoirs.items()},
+            "seen_passed": dict(self.seen_passed),
+            "reservoir_per_source": int(self.reservoir_per_source),
         }
 
     def load_state_dict(self, sd: dict[str, Any]) -> None:
         st = sd["rng"]
         self.rng.setstate((st[0], tuple(st[1]), st[2]) if isinstance(st, list) else st)
+        if "reservoir_rng" in sd and sd["reservoir_rng"] is not None:
+            rst = sd["reservoir_rng"]
+            self._reservoir_rng.setstate((rst[0], tuple(rst[1]), rst[2]) if isinstance(rst, list) else rst)
+        if "reservoir_per_source" in sd and sd["reservoir_per_source"] is not None:
+            self.reservoir_per_source = max(1, int(sd["reservoir_per_source"]))
         self.cursor.update(sd["cursor"])
         for name, ep in sd["epoch"].items():
             self.epoch[name] = int(ep)
@@ -344,15 +512,44 @@ class TaskSampler:
             t = self._by_id.get(str(tid))
             if t is not None:
                 self.hurt_queue.append(t)
-        self.pinned_anchor_pool.clear()
-        self._pinned_ids.clear()
-        for tid in sd.get("pinned_anchor_pool") or ():
-            t = self._by_id.get(str(tid))
-            if t is not None and t.task_id not in self._pinned_ids:
-                self.pinned_anchor_pool.append(t)
-                self._pinned_ids.add(t.task_id)
-                if len(self.pinned_anchor_pool) >= 256:
-                    break
+        self.reservoirs.clear()
+        self.seen_passed.clear()
+        raw_res = sd.get("reservoirs")
+        if isinstance(raw_res, Mapping):
+            raw_seen = sd.get("seen_passed") or {}
+            for src_k, tids in raw_res.items():
+                src_s = str(src_k)
+                bucket: list[RLTask] = []
+                seen_ids: set[str] = set()
+                for tid in tids or ():
+                    t = self._by_id.get(str(tid))
+                    if t is not None and t.task_id not in seen_ids:
+                        bucket.append(t)
+                        seen_ids.add(t.task_id)
+                        if len(bucket) >= self.reservoir_per_source:
+                            break
+                if bucket:
+                    self.reservoirs[src_s] = bucket
+                if src_s in raw_seen:
+                    self.seen_passed[src_s] = max(len(bucket), int(raw_seen[src_s]))
+                elif bucket:
+                    self.seen_passed[src_s] = len(bucket)
+            for src_k, cnt in raw_seen.items():
+                src_s = str(src_k)
+                self.seen_passed.setdefault(src_s, int(cnt))
+        else:
+            for tid in sd.get("pinned_anchor_pool") or ():
+                t = self._by_id.get(str(tid))
+                if t is None:
+                    continue
+                src_s = str(t.source or "default")
+                bucket = self.reservoirs.setdefault(src_s, [])
+                if any(x.task_id == t.task_id for x in bucket):
+                    continue
+                if len(bucket) < self.reservoir_per_source:
+                    bucket.append(t)
+                    self.seen_passed[src_s] = len(bucket)
+        self._sync_pinned_anchor_pool()
 
 
 # ============================================================================ verifiers
@@ -538,6 +735,7 @@ class _Seq:
     adv: float
     kind: str  # "pg" | "teacher" | "slap_neg"
     span_mask: list[bool] | None = None
+    action_mask: list[int] | None = None
     tags: tuple[str, ...] = ()
     regret_weight: float = 1.0
     regret_kind: str = REGRET_UNSOLVED_NOVEL
@@ -567,6 +765,15 @@ class GRPOTrainer:
         ocfg = dict(self.tcfg.get("optim") or {})
         ocfg.setdefault("total_steps", int(self.tcfg.get("steps", 200)))
         self.opt = FusedStepOptimizer.from_config(list(self.stack.named_trainable.items()), ocfg)
+        self._rollback_lr_mult: float = 1.0
+        self._opt_orig_entry_base_lrs: dict[str, float] = {
+            name: float(ent.base_lr) for name, ent in self.opt.entries.items()
+        }
+        self._opt_orig_torch_adamw_base_lrs: list[float] = (
+            [float(pg.get("_qloop_base_lr", pg["lr"])) for pg in self.opt._torch_adamw.param_groups]
+            if self.opt._torch_adamw is not None
+            else []
+        )
         self.ckpt = CheckpointManager(run_dir, keep_last=int(self.tcfg.get("keep_last", 3)),
                                       sync=sync_cfg, hub_api=hub_api)
         self.metrics = MetricsLogger(run_dir, cfg)
@@ -584,10 +791,23 @@ class GRPOTrainer:
             max_context=self.rl.get("max_context"),
             chat_template_kwargs=chat_template_kwargs,
         )
-        self.sampler = TaskSampler(load_rl_tasks(self.rl, self.seed), self.seed)
+        self.sampler = TaskSampler(
+            load_rl_tasks(self.rl, self.seed),
+            self.seed,
+            reservoir_per_source=int(self.rl.get("reservoir_per_source", 64)),
+        )
         self.teacher = TeacherClient(self.rl["teacher"]) if (self.rl.get("teacher") or {}).get("base_url") else None
         self.sirsi = SIRSIConfig.from_dict(self.rl.get("sirsi"))
         self.regret_tracker = TaskRegretTracker(self.sirsi)
+        gp_raw = dict(self.rl.get("guard_playbook") or {})
+        self.guard_playbook: GUARDHarnessPlaybook | None = None
+        if bool(gp_raw.get("enabled", False)):
+            gp_cfg_dict = {k: v for k, v in gp_raw.items() if k != "enabled"}
+            self.guard_playbook = GUARDHarnessPlaybook(GuardPlaybookConfig.from_dict(gp_cfg_dict))
+        self._prev_check_obey: dict[str, float] = {}
+        self._curr_check_obey: dict[str, float] = {}
+        self._check_obey_hits: dict[str, list[float]] = {}
+        self._domain_failure_tags: dict[str, list[dict[str, str]]] = {}
         self.failure_ledger: FailureLedger | None = (
             FailureLedger(os.path.join(run_dir, self.sirsi.failure_ledger_filename))
             if (self.sirsi.enabled and self.sirsi.failure_ledger)
@@ -707,6 +927,191 @@ class GRPOTrainer:
                 )
         return ref_lp
 
+    def _apply_rollback_lr_mult(self) -> None:
+        """Apply `_rollback_lr_mult` cleanly onto `self.opt` base LRs without breaking schedule."""
+        mult = float(self._rollback_lr_mult)
+        for name, ent in self.opt.entries.items():
+            base = self._opt_orig_entry_base_lrs.get(name, float(ent.base_lr))
+            ent.base_lr = base * mult
+        if self.opt._torch_adamw is not None:
+            for pg, orig_base in zip(
+                self.opt._torch_adamw.param_groups, self._opt_orig_torch_adamw_base_lrs
+            ):
+                pg["_qloop_base_lr"] = orig_base * mult
+        self.opt.sync_step(self.opt.step_count)
+
+    def _active_playbook_text(self, domain: str | None = None) -> str | None:
+        if self.guard_playbook is None or not self.guard_playbook.rules:
+            return None
+        rendered = self.guard_playbook.render(domain=domain)
+        return rendered if rendered.strip() and rendered.strip() != "# GUARD Playbook" else None
+
+    @staticmethod
+    def _infer_check_domain(verifier: str) -> str:
+        v = str(verifier or "").strip().lower()
+        if "harness" in v:
+            return "harness"
+        if "hfe" in v or "consistency" in v:
+            return "hfe"
+        if "math" in v or "aime" in v:
+            return "math"
+        if "mcq" in v or "hle" in v or "knowledge" in v:
+            return "knowledge"
+        return "global"
+
+    def _record_check_obedience(
+        self,
+        verifier: str,
+        checks: Sequence[Any],
+        paths: Sequence[Any],
+    ) -> None:
+        """Track per-check training obedience stats and non-leaking failure tags for `guard_playbook`."""
+        if self.guard_playbook is None or not checks:
+            return
+        dom = self._infer_check_domain(verifier)
+        for idx_c, ch in enumerate(checks):
+            tags = tuple(paths[idx_c].tags) if (idx_c < len(paths) and paths[idx_c] is not None) else ()
+            for cname, bit in zip(ch.names, ch.bits):
+                cid = f"{dom}:{cname}"
+                acc = self._check_obey_hits.get(cid)
+                if acc is None:
+                    acc = [0.0, 0.0]
+                    self._check_obey_hits[cid] = acc
+                acc[0] += 1.0 if int(bit) else 0.0
+                acc[1] += 1.0
+                self._curr_check_obey[cid] = acc[0] / acc[1]
+                if not int(bit):
+                    bucket = self._domain_failure_tags.setdefault(dom, [])
+                    trig = f"{dom} {cname} failure"
+                    if not any(e.get("check_id") == cid and e.get("trigger") == trig for e in bucket):
+                        tag_str = ", ".join(tags[:2]) if tags else "check_failed"
+                        bucket.append(
+                            {
+                                "check_id": cid,
+                                "trigger": trig,
+                                "detail": f"enforce {cname} ({tag_str})",
+                            }
+                        )
+                        if len(bucket) > 16:
+                            del bucket[:-16]
+
+    def _guard_playbook_metrics(self) -> dict[str, float]:
+        if self.guard_playbook is None:
+            return {}
+        rendered = self.guard_playbook.render()
+        return {
+            "guard/playbook_chars": float(len(rendered)),
+            "guard/n_rules": float(len(self.guard_playbook.rules)),
+            "guard/n_pinned": float(sum(1 for r in self.guard_playbook.rules if r.pinned)),
+        }
+
+    def _update_guard_playbook_at_gate(
+        self,
+        *,
+        gcfg: Mapping[str, Any],
+        det_fp32: bool,
+        depth: int | None,
+        harness_eval_tasks: Sequence[Any] | None = None,
+        harness_eval_items: Mapping[str, float] | None = None,
+        harness_max_new: int = 512,
+        harness_seed: int = 0,
+    ) -> dict[str, float]:
+        """Propose & gate compact $O(1)$ outer playbook rules at gate boundaries without prompt leakage."""
+        if self.guard_playbook is None:
+            return {}
+        if self._curr_check_obey:
+            cands = self.guard_playbook.analyze_and_propose(
+                self._prev_check_obey,
+                self._curr_check_obey,
+                domain_failures=self._domain_failure_tags,
+            )
+            if (
+                bool(gcfg.get("playbook_eval_harness", False))
+                and harness_eval_tasks
+                and harness_eval_items is not None
+            ):
+                from ..env.agent_harness import evaluate_harness_benchmark
+                from ..eval.runners import _deterministic_fp32_matmul_ctx
+
+                cand_evals: list[CandidateEval] = []
+                for cand in cands:
+                    with _deterministic_fp32_matmul_ctx(det_fp32):
+                        ev = evaluate_harness_benchmark(
+                            self.gen,
+                            harness_eval_tasks,
+                            max_new_tokens_per_turn=harness_max_new,
+                            depth=depth,
+                            playbook_text=cand.rendered,
+                            seed=harness_seed,
+                        )
+                    h_res = list(ev.get("results") or ())
+                    c_items = (
+                        {str(r.task_id): float(r.reward) for r in h_res}
+                        if h_res
+                        else {str(it["task_id"]): float(it.get("reward", 0.0)) for it in (ev.get("items") or ())}
+                    )
+                    c_strict = (
+                        {str(r.task_id): float(r.strict_score) for r in h_res}
+                        if h_res
+                        else {
+                            str(it["task_id"]): float(it.get("strict_score", it.get("reward", 0.0)))
+                            for it in (ev.get("items") or ())
+                        }
+                    )
+                    cand_evals.append(
+                        CandidateEval.from_item_scores(
+                            cand.candidate_id,
+                            harness_eval_items,
+                            c_items,
+                            candidate_strict_items=c_strict,
+                            noise_floor=self.guard_playbook.cfg.noise_floor,
+                            pass_threshold=self.guard_playbook.cfg.pass_threshold,
+                            candidate=cand,
+                        )
+                    )
+
+                def _repair_eval(repaired_cand: Any) -> dict[str, float]:
+                    with _deterministic_fp32_matmul_ctx(det_fp32):
+                        rev = evaluate_harness_benchmark(
+                            self.gen,
+                            harness_eval_tasks,
+                            max_new_tokens_per_turn=harness_max_new,
+                            depth=depth,
+                            playbook_text=repaired_cand.rendered,
+                            seed=harness_seed,
+                        )
+                    r_res = list(rev.get("results") or ())
+                    return (
+                        {str(r.task_id): float(r.reward) for r in r_res}
+                        if r_res
+                        else {str(it["task_id"]): float(it.get("reward", 0.0)) for it in (rev.get("items") or ())}
+                    )
+
+                self.guard_playbook.gate_and_commit(
+                    harness_eval_items,
+                    cand_evals,
+                    repair_fn=_repair_eval,
+                )
+            else:
+                pb_base = dict(self._prev_check_obey)
+                cand_evals = [
+                    CandidateEval.from_item_scores(
+                        cand.candidate_id,
+                        pb_base,
+                        self._curr_check_obey,
+                        noise_floor=self.guard_playbook.cfg.noise_floor,
+                        pass_threshold=self.guard_playbook.cfg.pass_threshold,
+                        candidate=cand,
+                    )
+                    for cand in cands
+                ]
+                self.guard_playbook.gate_and_commit(pb_base, cand_evals)
+            self._prev_check_obey = dict(self._curr_check_obey)
+            self._curr_check_obey.clear()
+            self._check_obey_hits.clear()
+            self._domain_failure_tags.clear()
+        return self._guard_playbook_metrics()
+
     def _eos(self) -> int | None:
         e = sorted(self.gen.eos_token_ids)
         return e[0] if e else None
@@ -731,6 +1136,17 @@ class GRPOTrainer:
                 if n_comp > 0:
                     mask[i, s.n_prompt:len(s.ids)] = torch.tensor(
                         [1.0 if b else 0.0 for b in s.span_mask], dtype=torch.float32
+                    )
+            elif s.kind == "pg" and s.action_mask is not None:
+                require(
+                    len(s.action_mask) == n_comp,
+                    "action_mask length must match completion length",
+                    action_mask=len(s.action_mask),
+                    n_comp=n_comp,
+                )
+                if n_comp > 0:
+                    mask[i, s.n_prompt:len(s.ids)] = torch.tensor(
+                        [1.0 if b else 0.0 for b in s.action_mask], dtype=torch.float32
                     )
             else:
                 mask[i, s.n_prompt:len(s.ids)] = 1.0
@@ -824,16 +1240,30 @@ class GRPOTrainer:
             gen_extra["return_logprobs"] = True
             if self.temperature > 0.0:
                 gen_extra["logprob_temperature"] = self.temperature
+        std_tasks = [t for t in tasks if not t.verifier.startswith("harness:") and t.verifier != "hfe_family"]
+        harness_tasks = [t for t in tasks if t.verifier.startswith("harness:")]
+        hfe_tasks = [t for t in tasks if t.verifier == "hfe_family"]
         self.stack.model.eval()
-        with stage("rl:rollout"):
-            outs = self.gen.generate([t.prompt for t in tasks], max_new_tokens=int(rl.get("max_new_tokens", 1024)),
-                                     temperature=self.temperature, top_p=float(rl.get("top_p", 1.0)), n=g,
-                                     seed=self.seed * 100_003 + self.step, stop=rl.get("stop"), **gen_extra)
-        with stage("rl:verify"):
-            futs = [[self.pool.submit(verify, t, o.text) for o in samples] for t, samples in zip(tasks, outs)]
-            raw_results = [[f.result() for f in row] for row in futs]
-            rewards = [[float(r) for r, _ in row] for row in raw_results]
-            metas = [[m if isinstance(m, dict) else {} for _, m in row] for row in raw_results]
+        outs: list[list[Any]] = []
+        rewards: list[list[float]] = []
+        metas: list[list[dict[str, Any]]] = []
+        if std_tasks:
+            with stage("rl:rollout"):
+                outs = self.gen.generate(
+                    [t.prompt for t in std_tasks],
+                    max_new_tokens=int(rl.get("max_new_tokens", 1024)),
+                    temperature=self.temperature,
+                    top_p=float(rl.get("top_p", 1.0)),
+                    n=g,
+                    seed=self.seed * 100_003 + self.step,
+                    stop=rl.get("stop"),
+                    **gen_extra,
+                )
+            with stage("rl:verify"):
+                futs = [[self.pool.submit(verify, t, o.text) for o in samples] for t, samples in zip(std_tasks, outs)]
+                raw_results = [[f.result() for f in row] for row in futs]
+                rewards = [[float(r) for r, _ in row] for row in raw_results]
+                metas = [[m if isinstance(m, dict) else {} for _, m in row] for row in raw_results]
         seqs: list[_Seq] = []
         slap_candidates: list[_Seq] = []
         all_fail_entries: list[tuple[RLTask, list[int], list[Any], list[Any], RegretDecision]] = []
@@ -846,7 +1276,7 @@ class GRPOTrainer:
         n_regret_hurt = n_regret_chronic = n_regret_pinned = 0
         slop_pen_sum = 0.0
         max_teacher = int((rl.get("teacher") or {}).get("max_calls_per_step", 2))
-        for t, samples, rw, ms in zip(tasks, outs, rewards, metas):
+        for t, samples, rw, ms in zip(std_tasks, outs, rewards, metas):
             p_ids = self.gen.encode_prompt(t.prompt)
             all_fail = all(r <= 0 for r in rw)
             all_fail_oracle = all(r < 1.0 for r in rw)
@@ -873,6 +1303,20 @@ class GRPOTrainer:
                 if (sirsi.enabled and sirsi.atomic_checks_enabled)
                 else []
             )
+            if self.guard_playbook is not None:
+                obs_checks = checks or [
+                    evaluate_tier_a_checks(
+                        t.verifier,
+                        t.prompt,
+                        o.text,
+                        r,
+                        m,
+                        paths[idx_o] if idx_o < len(paths) else None,
+                        alpha_check=sirsi.atomic_check_alpha,
+                    )
+                    for idx_o, (o, r, m) in enumerate(zip(samples, rw, ms))
+                ]
+                self._record_check_obedience(t.verifier, obs_checks, paths)
             best_check_bits: tuple[int, ...] = ()
             check_names: tuple[str, ...] = ()
             if checks and checks[0].bits:
@@ -1117,6 +1561,419 @@ class GRPOTrainer:
                             )
                         )
 
+        # ---- Multi-turn agentic harness rollouts (LEGO-RL assistant-only action_mask)
+        harness_pass_vals: list[float] = []
+        harness_strict_vals: list[float] = []
+        harness_turns_vals: list[float] = []
+        if harness_tasks:
+            from ..env.agent_harness import run_multi_turn_harness_rollout
+
+            g_h = max(1, int(rl.get("harness_group_size", g)))
+            h_max_new = int(rl.get("harness_max_new_tokens_per_turn", 512))
+            pb_text = self._active_playbook_text(domain="harness")
+            with stage("rl:harness_rollout"):
+                for t_idx, t in enumerate(harness_tasks):
+                    ht = t.item["harness_task"]
+                    h_results = [
+                        run_multi_turn_harness_rollout(
+                            self.gen,
+                            ht,
+                            temperature=self.temperature,
+                            top_p=float(rl.get("top_p", 1.0)),
+                            max_new_tokens_per_turn=h_max_new,
+                            seed=(self.seed * 100_003 + self.step * 997 + t_idx * 131 + ep_idx) % (2**31 - 1),
+                            record_logprobs=record_lp,
+                            logprob_temperature=(self.temperature if self.temperature > 0.0 else None),
+                            depth=self._rollout_depth,
+                            playbook_text=pb_text,
+                        )
+                        for ep_idx in range(g_h)
+                    ]
+                    rw = [float(r.reward) for r in h_results]
+                    all_fail = all(r <= 0.0 for r in rw)
+                    all_fail_oracle = all(r < 1.0 for r in rw)
+                    pass_rate = sum(1 for r in rw if r > 0.0) / max(len(rw), 1)
+                    group_pass_rates.append(pass_rate)
+                    harness_pass_vals.extend(1.0 if r.reward >= 1.0 else 0.0 for r in h_results)
+                    harness_strict_vals.extend(float(r.strict_score) for r in h_results)
+                    harness_turns_vals.extend(float(r.turns_used) for r in h_results)
+                    flat.extend(rw)
+                    lens.extend(sum(1 for bit in r.completion_action_mask if bit) for r in h_results)
+
+                    paths = (
+                        [detect_pathologies(r.assistant_text, reward=r.reward, cfg=sirsi) for r in h_results]
+                        if sirsi.enabled
+                        else []
+                    )
+                    checks = (
+                        [
+                            evaluate_tier_a_checks(
+                                t.verifier,
+                                t.prompt,
+                                r.assistant_text,
+                                r.reward,
+                                r.meta,
+                                p_info,
+                                alpha_check=sirsi.atomic_check_alpha,
+                            )
+                            for r, p_info in zip(h_results, paths)
+                        ]
+                        if (sirsi.enabled and sirsi.atomic_checks_enabled)
+                        else []
+                    )
+                    if self.guard_playbook is not None:
+                        obs_checks = checks or [
+                            evaluate_tier_a_checks(
+                                t.verifier,
+                                t.prompt,
+                                r.assistant_text,
+                                r.reward,
+                                r.meta,
+                                paths[idx_r] if idx_r < len(paths) else None,
+                                alpha_check=sirsi.atomic_check_alpha,
+                            )
+                            for idx_r, r in enumerate(h_results)
+                        ]
+                        self._record_check_obedience(t.verifier, obs_checks, paths)
+
+                    best_check_bits = ()
+                    check_names = ()
+                    if checks and checks[0].bits:
+                        best_check_bits = tuple(
+                            max(ch.bits[j] for ch in checks if len(ch.bits) > j)
+                            for j in range(len(checks[0].bits))
+                        )
+                        check_names = checks[0].names
+
+                    if sirsi.enabled and sirsi.regret_enabled:
+                        dec = self.regret_tracker.classify_and_update(
+                            t.task_id,
+                            pass_rate,
+                            check_bits=best_check_bits,
+                            check_names=check_names,
+                        )
+                        if dec.kind == REGRET_NEWLY_HURT:
+                            n_regret_hurt += 1
+                            self.sampler.record_hurt(t)
+                        elif dec.kind == REGRET_UNSOLVED_CHRONIC:
+                            n_regret_chronic += 1
+                        elif dec.kind == REGRET_PINNED_PASS:
+                            n_regret_pinned += 1
+                            self.sampler.record_pinned(t)
+                    else:
+                        dec = RegretDecision(REGRET_UNSOLVED_NOVEL, 1.0, 0.0, ())
+
+                    shaped_base = []
+                    shaped_checks = []
+                    for idx_s, h_res in enumerate(h_results):
+                        s_pen = 0.0
+                        if sirsi.enabled:
+                            p_info = paths[idx_s]
+                            n_total += 1
+                            if TAG_LOOP_DEGENERATION in p_info.tags:
+                                n_loop += 1
+                            if TAG_UNCLOSED_THINK in p_info.tags:
+                                n_unclosed += 1
+                            if TAG_PREMATURE_EXIT in p_info.tags:
+                                n_premature += 1
+                            if TAG_AI_SLOP in p_info.tags:
+                                n_slop += 1
+                            if sirsi.anti_slop_weight > 0.0:
+                                s_pen = p_info.slop_penalty
+                                slop_pen_sum += s_pen
+                        base_val = float(h_res.reward) - (0.0 if all_fail else s_pen)
+                        shaped_base.append(base_val)
+                        check_credit = checks[idx_s].credit if (checks and h_res.reward < 1.0) else 0.0
+                        shaped_checks.append(base_val + check_credit)
+
+                    if self.failure_ledger is not None:
+                        logged_any = False
+                        regret_extra = {
+                            "regret_kind": dec.kind,
+                            "prev_pass_rate": dec.prev_pass_rate,
+                            "regret_weight": dec.weight,
+                            "regressed_checks": list(dec.regressed_checks),
+                        }
+                        for h_res, p_info in zip(h_results, paths):
+                            if p_info.tags:
+                                self.failure_ledger.record(
+                                    step=self.step,
+                                    task_id=t.task_id,
+                                    tags=p_info.tags,
+                                    reward=float(h_res.reward),
+                                    loop_onset_char=p_info.loop_onset_char,
+                                    prompt=t.prompt,
+                                    bad_completion=h_res.assistant_text,
+                                    **regret_extra,
+                                )
+                                failures_logged += 1
+                                logged_any = True
+                        if all_fail and not logged_any and h_results:
+                            self.failure_ledger.record(
+                                step=self.step,
+                                task_id=t.task_id,
+                                tags=["ALL_FAIL"],
+                                reward=rw[0],
+                                loop_onset_char=None,
+                                prompt=t.prompt,
+                                bad_completion=h_results[0].assistant_text,
+                                **regret_extra,
+                            )
+                            failures_logged += 1
+
+                    if all_fail:
+                        stats["groups/all_fail"] += 1
+                    if all(r >= 1.0 for r in rw):
+                        stats["groups/all_pass"] += 1
+
+                    if checks:
+                        if not all_fail_oracle:
+                            adv = group_advantages(shaped_checks, rl.get("adv_norm", "std"))
+                        else:
+                            has_exec = any(ch.has_exec_pass for ch in checks)
+                            spread = (max(shaped_checks) - min(shaped_checks)) if shaped_checks else 0.0
+                            if has_exec and spread >= sirsi.atomic_check_min_spread:
+                                adv = group_advantages(shaped_checks, norm="mean")
+                            else:
+                                adv = group_advantages(shaped_base, rl.get("adv_norm", "std"))
+                    else:
+                        adv = group_advantages(shaped_base, rl.get("adv_norm", "std"))
+                    if adv is None:
+                        continue
+                    emitted_any = False
+                    for h_res, a in zip(h_results, adv):
+                        comp_mask = [1 if bit else 0 for bit in h_res.completion_action_mask]
+                        if not any(comp_mask):
+                            continue
+                        rlp = (
+                            [float(x) for x in h_res.rollout_logprobs]
+                            if (
+                                record_lp
+                                and h_res.rollout_logprobs is not None
+                                and len(h_res.rollout_logprobs) == len(comp_mask)
+                            )
+                            else None
+                        )
+                        seqs.append(
+                            _Seq(
+                                list(h_res.token_ids),
+                                int(h_res.prompt_len),
+                                float(a),
+                                "pg",
+                                action_mask=comp_mask,
+                                regret_weight=dec.weight,
+                                regret_kind=dec.kind,
+                                rollout_logprobs=rlp,
+                            )
+                        )
+                        emitted_any = True
+                    if emitted_any:
+                        stats["groups/used"] += 1
+
+        # ---- Family-coupled HFE family_pass^4 rollouts (single batched generate)
+        hfe_family_pass_vals: list[float] = []
+        hfe_item_pass_vals: list[float] = []
+        if hfe_tasks:
+            from ..eval.hfe_suite import compute_family_consistency_advantages
+            from ..eval.registry import hfe_prompt
+            from ..eval.scoring import get_scorer
+
+            hfe_scorer = get_scorer("hfe")
+            k_v = max(1, int(rl.get("hfe_samples_per_variant", 2)))
+            flat_prompts: list[Any] = []
+            fam_slices: list[tuple[RLTask, list[dict[str, Any]], list[Any], int, int]] = []
+            for t in hfe_tasks:
+                variants = list(t.item.get("variants") or ())
+                if not variants:
+                    continue
+                v_prompts = [hfe_prompt(v) for v in variants]
+                lo = len(flat_prompts)
+                flat_prompts.extend(v_prompts)
+                fam_slices.append((t, variants, v_prompts, lo, len(flat_prompts)))
+            if flat_prompts:
+                with stage("rl:hfe_rollout"):
+                    hfe_outs_flat = self.gen.generate(
+                        flat_prompts,
+                        max_new_tokens=int(rl.get("max_new_tokens", 1024)),
+                        temperature=self.temperature,
+                        top_p=float(rl.get("top_p", 1.0)),
+                        n=k_v,
+                        seed=self.seed * 100_003 + self.step * 17 + 7,
+                        stop=rl.get("stop"),
+                        **gen_extra,
+                    )
+                for t, variants, v_prompts, lo, hi in fam_slices:
+                    fam_outs = hfe_outs_flat[lo:hi]
+                    var_rewards: list[list[float]] = []
+                    var_metas: list[list[dict[str, Any]]] = []
+                    for v, v_samples in zip(variants, fam_outs):
+                        v_rw: list[float] = []
+                        v_ms: list[dict[str, Any]] = []
+                        for o in v_samples:
+                            ev = hfe_scorer.evaluate(o.text, v)
+                            sc = float(ev.get("score", 0.0))
+                            v_rw.append(sc)
+                            v_ms.append({**ev, "item": v})
+                        var_rewards.append(v_rw)
+                        var_metas.append(v_ms)
+
+                    variant_means = [sum(row) / max(len(row), 1) for row in var_rewards]
+                    family_pass_4 = 1.0 if (variant_means and all(m >= 1.0 for m in variant_means)) else 0.0
+                    mean_variant_pass = sum(variant_means) / max(len(variant_means), 1)
+                    fam_flat_rw = [r for row in var_rewards for r in row]
+                    all_fail_hfe = all(r <= 0.0 for r in fam_flat_rw)
+                    all_pass_hfe = bool(fam_flat_rw) and all(r >= 1.0 for r in fam_flat_rw)
+
+                    hfe_family_pass_vals.append(family_pass_4)
+                    hfe_item_pass_vals.extend(1.0 if r >= 1.0 else 0.0 for r in fam_flat_rw)
+                    flat.extend(fam_flat_rw)
+                    lens.extend(o.completion_tokens for v_samples in fam_outs for o in v_samples)
+                    group_pass_rates.append(mean_variant_pass)
+
+                    fam_paths: list[Any] = []
+                    fam_checks: list[Any] = []
+                    for vp, v_samples, v_rw, v_ms in zip(v_prompts, fam_outs, var_rewards, var_metas):
+                        for o, r, m in zip(v_samples, v_rw, v_ms):
+                            m_full = {
+                                **m,
+                                "family_pass_rate": mean_variant_pass,
+                                "family_consistent": (family_pass_4 >= 1.0),
+                            }
+                            p_info = detect_pathologies(o.text, reward=r, cfg=sirsi) if sirsi.enabled else None
+                            if p_info is not None:
+                                fam_paths.append(p_info)
+                            if (sirsi.enabled and sirsi.atomic_checks_enabled) or self.guard_playbook is not None:
+                                fam_checks.append(
+                                    evaluate_tier_a_checks(
+                                        "hfe_family",
+                                        vp,
+                                        o.text,
+                                        r,
+                                        m_full,
+                                        p_info,
+                                        alpha_check=sirsi.atomic_check_alpha,
+                                    )
+                                )
+                    if self.guard_playbook is not None and fam_checks:
+                        self._record_check_obedience("hfe_family", fam_checks, fam_paths)
+
+                    best_check_bits = ()
+                    check_names = ()
+                    if sirsi.enabled and sirsi.atomic_checks_enabled and fam_checks and fam_checks[0].bits:
+                        best_check_bits = tuple(
+                            max(ch.bits[j] for ch in fam_checks if len(ch.bits) > j)
+                            for j in range(len(fam_checks[0].bits))
+                        )
+                        check_names = fam_checks[0].names
+
+                    fam_regret_pr = 1.0 if family_pass_4 >= 1.0 else mean_variant_pass
+                    if sirsi.enabled and sirsi.regret_enabled:
+                        dec = self.regret_tracker.classify_and_update(
+                            t.task_id,
+                            fam_regret_pr,
+                            check_bits=best_check_bits,
+                            check_names=check_names,
+                        )
+                        if dec.kind == REGRET_NEWLY_HURT:
+                            n_regret_hurt += 1
+                            self.sampler.record_hurt(t)
+                        elif dec.kind == REGRET_UNSOLVED_CHRONIC:
+                            n_regret_chronic += 1
+                        elif dec.kind == REGRET_PINNED_PASS:
+                            n_regret_pinned += 1
+                            self.sampler.record_pinned(t)
+                    else:
+                        dec = RegretDecision(REGRET_UNSOLVED_NOVEL, 1.0, 0.0, ())
+
+                    # Compute family_pass^4 consistency advantages + within-variant centering
+                    fam_adv = compute_family_consistency_advantages(variant_means)
+                    adv_grid: list[list[float]] = []
+                    for i_v, (row, vm) in enumerate(zip(var_rewards, variant_means)):
+                        if all_fail_hfe:
+                            adv_grid.append([0.0 for _ in row])
+                        else:
+                            adv_grid.append([float(fam_adv[i_v]) + 0.5 * (float(r_ij) - vm) for r_ij in row])
+
+                    v_prompt_ids = [self.gen.encode_prompt(vp) for vp in v_prompts]
+                    p_idx = 0
+                    for vp_ids, v_samples, v_rw in zip(v_prompt_ids, fam_outs, var_rewards):
+                        for o, r in zip(v_samples, v_rw):
+                            if sirsi.enabled and p_idx < len(fam_paths):
+                                p_info = fam_paths[p_idx]
+                                n_total += 1
+                                if TAG_LOOP_DEGENERATION in p_info.tags:
+                                    n_loop += 1
+                                if TAG_UNCLOSED_THINK in p_info.tags:
+                                    n_unclosed += 1
+                                if TAG_PREMATURE_EXIT in p_info.tags:
+                                    n_premature += 1
+                                if TAG_AI_SLOP in p_info.tags:
+                                    n_slop += 1
+                                if sirsi.anti_slop_weight > 0.0:
+                                    slop_pen_sum += p_info.slop_penalty
+                                if (
+                                    sirsi.slap_weight > 0.0
+                                    and o.token_ids
+                                    and r <= 0.0
+                                    and (TAG_LOOP_DEGENERATION in p_info.tags or TAG_UNCLOSED_THINK in p_info.tags)
+                                ):
+                                    smask = map_char_span_to_token_mask(
+                                        self.stack.tokenizer,
+                                        list(o.token_ids),
+                                        o.text,
+                                        p_info.loop_onset_char,
+                                        fallback_tail_frac=sirsi.slap_fallback_tail_frac,
+                                    )
+                                    if any(smask):
+                                        slap_candidates.append(
+                                            _Seq(
+                                                vp_ids + list(o.token_ids),
+                                                len(vp_ids),
+                                                -1.0,
+                                                "slap_neg",
+                                                span_mask=smask,
+                                                tags=tuple(p_info.tags),
+                                                regret_weight=dec.weight,
+                                                regret_kind=dec.kind,
+                                            )
+                                        )
+                            p_idx += 1
+
+                    if all_fail_hfe:
+                        stats["groups/all_fail"] += 1
+                    if all_pass_hfe:
+                        stats["groups/all_pass"] += 1
+
+                    has_signal = (not all_fail_hfe) and any(
+                        abs(a_ij) > 1e-12 for row in adv_grid for a_ij in row
+                    )
+                    if not has_signal:
+                        continue
+                    emitted_any = False
+                    for vp_ids, v_samples, a_row in zip(v_prompt_ids, fam_outs, adv_grid):
+                        for o, a_ij in zip(v_samples, a_row):
+                            if not o.token_ids:
+                                continue
+                            rlp = (
+                                [float(x) for x in o.logprobs]
+                                if (record_lp and o.logprobs is not None and len(o.logprobs) == len(o.token_ids))
+                                else None
+                            )
+                            seqs.append(
+                                _Seq(
+                                    vp_ids + list(o.token_ids),
+                                    len(vp_ids),
+                                    float(a_ij),
+                                    "pg",
+                                    regret_weight=dec.weight,
+                                    regret_kind=dec.kind,
+                                    rollout_logprobs=rlp,
+                                )
+                            )
+                            emitted_any = True
+                    if emitted_any:
+                        stats["groups/used"] += 1
+
         if sirsi.enabled and sirsi.slap_max_seqs_per_step > 0:
             slap_candidates.sort(
                 key=lambda s: (s.regret_kind == REGRET_NEWLY_HURT, s.regret_weight),
@@ -1135,6 +1992,15 @@ class GRPOTrainer:
             stats[k] /= n
         stats["completion/mean_tokens"] = sum(lens) / max(len(lens), 1)
         stats["teacher/calls"], stats["teacher/verified"] = float(teacher_calls), float(teacher_ok)
+        if harness_pass_vals:
+            stats["harness/pass_rate"] = sum(harness_pass_vals) / float(len(harness_pass_vals))
+            stats["harness/strict_score_mean"] = sum(harness_strict_vals) / float(len(harness_strict_vals))
+            stats["harness/mean_turns"] = sum(harness_turns_vals) / float(len(harness_turns_vals))
+        if hfe_family_pass_vals:
+            stats["hfe/family_pass_4"] = sum(hfe_family_pass_vals) / float(len(hfe_family_pass_vals))
+            stats["hfe/item_pass_rate"] = sum(hfe_item_pass_vals) / float(max(len(hfe_item_pass_vals), 1))
+        if self.guard_playbook is not None:
+            stats.update(self._guard_playbook_metrics())
         if sirsi.enabled:
             denom = float(max(n_total, 1))
             stats["sirsi/loop_degen_rate"] = n_loop / denom
@@ -1182,7 +2048,15 @@ class GRPOTrainer:
                 for s in slap
             ),
         )
-        n_pg_tok = max(1, sum(len(s.ids) - s.n_prompt for s in pg))
+        n_pg_tok = max(
+            1,
+            sum(
+                sum(1 for b in (s.action_mask[1:] if s.n_prompt == 0 else s.action_mask) if b)
+                if s.action_mask is not None
+                else max(0, len(s.ids) - s.n_prompt)
+                for s in pg
+            ),
+        )
         n_te_tok = max(1, sum(len(s.ids) - s.n_prompt for s in te))
         old: list[torch.Tensor | None] = [None] * len(chunks)
         if epochs > 1:
@@ -1364,11 +2238,14 @@ class GRPOTrainer:
 
     # ------------------------------------------------------------------ regression gate
     def gate(self) -> dict[str, Any]:
-        from ..eval.runners import run_benchmark
+        from ..eval.runners import _depth_label, _deterministic_fp32_matmul_ctx, run_benchmark
 
         gcfg = dict(self.rl.get("gate") or {})
         mode = str(gcfg.get("mode", "aggregate")).strip().lower()
         require(mode in ("aggregate", "soft_hurt"), "rl.gate.mode must be 'aggregate' or 'soft_hurt'", mode=mode)
+        det_fp32 = bool(gcfg.get("deterministic_fp32_matmul", False))
+        rollback_lr_decay = float(gcfg.get("rollback_lr_decay", 1.0))
+        rollback_lr_floor = float(gcfg.get("rollback_lr_floor", 0.25))
         depth = (gcfg.get("depth") or self.stack.loop.spec.num_passes) if self.stack.loop is not None else None
         gate_dir = os.path.join(self.run_dir, "gate", f"step_{self.step:07d}")
         scores: list[float] = []
@@ -1377,14 +2254,108 @@ class GRPOTrainer:
         res: dict[str, float] = {}
         cur_items: dict[str, float] = {}
         item_weights: dict[str, float] = {}
+        harness_eval_tasks: list[Any] | None = None
+        harness_eval_items: dict[str, float] | None = None
+        harness_eval_max_new = 512
+        harness_eval_seed = 0
         for entry in gcfg.get("benchmarks") or []:
             b = {"name": entry} if isinstance(entry, str) else dict(entry)
             b_name = str(b["name"])
             b_weight = float(b.get("weight", 1.0))
             self.stack.model.eval()
+            if b_name == "agent_harness_eval":
+                from ..env.agent_harness import build_builtin_harness_tasks, evaluate_harness_benchmark
+
+                h_seed = int(b.get("seed", 0))
+                h_max_new = int(b.get("max_new_tokens", 512))
+                raw_tasks = b.get("tasks")
+                eval_tasks = (
+                    list(raw_tasks)
+                    if raw_tasks is not None
+                    else build_builtin_harness_tasks("eval", seed=h_seed)
+                )
+                if b.get("limit") is not None:
+                    eval_tasks = eval_tasks[: int(b["limit"])]
+                with _deterministic_fp32_matmul_ctx(det_fp32):
+                    h_eval = evaluate_harness_benchmark(
+                        self.gen,
+                        eval_tasks,
+                        max_new_tokens_per_turn=h_max_new,
+                        depth=depth,
+                        playbook_text=self._active_playbook_text(domain="harness"),
+                        seed=h_seed,
+                    )
+                h_results = list(h_eval.get("results") or ())
+                b_score = float(h_eval.get("pass_rate", h_eval.get("mean_reward", 0.0)))
+                if h_results:
+                    raw_items = {str(r.task_id): float(r.reward) for r in h_results}
+                    b_mean_len = sum(
+                        sum(1 for bit in r.completion_action_mask if bit) for r in h_results
+                    ) / float(max(len(h_results), 1))
+                else:
+                    h_item_rows = list(h_eval.get("items") or ())
+                    raw_items = {str(it["task_id"]): float(it.get("reward", 0.0)) for it in h_item_rows}
+                    b_mean_len = float(h_eval.get("mean_completion_tokens", 0.0))
+                label = _depth_label(depth)
+                h_bdir = os.path.join(gate_dir, "agent_harness_eval")
+                os.makedirs(h_bdir, exist_ok=True)
+                with open(os.path.join(h_bdir, f"depth_{label}.jsonl"), "w", encoding="utf-8") as hf:
+                    if h_results:
+                        for r in h_results:
+                            hf.write(
+                                json.dumps(
+                                    {
+                                        "id": str(r.task_id),
+                                        "depth": label,
+                                        "harness_mode": str(r.harness_mode),
+                                        "mean_score": float(r.reward),
+                                        "strict_score": float(r.strict_score),
+                                        "turns_used": int(r.turns_used),
+                                        "completion_tokens": sum(
+                                            1 for bit in r.completion_action_mask if bit
+                                        ),
+                                        "meta": dict(r.meta),
+                                    },
+                                    default=str,
+                                )
+                                + "\n"
+                            )
+                    else:
+                        for it in h_eval.get("items") or ():
+                            hf.write(
+                                json.dumps(
+                                    {
+                                        "id": str(it["task_id"]),
+                                        "depth": label,
+                                        "harness_mode": str(it.get("harness_mode", "")),
+                                        "mean_score": float(it.get("reward", 0.0)),
+                                        "strict_score": float(it.get("strict_score", 0.0)),
+                                        "turns_used": int(it.get("turns_used", 0)),
+                                        "meta": dict(it.get("meta") or {}),
+                                    },
+                                    default=str,
+                                )
+                                + "\n"
+                            )
+                harness_eval_tasks = eval_tasks
+                harness_eval_items = dict(raw_items)
+                harness_eval_max_new = h_max_new
+                harness_eval_seed = h_seed
+                scores.append(b_score * b_weight)
+                weights.append(b_weight)
+                lens.append(b_mean_len)
+                res[b_name] = b_score
+                if mode == "soft_hurt":
+                    w_i = b_weight / float(max(len(raw_items), 1))
+                    for item_id, item_sc in raw_items.items():
+                        key = f"{b_name}::{item_id}"
+                        cur_items[key] = max(0.0, min(1.0, float(item_sc)))
+                        item_weights[key] = w_i
+                continue
             summ = run_benchmark(b_name, self.gen, limit=b.get("limit"), depths=[depth],
                                  n_samples=int(b.get("n_samples", 1)), max_new_tokens=b.get("max_new_tokens"),
-                                 out_dir=gate_dir, offline_items=b.get("offline_items"), seed=int(b.get("seed", 0)))
+                                 out_dir=gate_dir, offline_items=b.get("offline_items"), seed=int(b.get("seed", 0)),
+                                 deterministic_fp32_matmul=det_fp32)
             label, d = next(iter(summ["depths"].items()))
             b_score = float(d.get("mean_score", 0.0))
             scores.append(b_score * b_weight)
@@ -1431,6 +2402,7 @@ class GRPOTrainer:
             min_soft_hurt = float(gcfg.get("min_soft_hurt", 0.0))
             max_hurt_frac = float(gcfg.get("max_hurt_frac", 0.05))
             max_bench_drop = float(gcfg.get("max_bench_drop", 0.025))
+            allow_zero_tie = bool(gcfg.get("allow_zero_soft_hurt_on_gain", False))
             is_baseline = not self.best_gate_items
             if is_baseline:
                 common = sorted(cur_items)
@@ -1455,14 +2427,18 @@ class GRPOTrainer:
                     res[b_k] + 1e-12 >= self.best_bench_scores.get(b_k, 0.0) - max_bench_drop
                     for b_k in res
                 )
-                soft_ok = (
-                    (soft_hurt > 0.0)
-                    if hurt > 0.0
-                    else (
+                if hurt > 0.0:
+                    soft_ok = (soft_hurt > 0.0) or (
+                        allow_zero_tie
+                        and soft_hurt >= -1e-12
+                        and self.best_gate is not None
+                        and score > self.best_gate + 1e-12
+                    )
+                else:
+                    soft_ok = (
                         soft_hurt >= min_soft_hurt
                         and score + 1e-12 >= (self.best_gate if self.best_gate is not None else 0.0) + min_delta
                     )
-                )
                 should_promote = ok_len and ok_bench and (hurt_frac <= max_hurt_frac + 1e-12) and soft_ok
 
             if should_promote:
@@ -1493,6 +2469,7 @@ class GRPOTrainer:
                 "tau": float(tau),
                 "lambda_hurt": float(lambda_hurt),
                 "min_soft_hurt": float(min_soft_hurt),
+                "allow_zero_soft_hurt_on_gain": bool(allow_zero_tie),
                 "max_hurt_frac": float(max_hurt_frac),
                 "max_bench_drop": float(max_bench_drop),
                 "gain": float(gain),
@@ -1512,10 +2489,33 @@ class GRPOTrainer:
                 "item_scores": {k: float(v) for k, v in sorted(cur_items.items())},
             }
         else:
+            is_baseline = self.best_gate is None
             improved = self.best_gate is None or score >= self.best_gate + min_delta
             should_promote = improved and ok_len
             if should_promote:
                 self.best_gate, self.best_len = score, mean_len
+
+        if self.guard_playbook is not None:
+            gate_metrics.update(
+                self._update_guard_playbook_at_gate(
+                    gcfg=gcfg,
+                    det_fp32=det_fp32,
+                    depth=depth,
+                    harness_eval_tasks=harness_eval_tasks,
+                    harness_eval_items=harness_eval_items,
+                    harness_max_new=harness_eval_max_new,
+                    harness_seed=harness_eval_seed,
+                )
+            )
+
+        if should_promote and not is_baseline:
+            if rollback_lr_decay < 1.0:
+                self._rollback_lr_mult = min(1.0, self._rollback_lr_mult / max(rollback_lr_decay, 1e-6))
+            else:
+                self._rollback_lr_mult = 1.0
+            if rollback_lr_decay < 1.0 or self._rollback_lr_mult != 1.0:
+                self._apply_rollback_lr_mult()
+        gate_metrics["gate/rollback_lr_mult"] = float(self._rollback_lr_mult)
 
         path = self._save_ckpt(metrics=gate_metrics)
         if should_promote:
@@ -1551,11 +2551,18 @@ class GRPOTrainer:
                 else:
                     self._reset_optim_state(int(st_ck.get("step", 0)))
                 self.opt.zero_grad(set_to_none=True)
+                if rollback_lr_decay < 1.0 or self._rollback_lr_mult != 1.0:
+                    self._rollback_lr_mult = max(
+                        rollback_lr_floor, self._rollback_lr_mult * rollback_lr_decay
+                    )
+                    self._apply_rollback_lr_mult()
+                gate_metrics["gate/rollback_lr_mult"] = float(self._rollback_lr_mult)
                 decision = f"rolled back to {os.path.basename(prom)}"
             else:
                 decision = "rejected (no rollback)"
 
         if diff_payload is not None:
+            diff_payload["rollback_lr_mult"] = float(self._rollback_lr_mult)
             diff_payload["decision"] = decision
             os.makedirs(gate_dir, exist_ok=True)
             with open(os.path.join(gate_dir, "soft_hurt_diff.json"), "w", encoding="utf-8") as df:
@@ -1567,7 +2574,7 @@ class GRPOTrainer:
 
     # ------------------------------------------------------------------ main loop
     def _state(self) -> dict[str, Any]:
-        return {
+        st: dict[str, Any] = {
             "stage": self.cfg.get("stage"),
             "sampler": self.sampler.state_dict(),
             "temperature": self.temperature,
@@ -1578,8 +2585,15 @@ class GRPOTrainer:
             "best_bench_scores": dict(self.best_bench_scores),
             "pinned_passed": sorted(self.pinned_passed),
             "regret_tracker": self.regret_tracker.state_dict(),
+            "rollback_lr_mult": float(self._rollback_lr_mult),
             "stack": self.stack.describe(),
         }
+        if self.guard_playbook is not None:
+            st["guard_playbook"] = self.guard_playbook.state_dict()
+            st["prev_check_obey"] = dict(self._prev_check_obey)
+            st["curr_check_obey"] = dict(self._curr_check_obey)
+            st["check_obey_hits"] = {k: [float(v[0]), float(v[1])] for k, v in self._check_obey_hits.items()}
+        return st
 
     def _save_ckpt(self, *, completed: bool = False, metrics: dict[str, Any] | None = None) -> str:
         raw_cfg = self.cfg.to_dict() if hasattr(self.cfg, "to_dict") else dict(self.cfg)
@@ -1662,6 +2676,23 @@ class GRPOTrainer:
         self.pinned_passed = {str(k) for k in (st.get("pinned_passed") or ())}
         if isinstance(st.get("regret_tracker"), dict):
             self.regret_tracker.load_state_dict(st["regret_tracker"])
+        self._rollback_lr_mult = float(st.get("rollback_lr_mult", 1.0))
+        if self._rollback_lr_mult != 1.0:
+            self._apply_rollback_lr_mult()
+        if self.guard_playbook is not None:
+            if isinstance(st.get("guard_playbook"), Mapping):
+                self.guard_playbook.load_state_dict(st["guard_playbook"])
+            self._prev_check_obey = {
+                str(k): float(v) for k, v in (st.get("prev_check_obey") or {}).items()
+            }
+            self._curr_check_obey = {
+                str(k): float(v) for k, v in (st.get("curr_check_obey") or {}).items()
+            }
+            self._check_obey_hits = {
+                str(k): [float(v[0]), float(v[1])]
+                for k, v in (st.get("check_obey_hits") or {}).items()
+                if isinstance(v, (list, tuple)) and len(v) == 2
+            }
         ck_path = ck.get("path")
         if (self.best_gate_items or self.best_gate is not None) and self.ckpt.promoted() is None and ck_path:
             self.ckpt._write_pointer("PROMOTED", str(ck_path))

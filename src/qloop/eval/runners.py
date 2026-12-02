@@ -11,6 +11,7 @@ produces the same samples as an uninterrupted one.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -19,7 +20,7 @@ import os
 import time
 import traceback
 import zlib
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
 from qloop.debug import require, stage
@@ -33,6 +34,31 @@ log = logging.getLogger("qloop")
 
 def _depth_label(d: int | None) -> str:
     return "native" if d is None else str(int(d))
+
+
+@contextlib.contextmanager
+def _deterministic_fp32_matmul_ctx(enabled: bool) -> Iterator[None]:
+    """Disable CUDA TF32 matmul & cuDNN for deterministic FP32 eval/gating, restoring both on exit."""
+    if not enabled:
+        yield
+        return
+    try:
+        import torch
+    except ImportError:
+        yield
+        return
+    if not torch.cuda.is_available():
+        yield
+        return
+    prev_matmul = torch.backends.cuda.matmul.allow_tf32
+    prev_cudnn = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_matmul
+        torch.backends.cudnn.allow_tf32 = prev_cudnn
 
 
 _RUN_IDENTITY_KEYS = ("model_id", "checkpoint_sha", "active_passes", "config_hash", "dataset_rev")
@@ -518,7 +544,8 @@ def run_benchmark(spec: BenchmarkSpec | str, generator: Any, limit: int | None =
                   chunk_size: int | None = None, allow_mixed_cache: bool = False,
                   model_id: str | None = None, checkpoint_sha: str | None = None,
                   checkpoint_path: str | None = None, dataset_rev: str | None = None,
-                  persona: str | None = None) -> dict[str, Any]:
+                  persona: str | None = None,
+                  deterministic_fp32_matmul: bool = False) -> dict[str, Any]:
     persona_prompt = resolve_system_prompt(persona)
     persona_key = persona.strip().lower() if (persona is not None and persona_prompt is not None) else None
     spec = get_spec(spec) if isinstance(spec, str) else spec
@@ -560,6 +587,8 @@ def run_benchmark(spec: BenchmarkSpec | str, generator: Any, limit: int | None =
             cfg["revision"] = spec.revision
         if persona_key is not None:
             cfg["persona"] = persona_key
+        if deterministic_fp32_matmul:
+            cfg["deterministic_fp32_matmul"] = True
         run_identity = build_run_identity(
             spec,
             generator,
@@ -644,66 +673,67 @@ def run_benchmark(spec: BenchmarkSpec | str, generator: Any, limit: int | None =
 
         bs = int(chunk_size or max(1, getattr(generator, "batch_size", 1)))
         per_depth: dict[str, Any] = {}
-        for d in depths:
-            label = _depth_label(d)
-            path = os.path.join(bdir, f"depth_{label}.jsonl")
-            done = _read_jsonl(path)
-            todo = [it for it in items if str(it["id"]) not in done]
-            log.info("%s depth=%s: %d items (%d done, %d to run), n=%d, max_new=%d", spec.name, label, len(items),
-                     len(items) - len(todo), len(todo), n_samples, max_new)
-            t0 = time.time()
-            with open(path, "a", encoding="utf-8") as fout:
-                for c in range(0, len(todo), bs):
-                    chunk = todo[c:c + bs]
-                    prompts = [spec.build_prompt(it) for it in chunk]
-                    if persona_prompt is not None:
-                        prompts = [apply_persona(msgs, persona_key) for msgs in prompts]
-                    seeds = [_item_seed(seed, it["id"]) for it in chunk]
-                    outs = generator.generate(prompts, max_new_tokens=max_new, temperature=temperature, top_p=top_p,
-                                              n=n_samples, seed=seeds, top_k=top_k, depth=d)
-                    for it, samples in zip(chunk, outs):
-                        recs = []
-                        for o in samples:
-                            try:
-                                ev = scorer.evaluate(o.text, it)
-                            except Exception as e:  # a scorer bug must not kill a multi-hour run
-                                log.error("%s: scorer failed on item %s: %r", spec.name, it["id"], e)
-                                ev = {"score": 0.0, "pred": None, "error": f"scorer: {type(e).__name__}: {e}",
-                                      "traceback": traceback.format_exc()[-2000:]}
-                            pred = ev.get("pred")
-                            if pred is not None and not isinstance(pred, (str, int, float, bool)):
-                                ev["pred"] = json.dumps(pred, default=str)
-                            recs.append({"text": o.text, "completion_tokens": o.completion_tokens,
-                                         "prompt_tokens": o.prompt_tokens, "finish_reason": o.finish_reason, **ev})
-                        rec = {"id": str(it["id"]), "depth": label, "answer": it.get("answer"), "samples": recs,
-                               "mean_score": sum(r["score"] for r in recs) / len(recs)}
-                        fout.write(json.dumps(rec, default=str) + "\n")
-                        fout.flush()
-                        done[rec["id"]] = rec
-            dt = time.time() - t0
-            records = [done[str(it["id"])] for it in items if str(it["id"]) in done]
-            summ = summarize_records(records, spec.scorer)
-            summ["item_scores"] = {str(r["id"]): float(r["mean_score"]) for r in records}
-            if spec.kind == "hfe" or any(
-                it.get("family_id") is not None and it.get("family_id") != "" for it in items
-            ):
-                family_k = int(spec.extra.get("family_k", 4))
-                matched_items = [it for it in items if str(it["id"]) in done]
-                fam = compute_family_pass_k(matched_items, summ["item_scores"], k=family_k)
-                summ[f"family_pass_{family_k}"] = fam[f"family_pass_{family_k}"]
-                if family_k != 4:
-                    summ["family_pass_4"] = compute_family_pass_k(matched_items, summ["item_scores"], k=4)[
-                        "family_pass_4"
-                    ]
-                summ["n_families"] = fam["n_families"]
-                summ["n_complete_families"] = fam["n_complete_families"]
-                summ["n_passed_families"] = fam["n_passed_families"]
-                if "by_capability" in fam:
-                    summ["by_capability"] = fam["by_capability"]
-            summ["wall_s_this_run"] = round(dt, 2)
-            per_depth[label] = summ
-            log.info("%s depth=%s: mean=%.4f %s", spec.name, label, summ.get("mean_score", float("nan")),
-                     {k: round(v, 4) for k, v in summ.items() if k.startswith(("pass@", "maj@", "family_pass_"))})
+        with _deterministic_fp32_matmul_ctx(deterministic_fp32_matmul):
+            for d in depths:
+                label = _depth_label(d)
+                path = os.path.join(bdir, f"depth_{label}.jsonl")
+                done = _read_jsonl(path)
+                todo = [it for it in items if str(it["id"]) not in done]
+                log.info("%s depth=%s: %d items (%d done, %d to run), n=%d, max_new=%d", spec.name, label, len(items),
+                         len(items) - len(todo), len(todo), n_samples, max_new)
+                t0 = time.time()
+                with open(path, "a", encoding="utf-8") as fout:
+                    for c in range(0, len(todo), bs):
+                        chunk = todo[c:c + bs]
+                        prompts = [spec.build_prompt(it) for it in chunk]
+                        if persona_prompt is not None:
+                            prompts = [apply_persona(msgs, persona_key) for msgs in prompts]
+                        seeds = [_item_seed(seed, it["id"]) for it in chunk]
+                        outs = generator.generate(prompts, max_new_tokens=max_new, temperature=temperature, top_p=top_p,
+                                                  n=n_samples, seed=seeds, top_k=top_k, depth=d)
+                        for it, samples in zip(chunk, outs):
+                            recs = []
+                            for o in samples:
+                                try:
+                                    ev = scorer.evaluate(o.text, it)
+                                except Exception as e:  # a scorer bug must not kill a multi-hour run
+                                    log.error("%s: scorer failed on item %s: %r", spec.name, it["id"], e)
+                                    ev = {"score": 0.0, "pred": None, "error": f"scorer: {type(e).__name__}: {e}",
+                                          "traceback": traceback.format_exc()[-2000:]}
+                                pred = ev.get("pred")
+                                if pred is not None and not isinstance(pred, (str, int, float, bool)):
+                                    ev["pred"] = json.dumps(pred, default=str)
+                                recs.append({"text": o.text, "completion_tokens": o.completion_tokens,
+                                             "prompt_tokens": o.prompt_tokens, "finish_reason": o.finish_reason, **ev})
+                            rec = {"id": str(it["id"]), "depth": label, "answer": it.get("answer"), "samples": recs,
+                                   "mean_score": sum(r["score"] for r in recs) / len(recs)}
+                            fout.write(json.dumps(rec, default=str) + "\n")
+                            fout.flush()
+                            done[rec["id"]] = rec
+                dt = time.time() - t0
+                records = [done[str(it["id"])] for it in items if str(it["id"]) in done]
+                summ = summarize_records(records, spec.scorer)
+                summ["item_scores"] = {str(r["id"]): float(r["mean_score"]) for r in records}
+                if spec.kind == "hfe" or any(
+                    it.get("family_id") is not None and it.get("family_id") != "" for it in items
+                ):
+                    family_k = int(spec.extra.get("family_k", 4))
+                    matched_items = [it for it in items if str(it["id"]) in done]
+                    fam = compute_family_pass_k(matched_items, summ["item_scores"], k=family_k)
+                    summ[f"family_pass_{family_k}"] = fam[f"family_pass_{family_k}"]
+                    if family_k != 4:
+                        summ["family_pass_4"] = compute_family_pass_k(matched_items, summ["item_scores"], k=4)[
+                            "family_pass_4"
+                        ]
+                    summ["n_families"] = fam["n_families"]
+                    summ["n_complete_families"] = fam["n_complete_families"]
+                    summ["n_passed_families"] = fam["n_passed_families"]
+                    if "by_capability" in fam:
+                        summ["by_capability"] = fam["by_capability"]
+                summ["wall_s_this_run"] = round(dt, 2)
+                per_depth[label] = summ
+                log.info("%s depth=%s: mean=%.4f %s", spec.name, label, summ.get("mean_score", float("nan")),
+                         {k: round(v, 4) for k, v in summ.items() if k.startswith(("pass@", "maj@", "family_pass_"))})
         summary: dict[str, Any] = {
             "benchmark": spec.name,
             "kind": spec.kind,
@@ -761,7 +791,7 @@ def run_suite(suite_cfg: dict[str, Any], generator: Any, out_dir: str,
     results: dict[str, Any] = {}
     allowed = {"limit", "depths", "n_samples", "max_new_tokens", "temperature", "top_p", "top_k", "seed",
                "chunk_size", "allow_mixed_cache", "model_id", "checkpoint_sha", "checkpoint_path", "dataset_rev",
-               "persona"}
+               "persona", "deterministic_fp32_matmul"}
     for entry in cfg["benchmarks"]:
         e = {"name": entry} if isinstance(entry, str) else _as_dict(entry)
         name = e.get("name")

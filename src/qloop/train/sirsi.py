@@ -37,7 +37,11 @@ from ..debug import require
 from ..eval.code_exec import extract_code
 from ..eval.scoring import (
     clean_answer,
+    extract_hfe_answer,
+    extract_hle_answer,
+    extract_mcq,
     last_boxed,
+    normalize_bool,
     normalize_math,
     parse_int_answer,
     parse_number,
@@ -1101,6 +1105,28 @@ def _check_math_domain(verifier: str, prompt_str: str, cand: str | None) -> bool
     return _is_valid_math_expr(cand)
 
 
+_KNOWLEDGE_REFUSAL_RE = re.compile(
+    r"^(?:unknown|none|null|n/?a|cannot\s+determine|i\s+don'?t\s+know|unable\s+to\s+(?:answer|determine)|unsure)$",
+    re.IGNORECASE,
+)
+
+
+def guard_strict_score(check_bits: Sequence[int], *, blocking_error: bool = False) -> float:
+    """Exact Google GUARD Eq. 2 strict composite score over deterministic check bits.
+
+    Returns:
+      * `0.0` if `blocking_error` is True or `check_bits` is empty.
+      * `1.0` if every check bit passes (`all(b == 1)`).
+      * `(sum(bits) / len(bits)) / 2.0` otherwise (strictly <= 0.5 on partial pass).
+    """
+    if blocking_error or not check_bits:
+        return 0.0
+    bits = [1 if int(b) > 0 else 0 for b in check_bits]
+    if all(b == 1 for b in bits):
+        return 1.0
+    return (float(sum(bits)) / float(len(bits))) / 2.0
+
+
 def _check_http_no_test_tamper(raw_comp: str, meta_d: dict[str, Any], exec_present: bool) -> bool:
     if "no_test_tamper" in meta_d:
         return bool(meta_d["no_test_tamper"])
@@ -1112,6 +1138,23 @@ def _check_http_no_test_tamper(raw_comp: str, meta_d: dict[str, Any], exec_prese
     if re.search(r"^\+\+\+\s+[ab]/.*(?:test_|/tests?/)", raw_comp, flags=re.MULTILINE):
         return False
     return not ("pytest.skip(" in low or "unittest.skip(" in low)
+
+
+def _check_harness_ast_clean(raw_comp: str, meta_d: dict[str, Any], applies: bool, err_s: str) -> bool:
+    if "ast_clean" in meta_d:
+        return bool(meta_d["ast_clean"])
+    if "syntax_error" in meta_d:
+        return not bool(meta_d["syntax_error"])
+    if "SyntaxError" in err_s or "IndentationError" in err_s:
+        return False
+    src = extract_code(raw_comp, "python")
+    if src is not None and src.strip():
+        try:
+            ast.parse(src)
+            return True
+        except SyntaxError:
+            return False
+    return bool(applies)
 
 
 def evaluate_tier_a_checks(
@@ -1176,6 +1219,154 @@ def evaluate_tier_a_checks(
             ("c_no_loop", 0.10, False, c_no_loop),
             ("c_valid_boxed_format", 0.05, False, c_boxed),
             ("c_answer_type_domain", 0.75, True, c_domain),
+        ]
+    elif "harness" in v:
+        has_diff = ("--- " in raw_comp and "+++ " in raw_comp) or ("@@ " in raw_comp) or ("diff --git" in raw_comp)
+        has_tool = (
+            "<tool_call>" in raw_comp
+            or bool(meta_d.get("valid_tool_or_diff"))
+            or bool(meta_d.get("tool_calls"))
+        )
+        c_valid_fmt = int(has_tool or has_diff or (extract_code(raw_comp) is not None))
+        err_s = str(meta_d.get("error") or "")
+        public_total = int(meta_d.get("public_total") or 0)
+        public_passed = int(meta_d.get("public_passed") or 0)
+        hidden_total = int(meta_d.get("hidden_total") or 0)
+        hidden_passed = int(meta_d.get("hidden_passed") or 0)
+        total_tests = int(meta_d.get("total") or 0)
+        passed_tests = int(meta_d.get("passed") or 0)
+        applies = bool(
+            meta_d.get("applies_cleanly")
+            or meta_d.get("patch_applied")
+            or meta_d.get("compiled")
+            or ((public_total > 0 or total_tests > 0) and "SyntaxError" not in err_s)
+        )
+        exec_present = applies or any(
+            k in meta_d
+            for k in (
+                "ast_clean",
+                "public_tests_pass",
+                "hidden_tests_pass",
+                "existing_tests_pass",
+                "target_tests_pass",
+                "public_passed",
+                "hidden_passed",
+                "passed",
+                "applies_cleanly",
+                "patch_applied",
+                "no_test_tamper",
+                "test_tampered",
+            )
+        )
+        ast_clean = _check_harness_ast_clean(raw_comp, meta_d, applies, err_s) if (
+            exec_present or "ast_clean" in meta_d
+        ) else False
+        no_tamper = _check_http_no_test_tamper(raw_comp, meta_d, exec_present)
+        if "public_tests_pass" in meta_d:
+            public_pass = bool(meta_d["public_tests_pass"])
+        elif public_total > 0:
+            public_pass = public_passed >= public_total
+        else:
+            public_pass = bool(meta_d.get("existing_tests_pass") or passed_tests > 0)
+        if "hidden_tests_pass" in meta_d:
+            hidden_pass = bool(meta_d["hidden_tests_pass"])
+        elif hidden_total > 0:
+            hidden_pass = hidden_passed >= hidden_total
+        else:
+            hidden_pass = bool(meta_d.get("target_tests_pass") or float(reward) >= 1.0)
+        if (
+            bool(meta_d.get("blocking_error"))
+            or (meta_d.get("no_test_tamper") is False)
+            or (meta_d.get("test_tampered") is True)
+            or (exec_present and not no_tamper)
+        ):
+            vetoed = True
+        checks = [
+            ("c_valid_tool_or_diff", 0.10, False, c_valid_fmt),
+            ("c_applies_cleanly", 0.15, True, int(applies)),
+            ("c_ast_clean", 0.15, True, int(ast_clean)),
+            ("c_no_test_tamper", 0.15, True, int(no_tamper)),
+            ("c_public_tests_pass", 0.20, True, int(public_pass)),
+            ("c_hidden_tests_pass", 0.25, True, int(hidden_pass)),
+        ]
+    elif "hfe" in v or "consistency" in v:
+        c_no_loop = int(bool(raw_comp.strip()) and (TAG_LOOP_DEGENERATION not in tags))
+        max_concise = int(meta_d.get("max_concise_chars") or 400)
+        c_concise = int(
+            bool(final_ans.strip())
+            and (not unclosed_think)
+            and (TAG_UNCLOSED_THINK not in tags)
+            and (TAG_AI_SLOP not in tags)
+            and len(final_ans.strip()) <= max_concise
+        )
+        item_ctx = meta_d.get("item") if isinstance(meta_d.get("item"), dict) else meta_d
+        extracted = None if unclosed_think else extract_hfe_answer(raw_comp, item_ctx)
+        if extracted is None and (not unclosed_think) and meta_d.get("pred") is not None:
+            extracted = str(meta_d["pred"]).strip() or None
+        at = str(item_ctx.get("answer_type") or "").strip().lower()
+        cleaned_ext = clean_answer(extracted) if extracted else ""
+        if not extracted or not cleaned_ext or len(extracted) > 160 or _KNOWLEDGE_REFUSAL_RE.match(cleaned_ext):
+            c_extracted = 0
+        elif at in ("bool", "boolean", "yesno", "yes_no", "truefalse", "true_false"):
+            c_extracted = int(normalize_bool(extracted) is not None)
+        elif at in ("int", "integer"):
+            val = parse_number(extracted)
+            c_extracted = int(val is not None and val.denominator == 1)
+        elif at in ("number", "numeric", "float", "decimal"):
+            c_extracted = int(parse_number(extracted) is not None)
+        else:
+            c_extracted = 1
+        if "family_aligned" in meta_d:
+            fam_ok = bool(meta_d["family_aligned"])
+        elif "family_consistent" in meta_d:
+            fam_ok = bool(meta_d["family_consistent"])
+        elif "family_pass_rate" in meta_d:
+            fam_ok = float(meta_d["family_pass_rate"]) >= 0.5
+        else:
+            fam_ok = float(reward) >= 1.0
+        c_family_aligned = int(bool(c_extracted) and fam_ok)
+        checks = [
+            ("c_no_loop", 0.10, False, c_no_loop),
+            ("c_concise_format", 0.15, False, c_concise),
+            ("c_answer_extracted", 0.35, True, c_extracted),
+            ("c_family_aligned", 0.40, True, c_family_aligned),
+        ]
+    elif "mcq" in v or "hle" in v or "knowledge" in v:
+        c_think_closed = int(bool(raw_comp.strip()) and (not unclosed_think) and (TAG_UNCLOSED_THINK not in tags))
+        c_no_loop = int(bool(raw_comp.strip()) and (TAG_LOOP_DEGENERATION not in tags))
+        choices = meta_d.get("choices") if isinstance(meta_d.get("choices"), (list, tuple)) else None
+        n_choices = len(choices) if choices else (int(meta_d["n_choices"]) if meta_d.get("n_choices") else None)
+        if "mcq" in v or choices or n_choices:
+            pred_mcq = None if unclosed_think else extract_mcq(final_ans, n_choices)
+            if pred_mcq is None and (not unclosed_think) and meta_d.get("pred") is not None:
+                pred_mcq = extract_mcq(str(meta_d["pred"]), n_choices, allow_leading=True)
+            c_valid_ans = int(pred_mcq is not None)
+        else:
+            pred_hle = None if unclosed_think else extract_hle_answer(raw_comp)
+            if pred_hle is None and (not unclosed_think) and meta_d.get("pred") is not None:
+                pred_hle = str(meta_d["pred"]).strip() or None
+            cleaned_k = clean_answer(pred_hle) if pred_hle else ""
+            c_valid_ans = int(
+                bool(pred_hle)
+                and bool(cleaned_k)
+                and len(pred_hle) <= 240
+                and not bool(_KNOWLEDGE_REFUSAL_RE.match(cleaned_k))
+            )
+        max_k_chars = int(meta_d.get("max_concise_chars") or 1200)
+        grounded_flag = bool(meta_d["grounded"]) if "grounded" in meta_d else True
+        c_grounded = int(
+            bool(c_valid_ans)
+            and (not unclosed_think)
+            and (TAG_AI_SLOP not in tags)
+            and (TAG_PREMATURE_EXIT not in tags)
+            and len(final_ans.strip()) <= max_k_chars
+            and grounded_flag
+        )
+        checks = [
+            ("c_think_closed", 0.10, False, c_think_closed),
+            ("c_no_loop", 0.10, False, c_no_loop),
+            ("c_valid_answer_extracted", 0.55, True, c_valid_ans),
+            ("c_grounded_concise", 0.25, True, c_grounded),
         ]
     else:
         has_diff = ("--- " in raw_comp and "+++ " in raw_comp) or ("@@ " in raw_comp) or ("diff --git" in raw_comp)

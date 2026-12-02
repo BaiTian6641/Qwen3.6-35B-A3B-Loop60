@@ -989,6 +989,12 @@ def _load_hf_rows(spec: BenchmarkSpec, token: str | None = None) -> Iterable[dic
             rows = [dict(it) for it in HUMAN_PRESENCE_EVAL_ITEMS]
             log.info("loaded builtin:%s: %d curated bilingual prompts", which, len(rows))
             return rows
+        if which == "hfe_floor_eval":
+            from .hfe_suite import HFE_FLOOR_EVAL_ITEMS
+
+            rows = [dict(it) for it in HFE_FLOOR_EVAL_ITEMS]
+            log.info("loaded builtin:%s: %d prompts across 20 4-variant families", which, len(rows))
+            return rows
         raise KeyError(f"unknown builtin eval dataset {spec.hf_id!r}")
     if spec.hf_id.startswith("kaggle:"):
         slug = spec.hf_id.split(":", 1)[1]
@@ -1309,6 +1315,13 @@ def _register_defaults() -> None:
                 "across 136 4-variant families; strict family_pass_4 metric. Export from Kaggle Benchmarks and set "
                 "QLOOP_HFE_PATH (or extra.local_path).",
           extra={"local_path_env": "QLOOP_HFE_PATH", "family_k": 4}),
+        S("hfe_floor_eval", "builtin:hfe_floor_eval", None, "test", "hfe", "hfe", set(), gated=False,
+          contamination_group="hfe", prompt_builder=hfe_prompt, adapter=adapt_hfe, max_new_tokens=2048,
+          verified=True,
+          notes="Open built-in 80-prompt (20 foundational text capabilities x 4 strict variants) reliability-floor "
+                "benchmark scored with strict family_pass_4; cleanly distinct from official Kaggle Google DeepMind "
+                "Humanity's First Exam (`hfe_text` / `hfe`).",
+          extra={"family_k": 4}),
         S("human_presence_eval", "builtin:human_presence_eval", None, "test", "human_presence", "human_presence",
           set(), gated=False, contamination_group="human_presence", prompt_builder=human_presence_prompt,
           adapter=adapt_human_presence, max_new_tokens=512, verified=True,

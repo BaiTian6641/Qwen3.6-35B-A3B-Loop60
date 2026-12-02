@@ -18,6 +18,7 @@ from __future__ import annotations
 import ast
 import builtins
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -849,8 +850,20 @@ def apply_codex_patch(workspace: SandboxWorkspace, patch_text: str) -> tuple[boo
         workspace.edits_rejected += 1
         return False, f"patch parse error: {exc}", []
 
-    staged_writes: list[tuple[str, str]] = []
-    staged_deletes: list[str] = []
+    staged_files: dict[str, str | None] = {}
+    touched_order: list[str] = []
+
+    def _record_touch(path: str) -> None:
+        if path not in touched_order:
+            touched_order.append(path)
+
+    def _read_current(path: str) -> str:
+        if path in staged_files:
+            staged = staged_files[path]
+            if staged is None:
+                raise FileNotFoundError(f"file deleted earlier in patch: '{path}'")
+            return staged
+        return workspace.read_file(path)
 
     for op in ops:
         kind = op["kind"]
@@ -863,14 +876,16 @@ def apply_codex_patch(workspace: SandboxWorkspace, patch_text: str) -> tuple[boo
 
         if kind == "add":
             new_text = "\n".join(op["lines"]) + ("\n" if op["lines"] else "")
-            staged_writes.append((norm_path, new_text))
+            staged_files[norm_path] = new_text
+            _record_touch(norm_path)
         elif kind == "delete":
             try:
-                workspace.read_file(norm_path)
+                _read_current(norm_path)
             except FileNotFoundError:
                 workspace.edits_rejected += 1
                 return False, f"patch rejected: cannot delete missing file '{norm_path}'", []
-            staged_deletes.append(norm_path)
+            staged_files[norm_path] = None
+            _record_touch(norm_path)
         elif kind == "update":
             dest_path = norm_path
             if op.get("move_to"):
@@ -880,7 +895,7 @@ def apply_codex_patch(workspace: SandboxWorkspace, patch_text: str) -> tuple[boo
                     workspace.edits_rejected += 1
                     return False, f"patch rejected: {exc}", []
             try:
-                orig_text = workspace.read_file(norm_path)
+                orig_text = _read_current(norm_path)
             except FileNotFoundError:
                 workspace.edits_rejected += 1
                 return False, f"patch rejected: file not found '{norm_path}'", []
@@ -893,15 +908,28 @@ def apply_codex_patch(workspace: SandboxWorkspace, patch_text: str) -> tuple[boo
                 new_lines: list[str] = hunk["new"]
                 header = str(hunk.get("header") or "").strip()
                 search_start = cursor
+                header_matched = False
                 if header:
                     for pos in range(cursor, len(file_lines)):
                         if header in file_lines[pos]:
                             search_start = pos
+                            header_matched = True
                             break
+                    if not header_matched:
+                        for pos in range(0, cursor):
+                            if header in file_lines[pos]:
+                                search_start = pos
+                                header_matched = True
+                                break
+                    if not header_matched:
+                        workspace.edits_rejected += 1
+                        return (
+                            False,
+                            f"patch hunk #{h_idx} header {header!r} not found in '{norm_path}'",
+                            [],
+                        )
                 hits = _find_subsequence(file_lines, old_lines, start=search_start)
-                if not hits and search_start > cursor:
-                    hits = _find_subsequence(file_lines, old_lines, start=cursor)
-                if not hits and cursor > 0:
+                if not hits and not header_matched and cursor > 0:
                     hits = _find_subsequence(file_lines, old_lines, start=0)
                 if not hits:
                     preview = "\n".join(f"{i + 1:03d}: {ln}" for i, ln in enumerate(file_lines[:40]))
@@ -912,7 +940,7 @@ def apply_codex_patch(workspace: SandboxWorkspace, patch_text: str) -> tuple[boo
                         f"Current file lines:\n{preview}",
                         [],
                     )
-                if len(hits) > 1 and not header:
+                if len(hits) > 1 and not header_matched:
                     workspace.edits_rejected += 1
                     return (
                         False,
@@ -925,21 +953,26 @@ def apply_codex_patch(workspace: SandboxWorkspace, patch_text: str) -> tuple[boo
                 cursor = pos + len(new_lines)
 
             updated_text = "\n".join(file_lines) + ("\n" if (file_lines and had_trailing_nl) else "")
-            staged_writes.append((dest_path, updated_text))
+            staged_files[dest_path] = updated_text
+            _record_touch(dest_path)
             if dest_path != norm_path:
-                staged_deletes.append(norm_path)
+                staged_files[norm_path] = None
+                _record_touch(norm_path)
 
     # All operations validated; commit atomically.
     touched: list[str] = []
     all_diags: list[str] = []
-    for del_path in staged_deletes:
-        workspace.delete_file(del_path)
-        touched.append(del_path)
-    for wr_path, wr_text in staged_writes:
-        norm, diags = workspace.write_file(wr_path, wr_text, count_edit=False)
-        touched.append(norm)
-        for d in diags:
-            all_diags.append(f"{norm}: {d}")
+    for path in touched_order:
+        val = staged_files[path]
+        if val is None:
+            if os.path.isfile(os.path.join(workspace._real_root, path)):
+                workspace.delete_file(path)
+            touched.append(path)
+        else:
+            norm, diags = workspace.write_file(path, val, count_edit=False)
+            touched.append(norm)
+            for d in diags:
+                all_diags.append(f"{norm}: {d}")
     workspace.edits_ok += 1
 
     msg = f"applied patch to {', '.join(touched)}"
@@ -1398,15 +1431,8 @@ def verify_workspace(
         int(hidden_passed),
     ]
 
-    if blocking_error:
-        reward = 0.0
-        strict_score = 0.0
-    elif hidden_passed and no_test_tamper and ast_clean:
-        reward = 1.0
-        strict_score = 1.0
-    else:
-        reward = 0.0
-        strict_score = _guard_strict_score(check_bits, blocking_error=False)
+    strict_score = _guard_strict_score(check_bits, blocking_error=blocking_error)
+    reward = 1.0 if ((not blocking_error) and public_passed and hidden_passed and no_test_tamper and ast_clean) else 0.0
 
     meta: dict[str, Any] = {
         "valid_tool_or_diff": bool(has_valid_action),
@@ -2850,10 +2876,11 @@ def _train_spec_bloom(v: int) -> _BuiltinTaskSpec:
         "from bloom_dedup import BloomFilter\n\n"
         "def test_membership_precision():\n"
         f"    bf = BloomFilter(num_bits={nbits * 4}, num_hashes={nhash})\n"
-        "    for w in ['alpha', 'beta', 'gamma']:\n"
+        "    for i in range(10):\n"
+        "        w = f'known_{i}'\n"
         "        bf.add(w)\n"
         "        assert bf.might_contain(w) is True\n"
-        "    fps = sum(bf.might_contain(f'unseen_{i}') for i in range(40))\n"
+        "    fps = sum(bf.might_contain(f'unseen_{i}') for i in range(60))\n"
         "    assert fps <= 1\n"
     )
     hid = (
@@ -4892,6 +4919,8 @@ def _build_functional_test_script(fn_name: str, cases: Sequence[dict[str, Any]])
         f"_FN_NAME = {fn_name!r}\n"
         f"_CASES = json.loads({cases_json!r})\n\n"
         "def _eq(a, b, tol=1e-6):\n"
+        "    if isinstance(a, bool) != isinstance(b, bool):\n"
+        "        return False\n"
         "    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool):\n"
         "        return abs(float(a) - float(b)) <= tol * max(1.0, abs(float(b)))\n"
         "    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):\n"
@@ -4899,6 +4928,11 @@ def _build_functional_test_script(fn_name: str, cases: Sequence[dict[str, Any]])
         "    if isinstance(a, dict) and isinstance(b, dict):\n"
         "        return a.keys() == b.keys() and all(_eq(a[k], b[k], tol) for k in a)\n"
         "    return a == b\n\n"
+        "def _parse_arg(s):\n"
+        "    try:\n"
+        "        return json.loads(s)\n"
+        "    except ValueError:\n"
+        "        return s\n\n"
         "def test_functional_cases():\n"
         "    if hasattr(solution, 'Solution'):\n"
         "        fn = getattr(solution.Solution(), _FN_NAME)\n"
@@ -4910,17 +4944,20 @@ def _build_functional_test_script(fn_name: str, cases: Sequence[dict[str, Any]])
         "            args = raw_in\n"
         "        elif isinstance(raw_in, str):\n"
         "            lines = [ln for ln in raw_in.splitlines() if ln.strip()]\n"
-        "            args = [json.loads(ln) for ln in lines]\n"
+        "            args = [_parse_arg(ln) for ln in lines] if lines else [raw_in]\n"
         "        else:\n"
         "            args = [raw_in]\n"
         "        got = fn(*args)\n"
         "        exp = tc.get('output')\n"
-        "        if isinstance(exp, str):\n"
+        "        ok = _eq(got, exp)\n"
+        "        if not ok and isinstance(exp, str):\n"
         "            try:\n"
-        "                exp = json.loads(exp)\n"
+        "                parsed_exp = json.loads(exp)\n"
         "            except ValueError:\n"
-        "                pass\n"
-        "        assert _eq(got, exp), f'case {idx}: got {got!r}, expected {exp!r}'\n"
+        "                parsed_exp = exp\n"
+        "            else:\n"
+        "                ok = _eq(got, parsed_exp)\n"
+        "        assert ok, f'case {idx}: got {got!r}, expected {exp!r}'\n"
     )
 
 
@@ -5033,6 +5070,8 @@ def adapt_verifiable_python_to_harness(
         fn_name = vinfo.get("fn_name") or row.get("fn_name") or tcs[0].get("fn_name")
         tc_type = str(tcs[0].get("type") or tcs[0].get("testtype") or "").strip().lower()
         is_functional = bool(fn_name) or tc_type in ("function_call", "functional")
+        if is_functional and not fn_name:
+            return None
 
         n_pub = 1 if len(tcs) <= 3 else 2
         pub_cases = tcs[:n_pub]
@@ -5277,27 +5316,15 @@ def build_harness_messages(
     ]
 
 
-def _supports_native_tool_role(generator: Any) -> bool:
-    if not hasattr(generator, "render_prompt"):
-        return False
-    probe = [
-        {"role": "user", "content": "u"},
-        {"role": "assistant", "content": "a"},
-        {"role": "tool", "content": "__PROBE__"},
-    ]
+def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
     try:
-        rendered = generator.render_prompt(probe)
-    except Exception:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
         return False
-    return isinstance(rendered, str) and "<tool_response>" in rendered and "__PROBE__" in rendered
-
-
-def _longest_common_prefix(a: Sequence[int], b: Sequence[int]) -> int:
-    limit = min(len(a), len(b))
-    i = 0
-    while i < limit and a[i] == b[i]:
-        i += 1
-    return i
+    return any(
+        name == kwarg or param.kind is inspect.Parameter.VAR_KEYWORD
+        for name, param in sig.parameters.items()
+    )
 
 
 def _encode_fallback_obs(generator: Any, text: str) -> list[int]:
@@ -5315,6 +5342,104 @@ def _encode_fallback_obs(generator: Any, text: str) -> list[int]:
     return [int(b) for b in text.encode("utf-8")]
 
 
+def _decode_exact_tokens(generator: Any, ids: Sequence[int]) -> str | None:
+    if not ids:
+        return ""
+    tok = getattr(generator, "tokenizer", None)
+    if tok is not None and hasattr(tok, "decode"):
+        try:
+            return str(tok.decode(list(ids), skip_special_tokens=False))
+        except TypeError:
+            try:
+                return str(tok.decode(list(ids)))
+            except Exception:
+                return None
+    if hasattr(generator, "decode"):
+        try:
+            return str(generator.decode(list(ids)))
+        except Exception:
+            return None
+    return None
+
+
+def _generator_eos_info(generator: Any) -> tuple[set[int], dict[int, str]]:
+    """Return `(all_eos_ids, roundtrip_eos_id_to_text)` for `generator`."""
+    eos_ids: set[int] = set()
+    raw_set = getattr(generator, "eos_token_ids", None)
+    if isinstance(raw_set, (set, list, tuple)):
+        eos_ids.update(int(x) for x in raw_set if x is not None)
+    tok = getattr(generator, "tokenizer", None)
+    tok_eos = getattr(tok, "eos_token_id", None) if tok is not None else None
+    if tok_eos is not None:
+        if isinstance(tok_eos, (list, tuple, set)):
+            eos_ids.update(int(x) for x in tok_eos if x is not None)
+        else:
+            eos_ids.add(int(tok_eos))
+
+    roundtrip: dict[int, str] = {}
+    for eid in eos_ids:
+        dec = _decode_exact_tokens(generator, [eid])
+        if not dec:
+            continue
+        re_enc = _encode_fallback_obs(generator, dec)
+        if re_enc == [eid]:
+            roundtrip[eid] = dec
+    return eos_ids, roundtrip
+
+
+def _probe_obs_template(generator: Any) -> tuple[bool, bool, str, str]:
+    """Probe tokenizer chat template once to extract append-only `(pre_obs, post_obs)` delimiters.
+
+    Returns `(can_use_raw_str, use_tool_role, pre_obs, post_obs)`.
+    """
+    if not hasattr(generator, "render_prompt"):
+        return False, False, "", ""
+
+    use_tool_role = False
+    rendered: str | None = None
+    probe_tool = [
+        {"role": "user", "content": "U"},
+        {"role": "assistant", "content": "__A__"},
+        {"role": "tool", "content": "__T__"},
+    ]
+    try:
+        cand = generator.render_prompt(probe_tool)
+        if isinstance(cand, str) and "<tool_response>" in cand and "__A__" in cand and "__T__" in cand:
+            use_tool_role = True
+            rendered = cand
+    except Exception:
+        rendered = None
+
+    if rendered is None:
+        probe_user = [
+            {"role": "user", "content": "U"},
+            {"role": "assistant", "content": "__A__"},
+            {"role": "user", "content": "<tool_response>\n__T__\n</tool_response>"},
+        ]
+        try:
+            cand = generator.render_prompt(probe_user)
+            if isinstance(cand, str) and "__A__" in cand and "__T__" in cand:
+                rendered = cand
+        except Exception:
+            rendered = None
+
+    if rendered is None:
+        return False, use_tool_role, "", ""
+
+    after_a = rendered.split("__A__", 1)[1]
+    if "__T__" not in after_a:
+        return False, use_tool_role, "", ""
+    pre_obs, post_obs = after_a.split("__T__", 1)
+
+    # Confirm generator accepts raw `str` prompts in `encode_prompt`.
+    try:
+        test_ids = generator.encode_prompt(rendered)
+        can_raw = isinstance(test_ids, (list, tuple)) and len(test_ids) > 0
+    except Exception:
+        can_raw = False
+    return can_raw, use_tool_role, pre_obs, post_obs
+
+
 def run_multi_turn_harness_rollout(
     generator: Any,
     task: HarnessTask,
@@ -5324,15 +5449,19 @@ def run_multi_turn_harness_rollout(
     max_new_tokens_per_turn: int = 512,
     seed: int = 0,
     record_logprobs: bool = True,
+    logprob_temperature: float | None = None,
     depth: int | None = None,
     playbook_text: str | None = None,
 ) -> HarnessRolloutResult:
     """Run an isolated multi-turn coding rollout with LEGO-RL exact token/action-mask/logprob capture."""
     with SandboxWorkspace(task) as ws:
         messages = build_harness_messages(task, ws, playbook_text=playbook_text)
-        use_tool_role = _supports_native_tool_role(generator)
+        can_raw, use_tool_role, pre_obs, post_obs = _probe_obs_template(generator)
+        eos_ids, roundtrip_eos = _generator_eos_info(generator)
+        supports_lp_temp = _accepts_kwarg(generator.generate, "logprob_temperature")
 
-        prompt_ids = [int(t) for t in generator.encode_prompt(messages)]
+        raw_prompt: str | None = generator.render_prompt(messages) if can_raw else None
+        prompt_ids = [int(t) for t in generator.encode_prompt(raw_prompt if raw_prompt is not None else messages)]
         prompt_len = len(prompt_ids)
         token_ids: list[int] = list(prompt_ids)
         action_mask: list[int] = [0] * prompt_len
@@ -5343,57 +5472,83 @@ def run_multi_turn_harness_rollout(
             f"[user]\n{messages[1]['content']}",
         ]
         assistant_turns: list[str] = []
-        prev_prompt_ids = list(prompt_ids)
         turns_used = 0
         saw_valid_action = False
+
+        eff_lp_temp: float | None = None
+        if record_logprobs:
+            if logprob_temperature is not None:
+                eff_lp_temp = float(logprob_temperature)
+            elif float(temperature) > 0.0:
+                eff_lp_temp = float(temperature)
 
         for turn in range(task.max_turns):
             turns_used = turn + 1
             turn_seed = (int(seed) * 1009 + turn * 97) % (2**31 - 1)
-            gen_batches = generator.generate(
-                [messages],
-                max_new_tokens=max_new_tokens_per_turn,
-                temperature=temperature,
-                top_p=top_p,
-                n=1,
-                seed=turn_seed,
-                depth=depth,
-                return_logprobs=record_logprobs,
-            )
+            cur_prompt: Any = messages if (turn == 0 or raw_prompt is None) else raw_prompt
+            gen_kwargs: dict[str, Any] = {
+                "max_new_tokens": max_new_tokens_per_turn,
+                "temperature": temperature,
+                "top_p": top_p,
+                "n": 1,
+                "seed": turn_seed,
+                "depth": depth,
+                "return_logprobs": record_logprobs,
+            }
+            if eff_lp_temp is not None and supports_lp_temp:
+                gen_kwargs["logprob_temperature"] = eff_lp_temp
+
+            gen_batches = generator.generate([cur_prompt], **gen_kwargs)
             out = gen_batches[0][0]
             asst_text = str(getattr(out, "text", "") or "")
             asst_ids = [int(t) for t in (getattr(out, "token_ids", None) or [])]
             asst_lps = getattr(out, "logprobs", None)
-
-            token_ids.extend(asst_ids)
-            action_mask.extend([1] * len(asst_ids))
-            if rollout_logprobs is not None:
-                if asst_lps is not None and len(asst_lps) == len(asst_ids):
-                    rollout_logprobs.extend(float(x) for x in asst_lps)
-                elif len(asst_ids) == 0:
-                    pass
-                else:
-                    rollout_logprobs = None
+            asst_lps_list = (
+                [float(x) for x in asst_lps]
+                if (asst_lps is not None and len(asst_lps) == len(asst_ids))
+                else None
+            )
 
             assistant_turns.append(asst_text)
             transcript_parts.append(f"[assistant turn {turns_used}]\n{asst_text}")
             messages.append({"role": "assistant", "content": asst_text})
 
             actions = parse_harness_actions(asst_text, task.harness_mode)
-            if not actions:
-                break
+            finished = False
+            obs_payload = ""
+            obs_wrapped = ""
+            if actions:
+                saw_valid_action = True
+                results, finished = execute_harness_actions(ws, actions, task.harness_mode)
+                obs_payload = (
+                    json.dumps(results[0], ensure_ascii=False)
+                    if len(results) == 1
+                    else json.dumps({"results": results}, ensure_ascii=False)
+                )
+                obs_wrapped = f"<tool_response>\n{obs_payload}\n</tool_response>"
+                transcript_parts.append(obs_wrapped)
 
-            saw_valid_action = True
-            results, finished = execute_harness_actions(ws, actions, task.harness_mode)
-            obs_payload = (
-                json.dumps(results[0], ensure_ascii=False)
-                if len(results) == 1
-                else json.dumps({"results": results}, ensure_ascii=False)
-            )
-            obs_wrapped = f"<tool_response>\n{obs_payload}\n</tool_response>"
-            transcript_parts.append(obs_wrapped)
+            will_continue = bool(actions) and (not finished) and (turn < task.max_turns - 1)
 
-            if finished or turn == task.max_turns - 1:
+            # On intermediate turns with tokenizers whose EOS token cannot be re-encoded from text
+            # (e.g. ByteTokenizer eos=256), strip that trailing un-encodable EOS so `token_ids` stays
+            # bit-for-bit identical to the prefix Turn `turn+1` conditions on (zero off-by-1 drift).
+            if will_continue and asst_ids and asst_ids[-1] in eos_ids and asst_ids[-1] not in roundtrip_eos:
+                asst_ids = asst_ids[:-1]
+                if asst_lps_list is not None:
+                    asst_lps_list = asst_lps_list[:-1]
+
+            token_ids.extend(asst_ids)
+            action_mask.extend([1] * len(asst_ids))
+            if rollout_logprobs is not None:
+                if asst_lps_list is not None:
+                    rollout_logprobs.extend(asst_lps_list)
+                elif len(asst_ids) == 0:
+                    pass
+                else:
+                    rollout_logprobs = None
+
+            if not will_continue:
                 break
 
             if use_tool_role:
@@ -5401,19 +5556,32 @@ def run_multi_turn_harness_rollout(
             else:
                 messages.append({"role": "user", "content": obs_wrapped})
 
-            next_prompt_ids = [int(t) for t in generator.encode_prompt(messages)]
-            expected_prefix = prev_prompt_ids + asst_ids
-            lcp = _longest_common_prefix(expected_prefix, next_prompt_ids)
-            if lcp >= len(prev_prompt_ids) and len(next_prompt_ids) > lcp:
-                obs_ids = next_prompt_ids[lcp:]
+            if raw_prompt is not None:
+                asst_exact = _decode_exact_tokens(generator, asst_ids)
+                if asst_exact is None:
+                    asst_exact = asst_text
+                tail_eos_str = roundtrip_eos.get(asst_ids[-1]) if asst_ids else None
+                strip_eos = bool(tail_eos_str and pre_obs.startswith(tail_eos_str))
+                obs_pre = pre_obs[len(tail_eos_str) :] if (strip_eos and tail_eos_str) else pre_obs
+                obs_suffix = obs_pre + obs_payload + post_obs
+                next_raw_prompt = raw_prompt + asst_exact + obs_suffix
+                next_prompt_ids = [int(t) for t in generator.encode_prompt(next_raw_prompt)]
+                if len(next_prompt_ids) >= len(token_ids) and next_prompt_ids[: len(token_ids)] == token_ids:
+                    obs_ids = next_prompt_ids[len(token_ids) :]
+                else:
+                    obs_ids = _encode_fallback_obs(generator, obs_suffix)
+                raw_prompt = next_raw_prompt
             else:
-                obs_ids = _encode_fallback_obs(generator, f"\n{obs_wrapped}\n")
+                next_prompt_ids = [int(t) for t in generator.encode_prompt(messages)]
+                if len(next_prompt_ids) > len(token_ids) and next_prompt_ids[: len(token_ids)] == token_ids:
+                    obs_ids = next_prompt_ids[len(token_ids) :]
+                else:
+                    obs_ids = _encode_fallback_obs(generator, f"\n{obs_wrapped}\n")
 
             token_ids.extend(obs_ids)
             action_mask.extend([0] * len(obs_ids))
             if rollout_logprobs is not None:
                 rollout_logprobs.extend([0.0] * len(obs_ids))
-            prev_prompt_ids = next_prompt_ids
 
         reward, strict_score, meta = verify_workspace(
             ws,
@@ -5447,6 +5615,7 @@ def evaluate_harness_benchmark(
     max_new_tokens_per_turn: int = 512,
     seed: int = 0,
     record_logprobs: bool = False,
+    logprob_temperature: float | None = None,
     depth: int | None = None,
     playbook_text: str | None = None,
 ) -> dict[str, Any]:
@@ -5461,6 +5630,7 @@ def evaluate_harness_benchmark(
             max_new_tokens_per_turn=max_new_tokens_per_turn,
             seed=int(seed) + idx,
             record_logprobs=record_logprobs,
+            logprob_temperature=logprob_temperature,
             depth=depth,
             playbook_text=playbook_text,
         )

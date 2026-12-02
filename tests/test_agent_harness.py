@@ -4,9 +4,13 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
+import torch
+import torch.nn.functional as F
+from torch import nn
 
 from qloop.data.tokenizer import ToyTokenizer
 from qloop.env.agent_harness import (
@@ -26,32 +30,34 @@ from qloop.env.agent_harness import (
     run_multi_turn_harness_rollout,
     verify_workspace,
 )
-from qloop.eval.generate import GenOut
-from qloop.eval.testing import ByteTokenizer
+from qloop.eval.generate import Generator, GenOut
+from qloop.eval.testing import ByteTokenizer, build_toy_generator
 
 # ============================================================================ helpers & mock generator
 
 
 class MockHarnessGenerator:
-    """Offline deterministic Generator mock supporting exact prompt encoding and per-turn scripted replies."""
+    """Offline deterministic Generator mock supporting str/chat prompts and per-turn scripted replies."""
 
     def __init__(self, turns: Sequence[str], tokenizer: Any | None = None, *, return_logprobs: bool = True) -> None:
         self.turns = list(turns)
         self.tokenizer = tokenizer if tokenizer is not None else ByteTokenizer()
         self._emit_lps = return_logprobs
-        self.calls: list[list[dict[str, Any]]] = []
+        self.calls: list[Any] = []
         self.encoded_prompts: list[list[int]] = []
         self.recorded_turn_lps: list[list[float]] = []
+        self.received_lp_temps: list[float | None] = []
 
-    def render_prompt(self, messages: list[dict[str, Any]]) -> str:
-        return str(self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True))
+    def render_prompt(self, prompt: Any) -> str:
+        if isinstance(prompt, str):
+            return prompt
+        return str(self.tokenizer.apply_chat_template(prompt, tokenize=False, add_generation_prompt=True))
 
     def encode_text(self, text: str) -> list[int]:
         return [int(t) for t in self.tokenizer.encode(text, add_special_tokens=False)]
 
-    def encode_prompt(self, messages: list[dict[str, Any]]) -> list[int]:
-        ids = self.encode_text(self.render_prompt(messages))
-        return ids
+    def encode_prompt(self, prompt: Any) -> list[int]:
+        return self.encode_text(self.render_prompt(prompt))
 
     def generate(
         self,
@@ -63,13 +69,15 @@ class MockHarnessGenerator:
         seed: int = 0,
         depth: int | None = None,
         return_logprobs: bool = False,
+        logprob_temperature: float | None = None,
         **kwargs: Any,
     ) -> list[list[GenOut]]:
         assert len(prompts) == 1
-        msgs = [dict(m) for m in prompts[0]]
+        prompt = prompts[0] if isinstance(prompts[0], str) else [dict(m) for m in prompts[0]]
         turn_idx = len(self.calls)
-        self.calls.append(msgs)
-        p_ids = self.encode_prompt(msgs)
+        self.calls.append(prompt)
+        self.received_lp_temps.append(logprob_temperature)
+        p_ids = self.encode_prompt(prompt)
         self.encoded_prompts.append(p_ids)
 
         text = self.turns[turn_idx] if turn_idx < len(self.turns) else ""
@@ -442,11 +450,11 @@ def test_every_builtin_task_buggy_fails_and_gold_passes(split: str) -> None:
     tasks = build_builtin_harness_tasks(split=split, seed=0)
     for task in tasks:
         assert len(task.files) >= 2, f"{task.task_id} must be multi-file"
-        # 1. Initial buggy repo MUST fail hidden_tests
+        # 1. Initial buggy repo MUST fail BOTH public_tests and hidden_tests
         with SandboxWorkspace(task) as ws_bug:
             reward_b, _, meta_b = verify_workspace(ws_bug, task, valid_tool_or_diff=False, turns_used=0)
-            assert reward_b == 0.0 and meta_b["hidden_passed"] is False, (
-                f"buggy initial state unexpectedly passed hidden_tests for {task.task_id}"
+            assert reward_b == 0.0 and meta_b["public_passed"] is False and meta_b["hidden_passed"] is False, (
+                f"buggy initial state unexpectedly passed tests for {task.task_id}: {meta_b}"
             )
         # 2. Gold fix MUST pass BOTH public_tests and hidden_tests
         gold_files = get_builtin_gold_files(task.task_id)
@@ -609,11 +617,23 @@ def test_lego_rl_multi_turn_recovery_and_exact_mask_logprob_alignment() -> None:
         comp_mask = res.action_mask[res.prompt_len :]
         # Must contain BOTH assistant tokens (1) and tool observation tokens (0) interleaved across 3 turns
         assert 1 in comp_mask and 0 in comp_mask
+        # Every turn's prompt IDs must be an exact bit-for-bit prefix of res.token_ids (zero drift / zero duplication)
+        for p_ids in gen.encoded_prompts:
+            assert res.token_ids[: len(p_ids)] == p_ids
+
         # Every observation token has rollout_logprobs == 0.0; assistant tokens match exact captured logprobs
         captured_asst_lps = [lp for m, lp in zip(comp_mask, res.rollout_logprobs) if m == 1]
-        expected_asst_lps = [lp for turn_lps in gen.recorded_turn_lps for lp in turn_lps]
+        if isinstance(tok, ByteTokenizer):
+            expected_asst_lps = [
+                lp
+                for idx, turn_lps in enumerate(gen.recorded_turn_lps)
+                for lp in (turn_lps[:-1] if idx < len(gen.recorded_turn_lps) - 1 else turn_lps)
+            ]
+        else:
+            expected_asst_lps = [lp for turn_lps in gen.recorded_turn_lps for lp in turn_lps]
         assert captured_asst_lps == expected_asst_lps
         assert all(lp == 0.0 for m, lp in zip(comp_mask, res.rollout_logprobs) if m == 0)
+        assert gen.received_lp_temps == [0.7, 0.7, 0.7]
 
 
 def test_evaluate_harness_benchmark_aggregates_all_modes() -> None:
@@ -713,3 +733,271 @@ def test_codex_multi_turn_recovery_and_dsh_edit_errors_and_rl_seq_alignment() ->
         )
         assert r_amb[0]["ok"] is False and "matched 2 times" in r_amb[0]["error"]
         assert ws.read_file("dup.py") == "x = 1\nx = 1\n"
+
+
+# ========================================================================== 6. audit regression & real-Generator tests
+
+
+def test_guard_requires_public_and_hidden_pass_and_eq2_never_overrides() -> None:
+    # Public tests check add(2, 3) == 5; hidden tests check add(-4, 10) == 6.
+    task = HarnessTask(
+        task_id="disjoint_pub_hid",
+        title="Disjoint pub/hid",
+        description="Fix add(a, b).",
+        files={"solution.py": "def add(a, b):\n    return a - b\n"},
+        public_tests="from solution import add\ndef test_p():\n    assert add(2, 3) == 5\n",
+        hidden_tests="from solution import add\ndef test_h():\n    assert add(-4, 10) == 6\n",
+        harness_mode="deepseek_dsh",
+    )
+    with SandboxWorkspace(task) as ws:
+        # Passes hidden (-4, 10) == 6, FAILS public (2, 3) == 5!
+        ws.write_file("solution.py", "def add(a, b):\n    return 6 if (a, b) == (-4, 10) else -1\n")
+        reward, strict, meta = verify_workspace(ws, task, valid_tool_or_diff=True, turns_used=1)
+        assert meta["public_passed"] is False and meta["hidden_passed"] is True
+        assert reward == 0.0
+        assert abs(strict - (5.0 / 6.0) / 2.0) < 1e-6
+
+    # Even if both tests pass, valid_tool_or_diff=False must NOT override strict_score to 1.0
+    with SandboxWorkspace(task) as ws2:
+        ws2.write_file("solution.py", "def add(a, b):\n    return a + b\n")
+        reward2, strict2, meta2 = verify_workspace(ws2, task, valid_tool_or_diff=False, turns_used=1)
+        assert reward2 == 1.0
+        assert meta2["public_passed"] and meta2["hidden_passed"]
+        assert abs(strict2 - (5.0 / 6.0) / 2.0) < 1e-6
+
+
+@dataclass
+class _LMOut:
+    logits: torch.Tensor
+    past_key_values: Any
+
+
+class _MultiTurnScriptedLM(nn.Module):
+    """Real cache-capable scripted LM emitting a distinct token script per Generator.generate() call."""
+
+    def __init__(self, turn_scripts: Sequence[list[int]], vocab_size: int, eos_id: int) -> None:
+        super().__init__()
+        self.turn_scripts = [list(s) for s in turn_scripts]
+        self.vocab_size = vocab_size
+        self.eos_id = eos_id
+        self.dummy = nn.Parameter(torch.zeros(1))
+        self.turn_idx = -1
+        self.seen_prompt_ids: list[list[int]] = []
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        past_key_values: Any = None,
+        use_cache: bool = False,
+        **kwargs: Any,
+    ) -> _LMOut:
+        b, t = input_ids.shape
+        if past_key_values is None:
+            self.turn_idx += 1
+            self.seen_prompt_ids.append([int(x) for x in input_ids[0].tolist()])
+            cache = {"step": -1, "turn": self.turn_idx}
+        else:
+            cache = past_key_values
+        cache["step"] += 1
+        script = self.turn_scripts[min(cache["turn"], len(self.turn_scripts) - 1)]
+        k = cache["step"]
+        tok = script[k] if k < len(script) else self.eos_id
+        logits = torch.zeros(b, t, self.vocab_size, device=input_ids.device)
+        logits[:, :, tok] = 25.0
+        return _LMOut(logits, cache if use_cache else None)
+
+
+def test_lego_rl_real_generator_think_no_duplication_and_zero_eos_drift() -> None:
+    task = _tiny_buggy_task("deepseek_dsh")
+    edit_json = json.dumps(
+        {
+            "name": "edit_file",
+            "arguments": {"path": "solution.py", "target": "return a - b", "replacement": "return a + b"},
+        }
+    )
+    t0_text = f"<think>need to fix</think><tool_call>{edit_json}</tool_call>"
+    t1_text = '<think>verified fix</think><tool_call>{"name": "finish", "arguments": {"summary": "done"}}</tool_call>'
+
+    for tok in (ToyTokenizer(), ByteTokenizer()):
+        scripts = [tok.encode(t0_text, add_special_tokens=False), tok.encode(t1_text, add_special_tokens=False)]
+        lm = _MultiTurnScriptedLM(scripts, vocab_size=tok.vocab_size, eos_id=int(tok.eos_token_id))
+        gen = Generator(lm, tok, "cpu")
+        res = run_multi_turn_harness_rollout(
+            gen,
+            task,
+            temperature=0.0,
+            max_new_tokens_per_turn=256,
+            record_logprobs=True,
+        )
+        assert res.reward == 1.0 and res.strict_score == 1.0 and res.turns_used == 2
+        assert len(res.token_ids) == len(res.action_mask)
+        assert res.rollout_logprobs is not None
+        assert len(res.rollout_logprobs) == len(res.token_ids) - res.prompt_len
+        assert len(lm.seen_prompt_ids) == 2
+
+        # Exact prefix sync: Turn 1's input prompt IDs MUST match res.token_ids[:len(turn1_prompt)] BIT-FOR-BIT!
+        p0, p1 = lm.seen_prompt_ids[0], lm.seen_prompt_ids[1]
+        assert p0 == res.token_ids[: len(p0)]
+        assert p1 == res.token_ids[: len(p1)]
+        assert p1[: len(p0)] == p0
+
+        # Zero assistant-turn duplication: "<think>need to fix</think>" appears EXACTLY ONCE in decoded token_ids!
+        decoded_full = tok.decode(res.token_ids, skip_special_tokens=False)
+        assert decoded_full.count("need to fix") == 1
+        assert decoded_full.count("verified fix") == 1
+
+
+def test_lego_rl_logprob_temperature_parity_on_real_toy_generator() -> None:
+    task = _tiny_buggy_task("deepseek_dsh")
+    task.max_turns = 1
+    gen = build_toy_generator(seed=0)
+    temp = 0.8
+    res = run_multi_turn_harness_rollout(
+        gen,
+        task,
+        temperature=temp,
+        max_new_tokens_per_turn=12,
+        seed=7,
+        record_logprobs=True,
+    )
+    assert res.rollout_logprobs is not None and len(res.rollout_logprobs) > 0
+
+    # Recompute forward logprobs over res.token_ids at T=0.8 vs T=1.0
+    ids_t = torch.tensor([res.token_ids], dtype=torch.long)
+    with torch.no_grad():
+        logits = gen.model(input_ids=ids_t).logits[0]  # [L, V]
+    lp_08 = F.log_softmax(logits[:-1] / temp, dim=-1)
+    lp_10 = F.log_softmax(logits[:-1], dim=-1)
+    targets = ids_t[0, 1:]
+
+    diffs_08: list[float] = []
+    diffs_10: list[float] = []
+    for k, captured in enumerate(res.rollout_logprobs):
+        pos = res.prompt_len + k
+        if res.action_mask[pos] == 1:
+            tok_id = int(targets[pos - 1].item())
+            diffs_08.append(abs(captured - float(lp_08[pos - 1, tok_id].item())))
+            diffs_10.append(abs(captured - float(lp_10[pos - 1, tok_id].item())))
+    assert diffs_08 and max(diffs_08) < 1e-4
+    assert max(diffs_10) > 1e-2
+
+    # Explicit logprob_temperature override is respected
+    res_override = run_multi_turn_harness_rollout(
+        gen,
+        task,
+        temperature=0.8,
+        logprob_temperature=0.5,
+        max_new_tokens_per_turn=8,
+        seed=7,
+        record_logprobs=True,
+    )
+    assert res_override.rollout_logprobs is not None
+    ids_ov = torch.tensor([res_override.token_ids], dtype=torch.long)
+    with torch.no_grad():
+        logits_ov = gen.model(input_ids=ids_ov).logits[0]
+    lp_05 = F.log_softmax(logits_ov[:-1] / 0.5, dim=-1)
+    for k, captured in enumerate(res_override.rollout_logprobs):
+        pos = res_override.prompt_len + k
+        if res_override.action_mask[pos] == 1:
+            tok_id = int(ids_ov[0, pos].item())
+            assert abs(captured - float(lp_05[pos - 1, tok_id].item())) < 1e-4
+
+
+def test_adapt_verifiable_python_edge_cases() -> None:
+    # 1. Raw string input + string output "123" must NOT crash or coerce "123" to int 123
+    row_str = {
+        "problem_id": "rev_digits",
+        "problem_statement": "Reverse string s.",
+        "verification_info": {
+            "language": "python",
+            "fn_name": "rev",
+            "test_cases": [
+                {"type": "function_call", "input": "abc", "output": "cba"},
+                {"type": "function_call", "input": "321", "output": "123"},
+            ],
+        },
+    }
+    t_str = adapt_verifiable_python_to_harness(row_str, 0)
+    assert t_str is not None
+    with SandboxWorkspace(t_str) as ws:
+        ws.write_file("solution.py", "def rev(s):\n    return str(s)[::-1]\n")
+        r, s, m = verify_workspace(ws, t_str, valid_tool_or_diff=True, turns_used=1)
+        assert r == 1.0 and s == 1.0 and m["public_passed"] and m["hidden_passed"]
+
+    # 2. bool vs int strict distinction (returning 1 when True is expected must fail)
+    row_bool = {
+        "problem_id": "is_pos",
+        "problem_statement": "Return True iff x > 0.",
+        "verification_info": {
+            "language": "python",
+            "fn_name": "is_pos",
+            "test_cases": [
+                {"type": "function_call", "input": [5], "output": True},
+                {"type": "function_call", "input": [-1], "output": False},
+            ],
+        },
+    }
+    t_bool = adapt_verifiable_python_to_harness(row_bool, 1)
+    assert t_bool is not None
+    with SandboxWorkspace(t_bool) as ws:
+        ws.write_file("solution.py", "def is_pos(x):\n    return 1 if x > 0 else 0\n")
+        r, _, m = verify_workspace(ws, t_bool, valid_tool_or_diff=True, turns_used=1)
+        assert r == 0.0 and m["public_passed"] is False and m["hidden_passed"] is False
+
+    # 3. function_call without fn_name MUST return None (never silently become stdin_stdout)
+    row_no_fn = {
+        "problem_id": "missing_fn",
+        "problem_statement": "No fn_name provided.",
+        "verification_info": {
+            "language": "python",
+            "test_cases": [
+                {"type": "function_call", "input": [1], "output": 2},
+                {"type": "function_call", "input": [2], "output": 3},
+            ],
+        },
+    }
+    assert adapt_verifiable_python_to_harness(row_no_fn, 2) is None
+
+
+def test_codex_patch_unmatched_header_and_repeated_file_updates() -> None:
+    task = HarnessTask(
+        task_id="codex_edge",
+        title="Codex edge cases",
+        description="Edit two.py",
+        files={"two.py": "A = 1\nB = 2\nX = 0\nY = 0\nX = 0\n"},
+        public_tests="import two\ndef test_p():\n    assert two.A == 10 and two.B == 20\n",
+        hidden_tests="import two\ndef test_h():\n    assert two.A == 10 and two.B == 20\n",
+        harness_mode="codex",
+    )
+    with SandboxWorkspace(task) as ws:
+        # 1. Unmatched non-empty @@ header must reject cleanly even if old_lines appears ambiguously
+        bogus_hdr_patch = (
+            "*** Begin Patch\n"
+            "*** Update File: two.py\n"
+            "@@ def nonexistent_header():\n"
+            "-X = 0\n"
+            "+X = 9\n"
+            "*** End Patch"
+        )
+        ok, msg, touched = apply_codex_patch(ws, bogus_hdr_patch)
+        assert not ok and "header" in msg.lower() and touched == []
+        assert ws.read_file("two.py") == "A = 1\nB = 2\nX = 0\nY = 0\nX = 0\n"
+
+        # 2. Two *** Update File: blocks targeting the same file in one patch compose cleanly
+        double_patch = (
+            "*** Begin Patch\n"
+            "*** Update File: two.py\n"
+            "@@\n"
+            "-A = 1\n"
+            "+A = 10\n"
+            "*** Update File: two.py\n"
+            "@@\n"
+            "-B = 2\n"
+            "+B = 20\n"
+            "*** End Patch"
+        )
+        ok2, _, touched2 = apply_codex_patch(ws, double_patch)
+        assert ok2 and touched2 == ["two.py"]
+        assert ws.read_file("two.py") == "A = 10\nB = 20\nX = 0\nY = 0\nX = 0\n"
+        r, s, _ = verify_workspace(ws, task, valid_tool_or_diff=True, turns_used=1)
+        assert r == 1.0 and s == 1.0
